@@ -107,12 +107,12 @@ Chimera already has a growing set of working foundations and specialist integrat
 
 ### Local-first model runtime
 
-- Run downloadable open-weight models through the local Ollama runtime. The new Model Hub quick setup targets **Qwen3.5 4B** with native tool calling and an 8K default context profile.
-- Ollama must be installed separately. Chimera starts its loopback-only local server when needed; model weights are pulled only after the operator presses **DOWNLOAD QWEN3.5 4B / SET AS DEFAULT** in Model Hub.
+- Run downloadable open-weight models through the local Ollama runtime. The Model Hub quick setup targets **Google Gemma 4 31B Thinking** with native function calling, image input and a 32K default context profile (configurable up to the model's 256K context).
+- Ollama must be installed separately. Chimera starts its loopback-only local server when needed; the roughly 20 GB Gemma 4 31B weights are pulled only after the operator presses **DOWNLOAD GEMMA 4 31B / SET AS DEFAULT** in Model Hub.
 - Legacy GGUF models remain supported through configured llama.cpp `llama-server` or explicitly selected `llama-cli` profiles, but they are no longer the implicit agent fallback.
 - Save model profiles, local defaults, runtime settings and conversation-level model selection.
 - Use structured tool calls and provider-native message formats, including assistant tool-call history and returned tool results.
-- Registered workspace, computer, application and agent tools are exposed to compatible local models through normalized JSON schemas.
+- Registered workspace, computer, application and agent tools are exposed to compatible local models through normalized JSON schemas. Gemma receives fresh screenshots as native image inputs so it can observe, act and re-observe through the same tool loop.
 - No automatic hosted fallback when a local model fails.
 - No silent model downloads or model switches.
 
@@ -138,6 +138,7 @@ Chimera's default agent path is **open-weight and local**. Hosted API profiles r
 - Use foreground-scoped input for observed UIA targets when semantic actions are not available.
 - Optional Cua Driver background snapshots and interactions when installed.
 - Require separate approval for protected interactions and higher-risk escalation.
+- Run general local shell commands for development tools, scripts and OS utilities. Every command requires Build Mode and a separate approval showing the exact command, absolute working directory and timeout; execution uses the signed-in user account without hidden elevation.
 - Re-observe after actions instead of confusing input delivery with task completion.
 
 A visible or installed application is not automatically authorized. Desktop control remains tied to a verified process and the operator's decision.
@@ -238,7 +239,7 @@ The runtime is built to:
 - Distinguish success from attempted, failed, blocked or unverified work.
 - Avoid silently changing model providers or escalating an action.
 
-**The agent proposes. The operator authorizes. The runtime executes. Evidence decides.**
+**The agent proposes. The operator authorizes. The runtime executes. Evidence decides.** General command execution is powerful by design, but it is never silently auto-approved: each exact command is reviewed and run as the current user, with no implicit administrator elevation.
 
 ---
 
@@ -265,7 +266,7 @@ Local-first is an architectural choice, not just a badge.
 - Python 3.11 or newer for a source checkout.
 - Internet access during initial dependency installation.
 - WinGet for optional companion-app setup.
-- **Recommended local agent setup:** install the Ollama desktop runtime, then download Qwen3.5 4B from Chimera's Model Hub.
+- **Recommended local agent setup:** install the Ollama desktop runtime, then download Gemma 4 31B Thinking from Chimera's Model Hub (approximately 20 GB). Start at 32K context; raising context increases memory use.
 - **Legacy local setup (optional):** a GGUF model and matching llama.cpp executable.
 
 ### 1. Clone the repository
@@ -465,7 +466,7 @@ Chimera is an ambitious computer-work platform, not a guarantee that every third
 - Blender scene generation currently targets validated primitive-based recipes rather than unrestricted modelling.
 - Ghidra-backed operations depend on the external installation and Java runtime.
 - Browser automation requires an installed Edge or Chrome executable and a working Playwright runtime.
-- Local model quality, context limits, GPU memory and inference speed depend on the selected GGUF and llama.cpp build.
+- Gemma 4 31B is a large model. Its actual speed and memory requirements depend on quantization, Ollama backend, context length and CPU/GPU offload; a 20 GB model download is not a promise that it will fit in GPU memory.
 - Local vision requires a compatible multimodal model and projector configuration.
 
 When a capability is unavailable, Chimera should say so rather than pretend the task succeeded. That discipline is what makes broader computer control worth building.
