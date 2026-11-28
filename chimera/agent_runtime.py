@@ -587,7 +587,7 @@ class AgentRuntime:
             # Desktop actions are offered only after an exact process has been
             # explicitly authorized for this conversation.
             if key.startswith("computer.") and key not in {
-                "computer.launch", "computer.list_applications",
+                "computer.launch", "computer.run_command", "computer.list_applications",
                 "computer.list_installed_applications", "computer.cua_list_apps",
             } and not authorized_applications:
                 continue
@@ -692,6 +692,7 @@ class AgentRuntime:
             "computer.inspect_controls": {"session_id": str, "hwnd": int},
             "computer.inspect_elements": {"session_id": str, "hwnd": int, "depth": int, "limit": int},
             "computer.launch": {"executable": str},
+            "computer.run_command": {"command": str, "cwd": str, "timeout_seconds": int},
             "computer.screenshot": {"session_id": str, "hwnd": int, "path": str},
             "computer.inspect_visual_target": {"session_id": str, "reference_id": str, "question": str},
             "computer.cua_list_apps": {},
@@ -754,6 +755,7 @@ class AgentRuntime:
                     raise ValueError("duration_ms must be an integer between 0 and 2000")
                 raise ValueError(f"argument {name} must be {kind.__name__}")
         required_arguments = {
+            "computer.run_command": {"command", "cwd", "timeout_seconds"},
             "computer.get_range_value": {"session_id", "reference_id"},
             "computer.set_range_value": {"session_id", "reference_id", "value"},
             "computer.read_grid": {"session_id", "reference_id"},
@@ -795,6 +797,16 @@ class AgentRuntime:
         }:
             if not arguments["session_id"].strip():
                 raise ValueError("session_id must be non-empty")
+        if operation == "computer.run_command":
+            command = arguments["command"]
+            if not command.strip() or len(command) > 4000 or chr(0) in command:
+                raise ValueError("command must contain 1 to 4000 non-NUL characters")
+            if not Path(arguments["cwd"]).expanduser().is_absolute():
+                raise ValueError("cwd must be an absolute path")
+            if not Path(arguments["cwd"]).expanduser().is_dir():
+                raise ValueError("cwd must be an existing directory")
+            if not 1 <= arguments["timeout_seconds"] <= 300:
+                raise ValueError("timeout_seconds must be between 1 and 300")
         if operation in {"computer.cua_inspect_window", "computer.cua_capture_window"}:
             if type(arguments["window_id"]) is not int or arguments["window_id"] <= 0:
                 raise ValueError("window_id must be a positive integer")
@@ -2175,7 +2187,7 @@ class AgentRuntime:
             "computer.expand_element", "computer.collapse_element",
             "computer.screenshot", "computer.inspect_visual_target",
             "computer.launch", "computer.visual_action",
-            "computer.close_window", "computer.cua_capture_window",
+            "computer.close_window", "computer.run_command", "computer.cua_capture_window",
             "computer.cua_click", "computer.cua_click_foreground",
             "computer.cua_draw_path", "computer.cua_draw_path_foreground",
         }:
@@ -2247,6 +2259,13 @@ class AgentRuntime:
                         "control_authorized": False,
                         "next_step": "The window appeared, but its process could not be matched strongly enough for automatic authorization. Confirm the exact process on the Applications page.",
                     }
+            elif operation == "computer.run_command":
+                result_data = WindowsComputerUse(workspace).run_command(
+                    args["command"],
+                    args["cwd"],
+                    args["timeout_seconds"],
+                    approved=True,
+                )
             elif operation == "computer.cua_capture_window":
                 result_data = self.computer.cua_inspect_window(
                     args["session_id"], session_id, args["window_id"],
