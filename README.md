@@ -107,15 +107,16 @@ Chimera already has a growing set of working foundations and specialist integrat
 
 ### Local-first model runtime
 
-- Run local GGUF models through a configured llama.cpp `llama-server`.
-- Configure `llama-cli` for one-shot inference when preferred.
-- Save model profiles, runtime settings and conversation-level model selection.
-- Use structured JSON decisions and native model chat templates when supported.
-- Configure compatible external API providers explicitly.
+- Run downloadable open-weight models through the local Ollama runtime. The new Model Hub quick setup targets **Qwen3.5 4B** with native tool calling and an 8K default context profile.
+- Ollama must be installed separately. Chimera starts its loopback-only local server when needed; model weights are pulled only after the operator presses **DOWNLOAD QWEN3.5 4B / SET AS DEFAULT** in Model Hub.
+- Legacy GGUF models remain supported through configured llama.cpp `llama-server` or explicitly selected `llama-cli` profiles, but they are no longer the implicit agent fallback.
+- Save model profiles, local defaults, runtime settings and conversation-level model selection.
+- Use structured tool calls and provider-native message formats, including assistant tool-call history and returned tool results.
+- Registered workspace, computer, application and agent tools are exposed to compatible local models through normalized JSON schemas.
 - No automatic hosted fallback when a local model fails.
-- No silent model downloads.
+- No silent model downloads or model switches.
 
-Chimera is **local-first, not local-only**. You decide where inference happens.
+Chimera's default agent path is **open-weight and local**. Hosted API profiles remain optional and must be explicitly configured and selected.
 
 ### Persistent agent runtime
 
@@ -173,7 +174,7 @@ This is the foundation for workflows such as reading a source text file, turning
 
 | Integration | Current role | Requirement |
 |---|---|---|
-| **Blender** | Validated scene recipes, primitive-based 3D scene creation, saved BLEND projects and PNG previews. | Blender installed locally. |
+| **Blender** | Validated primitive-scene recipes, saved BLEND projects, PNG previews, and approval-gated opening of an existing project in the interactive Blender window. | Blender installed locally; project creation/opening uses separate approval gates. |
 | **Ghidra** | Installation discovery and bounded binary inspection, including supported strings and function analysis. | Ghidra and its required Java runtime. |
 | **REA** | Built-in static artifact identification and inspection for supported binary formats. | No separate application for built-in analysis. |
 | **Browser** | Isolated browser inspection and controlled web interaction. | Edge or Chrome executable and Playwright runtime. |
