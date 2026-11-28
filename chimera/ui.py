@@ -119,12 +119,12 @@ class _UnconfiguredAgentProvider:
 
     def decide(self, messages, catalog, session=None, cancel_event=None):
         raise RuntimeError(
-            "No agent model is selected. Open Model Hub and download Qwen3.5 4B."
+            "No agent model is selected. Open Model Hub and download Gemma 4 31B Thinking."
         )
 
     def converse(self, messages, session=None, cancel_event=None, on_delta=None):
         raise RuntimeError(
-            "No agent model is selected. Open Model Hub and download Qwen3.5 4B."
+            "No agent model is selected. Open Model Hub and download Gemma 4 31B Thinking."
         )
 
 
@@ -297,7 +297,7 @@ class MainWindow:
                 name == profile.model_id or name.startswith(profile.model_id + ":")
                 for name in installed
             )
-            return "RUNTIME: QWEN3.5 READY" if ready else "RUNTIME: MODEL DOWNLOAD REQUIRED"
+            return "RUNTIME: GEMMA 4 31B READY" if ready else "RUNTIME: MODEL DOWNLOAD REQUIRED"
         if getattr(profile, "dialect", None) == "llama_cpp":
             status = check_status(self.local_provider.config)
             return "RUNTIME: LEGACY LOCAL READY" if status.state == "ready" else "RUNTIME: LEGACY LOCAL OFFLINE"
@@ -659,39 +659,39 @@ class MainWindow:
     def _show_model_hub(self, e=None):
         self.active_page = "model"
         profiles = self.profile_store.list()
-        qwen_state = "Ollama is not running"
+        gemma_state = "Ollama is not running"
         try:
             manager = OllamaModelManager()
             if not manager.executable():
-                qwen_state = "Ollama is not installed. Install the Ollama desktop runtime first."
+                gemma_state = "Ollama is not installed. Install the Ollama desktop runtime first."
             elif not manager.server_ready():
-                qwen_state = "Ollama is installed; the local server will start when you download or use Qwen3.5 4B."
+                gemma_state = "Ollama is installed; the local server will start when you download or use Gemma 4 31B Thinking."
             else:
                 installed = manager.installed_models()
-                qwen_state = (
-                    "Qwen3.5 4B is downloaded"
+                gemma_state = (
+                    "Gemma 4 31B Thinking is downloaded"
                     if any(name == DEFAULT_OLLAMA_MODEL or name.startswith(DEFAULT_OLLAMA_MODEL + ":") for name in installed)
-                    else "Ollama is ready; Qwen3.5 4B needs downloading"
+                    else "Ollama is ready; Gemma 4 31B Thinking needs downloading"
                 )
         except Exception as exc:
-            qwen_state = f"Local runtime unavailable: {str(exc)[:160]}"
-        qwen_panel = ft.Container(
+            gemma_state = f"Local runtime unavailable: {str(exc)[:160]}"
+        gemma_panel = ft.Container(
             ft.Column([
                 ft.Text("OPEN-WEIGHT AGENT MODEL", color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
-                ft.Text("Qwen3.5 4B · local inference · native tool calling · no hosted fallback", color=TEXT, size=15, weight=ft.FontWeight.BOLD),
+                ft.Text("Gemma 4 31B Thinking · local inference · native tool calling · no hosted fallback", color=TEXT, size=15, weight=ft.FontWeight.BOLD),
                 ft.Text("Download is operator-triggered. Chimera will use an 8K context by default and keep execution behind its registered-tool permission gates.", color=SECONDARY, size=11),
-                ft.Text(qwen_state, color=MUTED, size=10),
+                ft.Text(gemma_state, color=MUTED, size=10),
                 self._button(
-                    "DOWNLOAD QWEN3.5 4B  /  SET AS DEFAULT",
-                    self._download_qwen_model,
+                    "DOWNLOAD GEMMA 4 31B  /  SET AS DEFAULT",
+                    self._download_gemma_model,
                 ),
             ], spacing=8),
             bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=12,
             padding=ft.Padding.all(18), width=940,
         )
-        self.hub_id = ft.TextField(label="Profile ID", hint_text="e.g. qwen3.5-4b-local", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
+        self.hub_id = ft.TextField(label="Profile ID", hint_text="e.g. gemma4-31b-local", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
         self.hub_provider = ft.TextField(label="Provider ID", hint_text="e.g. ollama or openai", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
-        self.hub_model = ft.TextField(label="Model ID or GGUF path", hint_text="e.g. qwen3.5:4b or local model path", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
+        self.hub_model = ft.TextField(label="Model ID or GGUF path", hint_text="e.g. gemma4:31b or local model path", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
         self.hub_url = ft.TextField(label="API base URL", hint_text="Required only for hosted API profiles", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
         self.hub_secret = ft.TextField(label="API credential", hint_text="Used for this session; not stored in the profile", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, password=True, can_reveal_password=True, expand=True)
         self.hub_tools = ft.Checkbox(label="Allow this provider to request registered tool calls", value=True)
@@ -742,7 +742,7 @@ class MainWindow:
 
         self._set([
             self._page_heading("Model hub", "Choose the reasoning model that powers Chimera’s planning and tool decisions."),
-            qwen_panel,
+            gemma_panel,
             form,
             self._page_heading("Configured profiles", "Profiles are stored locally. Credentials are separate from profile metadata.", eyebrow="MODEL REGISTRY"),
             *(cards or [ft.Container(
@@ -798,6 +798,7 @@ class MainWindow:
                     raise ValueError("The selected local agent provider must use the Ollama dialect.")
                 dialect_val = "ollama"
                 base_url = base_url or "http://127.0.0.1:11434"
+            modalities = ("text", "image") if (not hosted and model_id.casefold().startswith("gemma4:")) else ("text",)
             profile = ModelProfile(
                 self.hub_id.value.strip(),
                 provider_id,
@@ -805,7 +806,8 @@ class MainWindow:
                 hosted,
                 model_path=None,
                 base_url=base_url,
-                context_limit=8192 if not hosted else None,
+                context_limit=32768 if not hosted else None,
+                modalities=modalities,
                 tool_calling=bool(enable_tools),
                 structured_output=bool(enable_tools),
                 capability_evidence="configured",
@@ -817,23 +819,23 @@ class MainWindow:
             if hosted and self.hub_secret.value: CredentialStore().set(profile.provider_id, self.hub_secret.value)
             self.hub_secret.value = ""; self._toast("Model profile saved; provider testing remains explicit."); self._show_model_hub()
         except Exception as exc: self._toast(f"Profile save failed: {exc}")
-    async def _download_qwen_model(self, e=None):
+    async def _download_gemma_model(self, e=None):
         if getattr(self, "model_verifying", False):
             return
         self.model_verifying = True
-        self._toast("Starting the local Qwen3.5 4B download. No hosted model is being used.")
+        self._toast("Starting the local Gemma 4 31B Thinking download (~20 GB). No hosted model is being used.")
         try:
             manager = OllamaModelManager()
             output = await asyncio.to_thread(manager.pull_model, DEFAULT_OLLAMA_MODEL)
             profile = ModelProfile(
-                profile_id="qwen3.5-4b-local",
+                profile_id="gemma4-31b-local",
                 provider_id="ollama",
                 model_id=DEFAULT_OLLAMA_MODEL,
                 hosted=False,
-                display_name="Qwen3.5 4B · Local Agent",
+                display_name="Gemma 4 31B Thinking · Local Agent",
                 base_url="http://127.0.0.1:11434",
-                context_limit=8192,
-                modalities=("text",),
+                context_limit=32768,
+                modalities=("text", "image"),
                 streaming=True,
                 tool_calling=True,
                 structured_output=True,
@@ -849,11 +851,11 @@ class MainWindow:
             )
             self.model_boot_status = "ready"
             self.local_verification = None
-            self._toast("Qwen3.5 4B downloaded and selected. Chimera is now using the local Ollama provider.")
+            self._toast("Gemma 4 31B Thinking downloaded and selected. Chimera is now using the local Ollama provider.")
             self._show_model_hub()
             self._refresh_runtime_indicators()
         except Exception as exc:
-            self._toast(f"Qwen3.5 download failed: {exc}")
+            self._toast(f"Gemma 4 31B download failed: {exc}")
         finally:
             self.model_verifying = False
 
@@ -1617,7 +1619,7 @@ class MainWindow:
     def _model_runtime_summary(self):
         profile = self._selected_agent_profile()
         if profile is None:
-            return "AGENT MODEL NOT SET", "Download Qwen3.5 4B in Model Hub to enable the local agent.", ACCENT
+            return "AGENT MODEL NOT SET", "Download Gemma 4 31B Thinking in Model Hub to enable the local agent.", ACCENT
         if profile.hosted:
             return "HOSTED PROFILE SELECTED", "This profile is used only because it was explicitly selected.", SECONDARY
         if getattr(profile, "dialect", None) == "ollama":
@@ -1629,8 +1631,8 @@ class MainWindow:
             except Exception as exc:
                 return "OLLAMA ERROR", str(exc)[:180], ACCENT
             if not any(name == profile.model_id or name.startswith(profile.model_id + ":") for name in installed):
-                return "MODEL DOWNLOAD REQUIRED", "Use DOWNLOAD QWEN3.5 4B in Model Hub. No cloud request will be made.", ACCENT
-            return "QWEN3.5 4B READY", "Open-weight model · local Ollama runtime · 8K context cap", FOCUS
+                return "MODEL DOWNLOAD REQUIRED", "Use DOWNLOAD GEMMA 4 31B in Model Hub. No cloud request will be made.", ACCENT
+            return "GEMMA 4 31B READY", "Open-weight model · local Ollama runtime · 8K context cap", FOCUS
         provider = self.local_provider
         config = provider.config
         if not config.model_path:
