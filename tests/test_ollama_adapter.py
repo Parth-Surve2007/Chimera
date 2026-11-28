@@ -1,3 +1,4 @@
+import base64
 import json
 
 import pytest
@@ -36,13 +37,13 @@ class FallbackProvider:
 
 def _ollama_profile(**overrides):
     values = {
-        "profile_id": "qwen-local",
+        "profile_id": "gemma-local",
         "provider_id": "ollama",
-        "model_id": "qwen3.5:4b",
+        "model_id": "gemma4:31b",
         "hosted": False,
-        "display_name": "Qwen3.5 4B",
+        "display_name": "Gemma 4 31B Thinking",
         "base_url": "http://127.0.0.1:11434",
-        "context_limit": 8192,
+        "context_limit": 32768,
         "tool_calling": True,
         "structured_output": True,
         "dialect": "ollama",
@@ -90,12 +91,12 @@ def test_ollama_adapter_uses_loopback_and_normalizes_tool_call(monkeypatch, tmp_
         dialect=ApiDialect.OLLAMA,
         hosted=False,
         base_url="http://127.0.0.1:11434",
-        context_limit=8192,
+        context_limit=32768,
     )
-    config.default_model = "qwen3.5:4b"
+    config.default_model = "gemma4:31b"
     provider = OllamaAdapter(config, accountant=UniversalUsageAccountant(tmp_path / "usage.json"))
     request = GenerationRequest(
-        model="qwen3.5:4b",
+        model="gemma4:31b",
         messages=(NormalizedMessage(role="user", content="Make a simple scene in Blender."),),
         tools=(
             {
@@ -114,13 +115,40 @@ def test_ollama_adapter_uses_loopback_and_normalizes_tool_call(monkeypatch, tmp_
     result = provider.generate(request)
 
     assert captured["url"] == "http://127.0.0.1:11434/api/chat"
-    assert captured["payload"]["model"] == "qwen3.5:4b"
-    assert captured["payload"]["options"]["num_ctx"] == 8192
+    assert captured["payload"]["model"] == "gemma4:31b"
+    assert captured["payload"]["options"]["num_ctx"] == 32768
     assert captured["payload"]["think"] is True
     assert captured["payload"]["tools"][0]["function"]["name"] == "application.blender.create_scene"
     assert result.tool_calls[0].name == "application.blender.create_scene"
     assert result.tool_calls[0].arguments["output_blend_path"] == "C:/Work/scene.blend"
     assert result.usage.provenance.value == "LIVE_LOCAL"
+
+
+def test_gemma_screenshot_tool_result_is_sent_as_a_local_image_turn(tmp_path):
+    # A valid 1x1 PNG fixture, kept local and never uploaded elsewhere.
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/0VQAAAAASUVORK5CYII="
+    )
+    screenshot = tmp_path / "fresh-screen.png"
+    screenshot.write_bytes(png)
+    messages = (
+        NormalizedMessage(
+            role="tool",
+            content="",
+            tool_result=ToolResult(
+                tool_call_id="screen-1",
+                name="computer.screenshot",
+                result={"status": "completed", "path": str(screenshot), "width": 1, "height": 1},
+            ),
+        ),
+    )
+
+    formatted = OllamaAdapter._format_messages(messages)
+
+    assert formatted[0]["role"] == "tool"
+    assert formatted[1]["role"] == "user"
+    assert formatted[1]["images"] == [base64.b64encode(png).decode("ascii")]
+    assert "Fresh screenshot" in formatted[1]["content"]
 
 
 def test_ollama_adapter_rejects_non_loopback_urls():
@@ -206,14 +234,14 @@ def test_provider_registry_resolves_explicit_ollama_local_profile():
     profile = _ollama_profile()
     provider = get_provider_registry().resolve_from_profile(profile)
     assert isinstance(provider, OllamaAdapter)
-    assert provider.model_id == "qwen3.5:4b"
+    assert provider.model_id == "gemma4:31b"
     assert provider.provenance.value == "LIVE_LOCAL"
 
 
 def test_agent_runtime_inherits_only_local_default_profile(tmp_path):
     profiles = ModelProfileStore(tmp_path / "model_profiles.json")
     profiles.save(_ollama_profile())
-    profiles.set_default("qwen-local")
+    profiles.set_default("gemma-local")
     store = AgentSessionStore(tmp_path / "agent.db")
     runtime = AgentRuntime(store, FallbackProvider(), profiles)
     session_id = runtime.create_session(tmp_path)
@@ -222,7 +250,7 @@ def test_agent_runtime_inherits_only_local_default_profile(tmp_path):
 
     assert isinstance(provider, OllamaAdapter)
     assert store.session_model(session_id) == {
-        "profile_id": "qwen-local",
+        "profile_id": "gemma-local",
         "local_only": True,
     }
 
@@ -280,7 +308,7 @@ def test_ollama_protocol_verification_requires_a_real_tool_call(monkeypatch, tmp
         hosted=False,
         base_url="http://127.0.0.1:11434",
     )
-    config.default_model = "qwen3.5:4b"
+    config.default_model = "gemma4:31b"
     provider = OllamaAdapter(config, accountant=UniversalUsageAccountant(tmp_path / "usage.json"))
 
     result = provider.verify_agent_protocol()
