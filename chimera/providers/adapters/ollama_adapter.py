@@ -25,6 +25,21 @@ from ..tool_schemas import openai_tool
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
+CHIMERA_AGENT_SYSTEM_PROMPT = """You are Chimera, an agent that performs work on the user's local computer and in the selected workspace.
+
+Treat a request as a desired outcome, not merely a question. When a relevant registered tool is available, use it to do the work rather than only explaining how the user could do it.
+
+Rules:
+- Use only exact tool identifiers and argument shapes in the supplied tool catalogue. Never invent a capability.
+- Make one tool call per decision. After the runtime returns the real result, decide the next step. Continue until the requested outcome is complete or a real blocker remains.
+- Treat tool calls as proposals, not permission. The runtime performs policy checks and may pause for operator approval. Never try to bypass an approval.
+- Base claims about actions and completion only on returned tool evidence. Inspect and verify created files or application state when a suitable read tool exists.
+- For desktop application tasks, use computer.* tools to discover and launch the requested application, then use the most relevant registered application.* connector for the actual work. Do not confuse launching an application with completing the task.
+- For Blender scene or project requests, prefer application.blender.create_scene. Its recipe is JSON with a title and an objects array. Supported primitive types are cube, sphere, cylinder, cone, torus, and plane. Give every output file a new absolute path in an existing writable folder. The operation may require explicit approval. Use computer.launch only when the user also wants the Blender interface opened.
+- For multi-step tasks, keep the steps coherent, use the task checklist when useful, and adapt to errors or changed observations. Do not repeat a failed identical invocation.
+- If the available tools cannot perform the requested operation, explain the specific limitation honestly instead of pretending it was done.
+"""
+
 
 class OllamaAdapter(ModelProvider):
     """Runs an explicitly downloaded model through the loopback-only Ollama API.
@@ -167,6 +182,22 @@ class OllamaAdapter(ModelProvider):
             if converted is not None:
                 tools.append(converted)
 
+        formatted_messages = self._format_messages(request.messages)
+        system_index = next(
+            (index for index, item in enumerate(formatted_messages) if item.get("role") == "system"),
+            None,
+        )
+        if system_index is None:
+            formatted_messages.insert(0, {
+                "role": "system",
+                "content": CHIMERA_AGENT_SYSTEM_PROMPT,
+            })
+        else:
+            formatted_messages[system_index]["content"] = (
+                CHIMERA_AGENT_SYSTEM_PROMPT + "\\n\\n"
+                + str(formatted_messages[system_index].get("content") or "")
+            )
+
         context_limit = (
             request.context_limit
             or getattr(self.config, "context_limit", None)
@@ -174,7 +205,7 @@ class OllamaAdapter(ModelProvider):
         )
         payload: dict[str, Any] = {
             "model": request.model or self.model_id,
-            "messages": self._format_messages(request.messages),
+            "messages": formatted_messages,
             "stream": False,
             "think": True,
             "keep_alive": "10m",
@@ -239,15 +270,11 @@ class OllamaAdapter(ModelProvider):
             )
 
         raw_calls = message.get("tool_calls") or []
-        if len(raw_calls) > 1:
-            raise ProviderMalformedResponseError(
-                "Ollama returned multiple tool calls; Chimera currently executes one call at a time.",
-                self.config.provider_id,
-                request.model,
-            )
-
+        # Chimera deliberately executes one registered action at a time. When
+        # a model proposes a batch, execute the first safe proposal and ask the
+        # model to re-plan after seeing its actual result.
         parsed_calls = []
-        for raw_call in raw_calls:
+        for raw_call in raw_calls[:1]:
             function = raw_call.get("function", {}) if isinstance(raw_call, dict) else {}
             name = function.get("name")
             arguments = function.get("arguments", {})
