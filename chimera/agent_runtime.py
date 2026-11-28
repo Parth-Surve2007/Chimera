@@ -2267,10 +2267,21 @@ class AgentRuntime:
                     approved=True,
                 )
             elif operation == "computer.cua_capture_window":
+                screenshot_dir = (
+                    self.store.db_path.parent
+                    / "agent-artifacts"
+                    / session_id
+                    / "screenshots"
+                )
+                screenshot_path = (
+                    screenshot_dir
+                    / f"cua-{args['window_id']}-{uuid.uuid4().hex}.jpg"
+                )
                 result_data = self.computer.cua_inspect_window(
                     args["session_id"], session_id, args["window_id"],
                     include_screenshot=True,
                     question=args.get("question"),
+                    screenshot_path=screenshot_path,
                 )
             elif operation in {"computer.cua_click", "computer.cua_click_foreground"}:
                 result_data = self.computer.cua_click(
