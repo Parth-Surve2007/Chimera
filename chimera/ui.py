@@ -172,6 +172,7 @@ class MainWindow:
             (
                 item for item in self.profile_store.list()
                 if item.profile_id == default_profile_id and item.enabled and not item.hosted
+                and getattr(item, "dialect", None) == "ollama"
             ),
             None,
         )
@@ -764,7 +765,14 @@ class MainWindow:
     def _select_session_model(self, profile_id):
         try:
             profile = next((p for p in self.profile_store.list() if p.profile_id == profile_id), None)
-            local_only = not (profile and profile.hosted)
+            if profile is None:
+                raise ValueError("Model profile not found")
+            if not profile.hosted and getattr(profile, "dialect", None) != "ollama":
+                raise ValueError(
+                    "Legacy llama.cpp profiles are no longer selectable for the agent. "
+                    "Use an Ollama open-weight profile instead."
+                )
+            local_only = not profile.hosted
             self.agent_runtime.set_session_model(self.agent_session_id, profile_id, local_only=local_only)
             self.local_verification = None
             self._toast(f"Model {profile_id} selected ({'API / CLOUD' if profile and profile.hosted else 'LOCAL'}).")
@@ -775,13 +783,27 @@ class MainWindow:
             from .model_hub import ModelProfile
             enable_tools = getattr(self.hub_tools, "value", True)
             dialect_val = (self.hub_dialect.value or "").strip() or None
+            provider_id = self.hub_provider.value.strip()
+            model_id = self.hub_model.value.strip()
+            base_url = self.hub_url.value.strip() or None
+            if not hosted:
+                if provider_id.casefold() != "ollama":
+                    raise ValueError(
+                        "Local agent profiles now use the Ollama runtime. "
+                        "Use provider ID 'ollama' and download the model locally first."
+                    )
+                if dialect_val not in (None, "ollama"):
+                    raise ValueError("The selected local agent provider must use the Ollama dialect.")
+                dialect_val = "ollama"
+                base_url = base_url or "http://127.0.0.1:11434"
             profile = ModelProfile(
                 self.hub_id.value.strip(),
-                self.hub_provider.value.strip(),
-                self.hub_model.value.strip(),
+                provider_id,
+                model_id,
                 hosted,
-                model_path=None if hosted else self.hub_model.value.strip(),
-                base_url=self.hub_url.value.strip() or None,
+                model_path=None,
+                base_url=base_url,
+                context_limit=8192 if not hosted else None,
                 tool_calling=bool(enable_tools),
                 structured_output=bool(enable_tools),
                 capability_evidence="configured",
@@ -840,8 +862,8 @@ class MainWindow:
             profile = next((item for item in self.profile_store.list() if item.profile_id == profile_id), None)
             if profile is None or not profile.enabled:
                 raise ValueError("Enabled model profile not found")
-            if profile.hosted:
-                raise ValueError("Hosted models cannot be selected as Chimera's local default")
+            if profile.hosted or getattr(profile, "dialect", None) != "ollama":
+                raise ValueError("Only an Ollama open-weight profile can be Chimera's local default")
             self.profile_store.set_default(profile_id)
             self.agent_runtime.set_session_model(self.agent_session_id, profile_id, local_only=True)
             self._toast("Local default updated and selected for this chat.")
