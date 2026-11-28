@@ -107,7 +107,7 @@ Chimera already has a growing set of working foundations and specialist integrat
 
 ### Local-first model runtime
 
-- Run downloadable open-weight models through the local Ollama runtime. The Model Hub quick setup targets **Google Gemma 4 31B Thinking** with native function calling, image input and a 32K default context profile (configurable up to the model's 256K context).
+- Run downloadable open-weight models through the local Ollama runtime. The Model Hub quick setup targets **Google Gemma 4 31B Thinking** with native function calling, image input and a 4K memory-conscious default context profile (configurable up to the model's 256K context).
 - Ollama must be installed separately. Chimera starts its loopback-only local server when needed; the roughly 20 GB Gemma 4 31B weights are pulled only after the operator presses **DOWNLOAD GEMMA 4 31B / SET AS DEFAULT** in Model Hub.
 - Legacy GGUF models remain supported through configured llama.cpp `llama-server` or explicitly selected `llama-cli` profiles, but they are no longer the implicit agent fallback.
 - Save model profiles, local defaults, runtime settings and conversation-level model selection.
@@ -266,7 +266,7 @@ Local-first is an architectural choice, not just a badge.
 - Python 3.11 or newer for a source checkout.
 - Internet access during initial dependency installation.
 - WinGet for optional companion-app setup.
-- **Recommended local agent setup:** install the Ollama desktop runtime, then download Gemma 4 31B Thinking from Chimera's Model Hub (approximately 20 GB). Start at 32K context; raising context increases memory use.
+- **Recommended local agent setup:** install the Ollama desktop runtime, then download Gemma 4 31B Thinking from Chimera's Model Hub (approximately 20 GB). Start at 4K context; raising context increases memory use substantially. Google's Q4 loading estimate is about 17.5 GB before additional context cache.
 - **Legacy local setup (optional):** a GGUF model and matching llama.cpp executable.
 
 ### 1. Clone the repository
