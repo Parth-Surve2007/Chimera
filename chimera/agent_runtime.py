@@ -283,6 +283,8 @@ class AgentRuntime:
                 (
                     item for item in self.profile_store.list()
                     if item.profile_id == default_id and item.enabled and not item.hosted
+                    and getattr(item, "dialect", None) == "ollama"
+                    and getattr(item, "dialect", None) == "ollama"
                 ),
                 None,
             )
