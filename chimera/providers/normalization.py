@@ -24,6 +24,7 @@ def normalize_messages(raw_messages: list[Any]) -> list[NormalizedMessage]:
             status = "completed"
             err = None
             res_data: Any = content
+            data: Any = None
             try:
                 data = json.loads(content) if isinstance(content, str) else content
                 if isinstance(data, dict):
