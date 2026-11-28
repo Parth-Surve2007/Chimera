@@ -333,3 +333,51 @@ class OllamaAdapter(ModelProvider):
             model=request.model,
             provider_id=self.config.provider_id,
         )
+
+    def verify_agent_protocol(self) -> dict[str, Any]:
+        """Exercise real local inference and require a registered tool proposal.
+
+        The harmless list-applications tool is returned to the caller but never
+        executed by this method. This verifies model tool selection, not desktop
+        permissions or the success of any application action.
+        """
+        started = time.perf_counter()
+        request = GenerationRequest(
+            model=self.model_id,
+            messages=(
+                __import__("chimera.providers.schemas", fromlist=["NormalizedMessage"]).NormalizedMessage(
+                    role="user",
+                    content=(
+                        "This is a Chimera agent protocol self-test. "
+                        "Invoke the registered computer.list_applications tool exactly once "
+                        "with an empty arguments object. Do not perform any other action."
+                    ),
+                ),
+            ),
+            tools=({
+                "id": "computer.list_applications",
+                "description": "List visible Windows applications. Read-only.",
+                "arguments": {},
+            },),
+            context_limit=getattr(self.config, "context_limit", None) or 8192,
+        )
+        response = self.generate(request)
+        if not response.tool_calls:
+            raise RuntimeError(
+                "The selected model answered without requesting computer.list_applications. "
+                "Its tool-calling behavior is not verified."
+            )
+        call = response.tool_calls[0]
+        if call.name != "computer.list_applications" or call.arguments:
+            raise RuntimeError(
+                "The selected model returned an unexpected tool call during protocol verification."
+            )
+        return {
+            "status": "ready",
+            "provider": self.config.provider_id,
+            "model": self.model_id,
+            "tool": call.name,
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+            "provenance": "LIVE_LOCAL",
+            "executed_tool": False,
+        }
