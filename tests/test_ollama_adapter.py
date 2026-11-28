@@ -151,6 +151,32 @@ def test_gemma_screenshot_tool_result_is_sent_as_a_local_image_turn(tmp_path):
     assert "Fresh screenshot" in formatted[1]["content"]
 
 
+def test_gemma_cua_capture_result_is_sent_as_a_local_image_turn(tmp_path):
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/0VQAAAAASUVORK5CYII="
+    )
+    screenshot = tmp_path / "cua-screen.jpg"
+    # Image loader validates image signatures rather than trusting file extensions.
+    screenshot.write_bytes(png)
+    tool_result = ToolResult(
+        tool_call_id="cua-screen-1",
+        name="computer.cua_capture_window",
+        result={
+            "status": "completed",
+            "screenshot_available": True,
+            "vision_image_path": str(screenshot),
+            "snapshot_ref": "fresh-ref",
+        },
+    )
+    formatted = OllamaAdapter._format_messages((
+        NormalizedMessage(role="tool", content="", tool_result=tool_result),
+    ))
+    assert formatted[0]["role"] == "tool"
+    assert formatted[1]["role"] == "user"
+    assert formatted[1]["images"] == [base64.b64encode(png).decode("ascii")]
+    assert "computer.cua_capture_window" in formatted[1]["content"]
+
+
 def test_ollama_adapter_rejects_non_loopback_urls():
     config = ProviderConfig(
         provider_id="ollama",
