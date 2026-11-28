@@ -677,7 +677,6 @@ class MainWindow:
                 self._button(
                     "DOWNLOAD QWEN3.5 4B  /  SET AS DEFAULT",
                     self._download_qwen_model,
-                    disabled=getattr(self, "model_verifying", False),
                 ),
             ], spacing=8),
             bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=12,
@@ -737,7 +736,7 @@ class MainWindow:
         self._set([
             self._page_heading("Model hub", "Choose the reasoning model that powers Chimera’s planning and tool decisions."),
             qwen_panel,
-            form
+            form,
             self._page_heading("Configured profiles", "Profiles are stored locally. Credentials are separate from profile metadata.", eyebrow="MODEL REGISTRY"),
             *(cards or [ft.Container(
                 ft.Text("No model profiles configured yet. Add a local GGUF or an explicitly selected API profile above.", color=MUTED, size=12),
@@ -1158,7 +1157,8 @@ class MainWindow:
         self.model_boot_status = "checking"
         self._toast(f"Saved. Provider state: {_upper(check_status(self.local_provider.config).state)}")
         self._show_settings()
-        self.page.run_task(self._warm_local_model)
+        # Legacy GGUF settings are retained for migration but are not loaded
+        # into the agent. Select a local Model Hub profile instead.
     async def _test_local_inference(self, e=None):
         self._toast("Running genuine local inference..."); result = await asyncio.to_thread(LocalModelProvider(config_from_env()).plan, "Return a concise JSON TaskSpec for creating a deterministic local text utility.")
         self._toast(f"Inference {result.status}: {result.duration_ms} ms, {result.generated_tokens} generated tokens" if result.status == "ready" else f"Inference failed: {result.error or result.status}")
