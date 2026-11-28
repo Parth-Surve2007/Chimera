@@ -17,7 +17,7 @@ from threading import Lock
 from typing import Any
 
 
-DEFAULT_MODEL = "qwen3.5:4b"
+DEFAULT_MODEL = "gemma4:31b"
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 _SERVER_LOCK = Lock()
 _SERVER_PROCESS: subprocess.Popen | None = None
@@ -139,12 +139,12 @@ class OllamaModelManager:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=1800,
+                timeout=3600,
                 shell=False,
                 **_hidden_process_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("Qwen3.5 download timed out. Check the connection and retry.") from exc
+            raise RuntimeError("Gemma 4 31B download timed out. Check the connection and retry.") from exc
         except OSError as exc:
             raise RuntimeError(f"Could not run 'ollama pull': {exc}") from exc
         output = (result.stdout or "").strip()
