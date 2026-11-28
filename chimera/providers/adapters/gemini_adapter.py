@@ -24,6 +24,7 @@ from ..schemas import (
     ToolCall,
 )
 from ..usage import UniversalUsageAccountant
+from ..tool_schemas import gemini_tool
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -115,32 +116,12 @@ class GeminiAdapter(ModelProvider):
         return system_instruction, contents
 
     def _format_tools(self, tools: tuple) -> list[dict[str, Any]]:
-        declarations = []
-        for item in tools:
-            tool_id = item.get("id", "")
-            if not tool_id.startswith(("workspace.", "computer.")):
-                continue
-            properties = {}
-            for name, kind in item.get("arguments", {}).items():
-                t = "STRING"
-                if kind is bool or kind == "boolean":
-                    t = "BOOLEAN"
-                elif kind in (int, "integer", "int"):
-                    t = "INTEGER"
-                elif kind in (dict, "object"):
-                    t = "OBJECT"
-                properties[name] = {"type": t}
-            declarations.append({
-                "name": tool_id,
-                "description": item.get("description", ""),
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": properties,
-                },
-            })
-        if not declarations:
-            return []
-        return [{"functionDeclarations": declarations}]
+        declarations = [
+            converted
+            for item in tools
+            if (converted := gemini_tool(item)) is not None
+        ]
+        return [{"functionDeclarations": declarations}] if declarations else []
 
     def generate(
         self,
