@@ -1,8 +1,7 @@
-"""Bounded Windows desktop observation and interaction.
+"""Bounded Windows desktop observation/interaction and approved user-level commands.
 
-This module deliberately uses observed HWNDs and an executable allowlist. It
-does not provide shell execution, arbitrary coordinates, or background input
-to an unobserved window.
+Desktop input remains grounded in observed windows and controls. General command
+execution is separately approved, audited, and never implicitly elevated.
 """
 from __future__ import annotations
 
@@ -526,6 +525,99 @@ class WindowsComputerUse:
             rect = wintypes.RECT(); self.user32.GetWindowRect(hwnd, ctypes.byref(rect)); image = ImageGrab.grab((rect.left, rect.top, rect.right, rect.bottom)); target.parent.mkdir(parents=True, exist_ok=True); image.save(target)
             return {"status": "completed", "path": str(target), "width": image.width, "height": image.height}
         except Exception as exc: return {"status": "failed", "reason": str(exc)}
+
+    def run_command(
+        self,
+        command: str,
+        cwd: str | Path,
+        timeout_seconds: int = 120,
+        approved: bool = False,
+    ) -> dict:
+        """Run an exact command under the current user, never with implicit elevation."""
+        if not isinstance(command, str) or not command.strip() or len(command) > 4000 or chr(0) in command:
+            return {"status": "failed", "reason": "command must contain 1 to 4000 non-NUL characters"}
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 300:
+            return {"status": "failed", "reason": "timeout_seconds must be an integer between 1 and 300"}
+        try:
+            directory = Path(cwd).expanduser()
+            if not directory.is_absolute():
+                return {"status": "failed", "reason": "cwd must be an absolute path"}
+            directory = directory.resolve(strict=True)
+            if not directory.is_dir():
+                return {"status": "failed", "reason": "cwd must be an existing directory"}
+        except (OSError, TypeError, ValueError) as exc:
+            return {"status": "failed", "reason": f"working directory is unavailable: {exc}"}
+        if not approved:
+            return {
+                "status": "awaiting_approval",
+                "permission": "computer.execute",
+                "command": command,
+                "cwd": str(directory),
+                "timeout_seconds": timeout_seconds,
+                "execution_identity": "current signed-in user",
+                "elevation": "none",
+            }
+
+        started = time.perf_counter()
+        try:
+            completed = subprocess.run(
+                command,
+                shell=True,
+                cwd=str(directory),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                check=False,
+                close_fds=True,
+            )
+            stdout = completed.stdout or ""
+            stderr = completed.stderr or ""
+            returncode = int(completed.returncode)
+            timed_out = False
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout or ""
+            stderr = exc.stderr or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", errors="replace")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            returncode = None
+            timed_out = True
+        except OSError as exc:
+            return {
+                "status": "failed",
+                "command": command,
+                "cwd": str(directory),
+                "reason": f"command could not be started: {exc}",
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+            }
+
+        def bounded(value: str) -> tuple[str, bool]:
+            return value[:24000], len(value) > 24000
+
+        stdout, stdout_truncated = bounded(str(stdout))
+        stderr, stderr_truncated = bounded(str(stderr))
+        status = "timed_out" if timed_out else "completed" if returncode == 0 else "failed"
+        return {
+            "status": status,
+            "command": command,
+            "cwd": str(directory),
+            "execution_identity": "current signed-in user",
+            "elevation": "none",
+            "timeout_seconds": timeout_seconds,
+            "timed_out": timed_out,
+            "return_code": returncode,
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+        }
+
 
     def close(self, hwnd: int, approved: bool = False, expected_pid: int | None = None) -> dict:
         """Send WM_CLOSE to one exact, pre-authorized window; never force-kill its process."""
