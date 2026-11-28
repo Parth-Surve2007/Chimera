@@ -46,6 +46,7 @@ def _ollama_profile(**overrides):
         "tool_calling": True,
         "structured_output": True,
         "dialect": "ollama",
+        "agent_capable": True,
     }
     values.update(overrides)
     return ModelProfile(**values)
@@ -309,5 +310,5 @@ def test_legacy_llama_default_is_not_inherited_or_selectable(tmp_path):
     assert store.session_model(session_id)["profile_id"] is None
     assert runtime._provider_for(session_id) is fallback
 
-    with pytest.raises(ValueError, match="Legacy llama.cpp profiles are disabled"):
+    with pytest.raises(ValueError, match="not enabled for AgentRuntime"):
         runtime.set_session_model(session_id, "old-llama", local_only=True)
