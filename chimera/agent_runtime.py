@@ -294,7 +294,13 @@ class AgentRuntime:
     def set_session_model(self, session_id: str, profile_id: str | None, local_only: bool = True):
         if self.profile_store and profile_id:
             profile = next((p for p in self.profile_store.list() if p.profile_id == profile_id and p.enabled), None)
-            if profile is None or (local_only and profile.hosted): raise ValueError("model is unavailable under the current routing policy")
+            if profile is None or (local_only and profile.hosted):
+                raise ValueError("model is unavailable under the current routing policy")
+            if not profile.hosted and getattr(profile, "dialect", None) != "ollama":
+                raise ValueError(
+                    "Legacy llama.cpp profiles are disabled for the agent. "
+                    "Select an Ollama open-weight model from Model Hub."
+                )
         self.store.set_session_model(session_id, profile_id, local_only)
 
     def _provider_for(self, session_id: str):
@@ -343,30 +349,10 @@ class AgentRuntime:
         from .providers.registry import get_provider_registry
         credentials = getattr(self.provider, "credentials", None)
         accountant = getattr(self.provider, "accountant", None)
-        local_provider = None
-        if (
-            not profile.hosted
-            and getattr(profile, "dialect", None) in (None, "llama_cpp")
-            and getattr(self.provider, "config", None)
-            and getattr(profile, "model_path", None)
-        ):
-            from .local_model import LocalModelConfig, LocalModelProvider
-            config = self.provider.config
-            local_provider = LocalModelProvider(LocalModelConfig(
-                Path(profile.model_path),
-                config.cli_path,
-                config.context,
-                config.max_tokens,
-                config.timeout,
-                config.threads,
-                config.gpu_layers,
-                config.server_path,
-            ))
 
         return get_provider_registry().resolve_from_profile(
             profile,
             credentials=credentials,
-            local_provider=local_provider,
             accountant=accountant,
         )
 
