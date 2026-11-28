@@ -136,7 +136,7 @@ class OllamaAdapter(ModelProvider):
             parallel_tool_calls=CapabilityStatus.UNSUPPORTED,
             structured_output=CapabilityStatus.SUPPORTED,
             vision_input=(CapabilityStatus.SUPPORTED if model.casefold().startswith("gemma4:31b") else CapabilityStatus.UNKNOWN),
-            context_window=min(getattr(self.config, "context_limit", None) or 32768, 262144),
+            context_window=(262144 if model.casefold().startswith("gemma4:31b") else min(getattr(self.config, "context_limit", None) or 8192, 262144)),
             input_token_accounting=CapabilityStatus.SUPPORTED,
             output_token_accounting=CapabilityStatus.SUPPORTED,
             reasoning_metadata=CapabilityStatus.UNKNOWN,
@@ -262,7 +262,7 @@ class OllamaAdapter(ModelProvider):
         context_limit = (
             request.context_limit
             or getattr(self.config, "context_limit", None)
-            or 32768
+            or 4096
         )
         payload: dict[str, Any] = {
             "model": request.model or self.model_id,
@@ -421,7 +421,7 @@ class OllamaAdapter(ModelProvider):
                 "description": "List visible Windows applications. Read-only.",
                 "arguments": {},
             },),
-            context_limit=getattr(self.config, "context_limit", None) or 8192,
+            context_limit=getattr(self.config, "context_limit", None) or 4096,
         )
         response = self.generate(request)
         if not response.tool_calls:
