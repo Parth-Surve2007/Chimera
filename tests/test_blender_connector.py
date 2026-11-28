@@ -173,3 +173,64 @@ def test_agent_runtime_discovers_blender_and_requires_approval_before_creation(t
     assert any(event.event_type == "tool.permission.required" for event in events)
     assert any(event.event_type == "tool.permission.granted" for event in events)
     assert any(event.event_type == "tool.completed" for event in events)
+
+
+def test_blender_open_project_is_approval_gated_and_disables_autoexec(tmp_path, monkeypatch):
+    executable = tmp_path / "blender"
+    executable.write_text("test executable", encoding="utf-8")
+    project = tmp_path / "verified.blend"
+    project.write_bytes(b"existing blend project")
+    monkeypatch.setenv("CHIMERA_BLENDER_EXECUTABLE", str(executable))
+    connector = BlenderConnector()
+
+    calls = []
+
+    def fake_popen(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(pid=4321)
+
+    monkeypatch.setattr(
+        "chimera.applications.connectors.blender_connector.subprocess.Popen",
+        fake_popen,
+    )
+
+    pending = connector.execute_action(
+        "open_project", {"project_path": str(project)}, approved=False
+    )
+    assert pending == {
+        "status": "awaiting_approval",
+        "permission": "blender.project.open",
+    }
+    assert calls == []
+
+    result = connector.execute_action(
+        "open_project", {"project_path": str(project)}, approved=True
+    )
+
+    assert result["status"] == "completed"
+    assert result["launched"] is True
+    assert result["pid"] == 4321
+    assert result["autoexec_disabled"] is True
+    assert calls[0][0] == [str(executable.resolve()), "--disable-autoexec", str(project.resolve())]
+    assert calls[0][1]["shell"] is False
+
+
+def test_blender_open_project_rejects_non_blend_and_missing_paths(tmp_path, monkeypatch):
+    executable = tmp_path / "blender"
+    executable.write_text("test executable", encoding="utf-8")
+    monkeypatch.setenv("CHIMERA_BLENDER_EXECUTABLE", str(executable))
+    connector = BlenderConnector()
+
+    wrong_suffix = tmp_path / "notes.txt"
+    wrong_suffix.write_text("not a blend file", encoding="utf-8")
+    wrong = connector.execute_action(
+        "open_project", {"project_path": str(wrong_suffix)}, approved=True
+    )
+    missing = connector.execute_action(
+        "open_project", {"project_path": str(tmp_path / "missing.blend")}, approved=True
+    )
+
+    assert wrong["status"] == "failed"
+    assert ".blend" in wrong["error"]
+    assert missing["status"] == "failed"
+    assert "unavailable" in missing["error"]
