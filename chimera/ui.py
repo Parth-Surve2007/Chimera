@@ -171,8 +171,7 @@ class MainWindow:
         default_profile = next(
             (
                 item for item in self.profile_store.list()
-                if item.profile_id == default_profile_id and item.enabled and not item.hosted
-                and getattr(item, "dialect", None) == "ollama"
+                if item.profile_id == default_profile_id and item.enabled and not item.hosted and item.agent_capable
             ),
             None,
         )
@@ -274,7 +273,7 @@ class MainWindow:
                 ),
                 None,
             )
-            if profile is not None and not profile.hosted and getattr(profile, "dialect", None) != "ollama":
+            if profile is not None and not profile.hosted and not profile.agent_capable:
                 return None
             return profile
         except Exception:
@@ -811,6 +810,7 @@ class MainWindow:
                 structured_output=bool(enable_tools),
                 capability_evidence="configured",
                 dialect=dialect_val,
+                agent_capable=bool(enable_tools),
             )
             if not profile.profile_id or not profile.provider_id or not profile.model_id: raise ValueError("profile ID, provider and model are required")
             self.profile_store.save(profile)
@@ -840,6 +840,7 @@ class MainWindow:
                 capability_evidence="downloaded_open_weight_local_model",
                 enabled=True,
                 dialect="ollama",
+                agent_capable=True,
             )
             self.profile_store.save(profile)
             self.profile_store.set_default(profile.profile_id)
@@ -865,8 +866,8 @@ class MainWindow:
             profile = next((item for item in self.profile_store.list() if item.profile_id == profile_id), None)
             if profile is None or not profile.enabled:
                 raise ValueError("Enabled model profile not found")
-            if profile.hosted or getattr(profile, "dialect", None) != "ollama":
-                raise ValueError("Only an Ollama open-weight profile can be Chimera's local default")
+            if profile.hosted or not profile.agent_capable:
+                raise ValueError("Only an agent-capable open-weight profile can be Chimera's local default")
             self.profile_store.set_default(profile_id)
             self.agent_runtime.set_session_model(self.agent_session_id, profile_id, local_only=True)
             self._toast("Local default updated and selected for this chat.")
