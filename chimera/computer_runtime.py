@@ -823,6 +823,7 @@ class ComputerSessionManager:
     def cua_inspect_window(
         self, app_session_id: str, owner_session_id: str, window_id: int,
         *, include_screenshot: bool = False, question: str | None = None,
+        screenshot_path: Path | None = None,
     ) -> dict:
         try:
             identity = self._cua_authorized_identity(app_session_id, owner_session_id)
@@ -838,6 +839,41 @@ class ComputerSessionManager:
                 "authorized_pid": identity.pid,
                 "executable": identity.executable,
             }
+            # The CUA driver keeps its screenshot pixels in a short-lived,
+            # process/window-scoped snapshot. Export a bounded JPEG only when
+            # the caller explicitly requested screenshot capture, so the
+            # local multimodal provider can inspect those exact approved pixels.
+            if (
+                screenshot_path is not None
+                and include_screenshot
+                and result.get("status") == "completed"
+                and result.get("screenshot_available")
+                and isinstance(result.get("snapshot_ref"), str)
+            ):
+                image, image_error = self.cua.snapshot_image(
+                    owner_session_id, identity.pid, window_id, result["snapshot_ref"],
+                )
+                if image is None:
+                    result["vision_image_error"] = image_error or "CUA screenshot pixels are unavailable"
+                else:
+                    try:
+                        target = Path(screenshot_path).expanduser()
+                        if not target.is_absolute() or target.suffix.casefold() not in {".jpg", ".jpeg"}:
+                            raise ValueError("Gemma screenshot export requires an absolute .jpg/.jpeg path")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        image.thumbnail((1600, 1600))
+                        temporary = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
+                        try:
+                            image.save(temporary, format="JPEG", quality=88, optimize=True)
+                            os.replace(temporary, target)
+                        finally:
+                            try:
+                                temporary.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        result["vision_image_path"] = str(target.resolve())
+                    except Exception as exc:
+                        result["vision_image_error"] = f"{type(exc).__name__}: {exc}"[:240]
             if question is not None:
                 if not isinstance(question, str) or not 1 <= len(question.strip()) <= 2000:
                     return {**result, "visual_inspection": {
