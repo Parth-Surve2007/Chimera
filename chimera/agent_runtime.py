@@ -287,18 +287,69 @@ class AgentRuntime:
     def _provider_for(self, session_id: str):
         selection = self.store.session_model(session_id)
         profile_id = selection["profile_id"]
-        if not profile_id or not self.profile_store: return self.provider
-        profile = next((p for p in self.profile_store.list() if p.profile_id == profile_id and p.enabled), None)
-        if profile is None or (selection["local_only"] and profile.hosted): raise RuntimeError("selected model profile is unavailable or violates local-only policy")
+        if not self.profile_store:
+            return self.provider
+
+        # New conversations inherit only an enabled local default. Hosted
+        # profiles are never selected implicitly and are never a fallback.
+        if not profile_id:
+            default_id = self.profile_store.default()
+            default_profile = next(
+                (
+                    item for item in self.profile_store.list()
+                    if item.profile_id == default_id and item.enabled and not item.hosted
+                ),
+                None,
+            )
+            if default_profile is not None:
+                profile_id = default_profile.profile_id
+                self.store.set_session_model(session_id, profile_id, local_only=True)
+                selection = {"profile_id": profile_id, "local_only": True}
+
+        if not profile_id:
+            return self.provider
+
+        profile = next(
+            (
+                item for item in self.profile_store.list()
+                if item.profile_id == profile_id and item.enabled
+            ),
+            None,
+        )
+        if profile is None or (selection["local_only"] and profile.hosted):
+            raise RuntimeError(
+                "selected model profile is unavailable or violates local-only policy"
+            )
+
         from .providers.registry import get_provider_registry
         credentials = getattr(self.provider, "credentials", None)
         accountant = getattr(self.provider, "accountant", None)
-        local_p = self.provider if not profile.hosted else None
-        if not profile.hosted and getattr(self.provider, "config", None):
+        local_provider = None
+        if (
+            not profile.hosted
+            and getattr(profile, "dialect", None) in (None, "llama_cpp")
+            and getattr(self.provider, "config", None)
+            and getattr(profile, "model_path", None)
+        ):
             from .local_model import LocalModelConfig, LocalModelProvider
             config = self.provider.config
-            local_p = LocalModelProvider(LocalModelConfig(Path(profile.model_path), config.cli_path, config.context, config.max_tokens, config.timeout, config.threads, config.gpu_layers, config.server_path))
-        return get_provider_registry().resolve_from_profile(profile, credentials=credentials, local_provider=local_p, accountant=accountant)
+            local_provider = LocalModelProvider(LocalModelConfig(
+                Path(profile.model_path),
+                config.cli_path,
+                config.context,
+                config.max_tokens,
+                config.timeout,
+                config.threads,
+                config.gpu_layers,
+                config.server_path,
+            ))
+
+        return get_provider_registry().resolve_from_profile(
+            profile,
+            credentials=credentials,
+            local_provider=local_provider,
+            accountant=accountant,
+        )
 
     def _authorized_application_for_launch(self, owner_session_id: str, requested_application: str):
         """Find an already-authorized live process matching one requested app target.
