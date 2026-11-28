@@ -60,3 +60,11 @@ def test_run_command_rejects_bad_timeout_and_nonexistent_cwd(tmp_path):
     bad_cwd = computer.run_command("echo hi", str(tmp_path / "missing"), 10, approved=True)
     assert bad_timeout["status"] == "failed" and "timeout" in bad_timeout["reason"]
     assert bad_cwd["status"] == "failed" and "working directory" in bad_cwd["reason"]
+
+
+
+def test_plan_mode_allows_screenshot_observation_but_not_desktop_mutation():
+    assert TaskPolicy.validate("plan", "computer.cua_capture_window", "computer.screenshot")
+    assert TaskPolicy.validate("plan", "computer.screenshot", "computer.screenshot")
+    with pytest.raises(PermissionError, match="Plan Mode is read-only"):
+        TaskPolicy.validate("plan", "computer.cua_click", "computer.input")
