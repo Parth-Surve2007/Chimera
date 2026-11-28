@@ -34,6 +34,19 @@ def normalize_messages(raw_messages: list[Any]) -> list[NormalizedMessage]:
                     res_data = data.get("result", data)
             except Exception:
                 pass
+            # Reconstruct the assistant tool-call message from the durable tool
+            # event. AgentRuntime stores the executed invocation and its result,
+            # rather than a provider-specific transient response object.
+            if isinstance(data, dict) and isinstance(data.get("arguments"), dict) and name:
+                result.append(NormalizedMessage(
+                    role="assistant",
+                    content="",
+                    tool_calls=(ToolCall(
+                        id=str(tool_call_id or ""),
+                        name=str(name),
+                        arguments=data["arguments"],
+                    ),),
+                ))
             result.append(NormalizedMessage(
                 role="tool",
                 content=str(content),
