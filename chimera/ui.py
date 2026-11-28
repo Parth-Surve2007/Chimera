@@ -659,7 +659,11 @@ class MainWindow:
         qwen_state = "Ollama is not running"
         try:
             manager = OllamaModelManager()
-            if manager.server_ready():
+            if not manager.executable():
+                qwen_state = "Ollama is not installed. Install the Ollama desktop runtime first."
+            elif not manager.server_ready():
+                qwen_state = "Ollama is installed; the local server will start when you download or use Qwen3.5 4B."
+            else:
                 installed = manager.installed_models()
                 qwen_state = (
                     "Qwen3.5 4B is downloaded"
@@ -1593,7 +1597,7 @@ class MainWindow:
         if getattr(profile, "dialect", None) == "ollama":
             manager = OllamaModelManager()
             if not manager.server_ready():
-                return "OLLAMA OFFLINE", "Start the local Ollama runtime or use Model Hub to start it during download.", ACCENT
+                return "OLLAMA STOPPED", "The local server starts automatically on the first task. Model weights are not downloaded automatically.", ACCENT
             try:
                 installed = manager.installed_models()
             except Exception as exc:
