@@ -315,8 +315,7 @@ class AgentRuntime:
             default_profile = next(
                 (
                     item for item in self.profile_store.list()
-                    if item.profile_id == default_id and item.enabled and not item.hosted
-                    and getattr(item, "dialect", None) == "ollama"
+                    if item.profile_id == default_id and item.enabled and not item.hosted and item.agent_capable
                 ),
                 None,
             )
