@@ -1,12 +1,14 @@
 """Local Ollama adapter for downloadable open-weight models."""
 from __future__ import annotations
 
+import base64
 import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 from ..base import ModelProvider, ProviderConfig
@@ -27,7 +29,8 @@ from ..ollama_manager import OllamaModelManager
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
-CHIMERA_AGENT_SYSTEM_PROMPT = """You are Chimera, an agent that performs work on the user's local computer and in the selected workspace.
+CHIMERA_AGENT_SYSTEM_PROMPT = """<|think|>
+You are Chimera, an agent that performs work on the user's local computer and in the selected workspace.
 
 Treat a request as a desired outcome, not merely a question. When a relevant registered tool is available, use it to do the work rather than only explaining how the user could do it.
 
@@ -37,6 +40,8 @@ Rules:
 - Treat tool calls as proposals, not permission. The runtime performs policy checks and may pause for operator approval. Never try to bypass an approval.
 - Base claims about actions and completion only on returned tool evidence. Inspect and verify created files or application state when a suitable read tool exists.
 - For desktop application tasks, use computer.* tools to discover and launch the requested application, then use the most relevant registered application.* connector for the actual work. Do not confuse launching an application with completing the task.
+- For general local scripting, use computer.run_command only when it is present in the registered catalogue. It runs the exact command in the supplied existing working directory as the signed-in user. It always requires Build Mode and explicit per-command approval; never evade that approval, obscure the command, or attempt hidden elevation/UAC bypass. Keep commands narrowly scoped and inspect the actual exit code and output.
+- For visual computer use, capture a fresh computer.screenshot after opening or changing a window. The screenshot is returned to you as image input; ground the next action in what is actually visible and re-observe after each state-changing action.
 - For Blender scene or project requests, prefer application.blender.create_scene. Its recipe is JSON with a title and an objects array. Supported primitive types are cube, sphere, cylinder, cone, torus, and plane. Give every output file a new absolute path in an existing writable folder. The operation may require explicit approval. If the user wants the project visible in the interactive Blender window after creation, use application.blender.open_project with the verified .blend path; that action has its own explicit approval gate and disables embedded auto-execution. Then use computer.list_applications to confirm Blender is actually present before claiming the window is open. If only the process launch is confirmed, say that the project launch was requested rather than claiming the UI state was verified. Use computer.launch only for a general app launch without a specific project file.
 - For multi-step tasks, keep the steps coherent, use the task checklist when useful, and adapt to errors or changed observations. Do not repeat a failed identical invocation.
 - If the available tools cannot perform the requested operation, explain the specific limitation honestly instead of pretending it was done.
@@ -88,7 +93,7 @@ class OllamaAdapter(ModelProvider):
 
     @property
     def model_id(self) -> str:
-        return str(getattr(self.config, "default_model", None) or "qwen3.5:4b")
+        return str(getattr(self.config, "default_model", None) or "gemma4:31b")
 
     def validate_credentials(self) -> bool:
         # Ollama's local API is unauthenticated by design.
@@ -130,13 +135,42 @@ class OllamaAdapter(ModelProvider):
             tool_calling=CapabilityStatus.SUPPORTED,
             parallel_tool_calls=CapabilityStatus.UNSUPPORTED,
             structured_output=CapabilityStatus.SUPPORTED,
-            vision_input=CapabilityStatus.UNKNOWN,
-            context_window=getattr(self.config, "context_limit", None) or 8192,
+            vision_input=(CapabilityStatus.SUPPORTED if model.casefold().startswith("gemma4:31b") else CapabilityStatus.UNKNOWN),
+            context_window=min(getattr(self.config, "context_limit", None) or 32768, 262144),
             input_token_accounting=CapabilityStatus.SUPPORTED,
             output_token_accounting=CapabilityStatus.SUPPORTED,
             reasoning_metadata=CapabilityStatus.UNKNOWN,
             declared_by="ollama_local_runtime",
         )
+
+    @staticmethod
+    def _screenshot_image(tool_result: Any) -> str | None:
+        """Load only a bounded, completed computer.screenshot artifact for local vision."""
+        if getattr(tool_result, "name", None) != "computer.screenshot":
+            return None
+        result = getattr(tool_result, "result", None)
+        if isinstance(result, dict) and isinstance(result.get("items"), dict):
+            result = result["items"]
+        if not isinstance(result, dict) or result.get("status") != "completed":
+            return None
+        raw_path = result.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        path = Path(raw_path).expanduser()
+        if path.suffix.casefold() not in {".png", ".jpg", ".jpeg", ".webp"}:
+            return None
+        try:
+            if not path.is_file() or not 0 < path.stat().st_size <= 12 * 1024 * 1024:
+                return None
+            payload = path.read_bytes()
+        except OSError:
+            return None
+        valid_image = (
+            payload.startswith(bytes((137, 80, 78, 71, 13, 10, 26, 10)))
+            or payload.startswith(bytes((255, 216, 255)))
+            or (payload.startswith(b"RIFF") and payload[8:12] == b"WEBP")
+        )
+        return base64.b64encode(payload).decode("ascii") if valid_image else None
 
     @staticmethod
     def _format_messages(messages: tuple) -> list[dict[str, Any]]:
@@ -154,6 +188,14 @@ class OllamaAdapter(ModelProvider):
                     "tool_name": message.tool_result.name,
                     "content": content,
                 })
+                screenshot = OllamaAdapter._screenshot_image(message.tool_result)
+                if screenshot:
+                    # Preserve assistant -> tool history, then attach the fresh visual observation.
+                    formatted.append({
+                        "role": "user",
+                        "content": "Fresh screenshot captured by computer.screenshot. Inspect the current visible state and ground your next action in this image.",
+                        "images": [screenshot],
+                    })
             elif message.role == "assistant" and message.tool_calls:
                 formatted.append({
                     "role": "assistant",
@@ -209,7 +251,7 @@ class OllamaAdapter(ModelProvider):
         context_limit = (
             request.context_limit
             or getattr(self.config, "context_limit", None)
-            or 8192
+            or 32768
         )
         payload: dict[str, Any] = {
             "model": request.model or self.model_id,
@@ -218,8 +260,10 @@ class OllamaAdapter(ModelProvider):
             "think": True,
             "keep_alive": "10m",
             "options": {
-                "num_ctx": max(2048, min(int(context_limit), 32768)),
-                "temperature": 0.2,
+                "num_ctx": max(2048, min(int(context_limit), 262144)),
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "top_k": 64,
             },
         }
         if tools:
