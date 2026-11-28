@@ -126,8 +126,6 @@ class GeminiInteractionsAdapter(ModelProvider):
             tools_list = []
             for item in request.tools:
                 tid = item.get("id", "")
-                if not tid.startswith(("workspace.", "computer.")):
-                    continue
                 converted = gemini_tool(item)
                 if converted is not None:
                     tools_list.append(converted)
