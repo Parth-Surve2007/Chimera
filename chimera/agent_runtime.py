@@ -282,8 +282,7 @@ class AgentRuntime:
             default_profile = next(
                 (
                     item for item in self.profile_store.list()
-                    if item.profile_id == default_id and item.enabled and not item.hosted
-                    and getattr(item, "dialect", None) == "ollama"
+                    if item.profile_id == default_id and item.enabled and not item.hosted and item.agent_capable
                 ),
                 None,
             )
@@ -296,10 +295,10 @@ class AgentRuntime:
             profile = next((p for p in self.profile_store.list() if p.profile_id == profile_id and p.enabled), None)
             if profile is None or (local_only and profile.hosted):
                 raise ValueError("model is unavailable under the current routing policy")
-            if not profile.hosted and getattr(profile, "dialect", None) != "ollama":
+            if not profile.hosted and not profile.agent_capable:
                 raise ValueError(
-                    "Legacy llama.cpp profiles are disabled for the agent. "
-                    "Select an Ollama open-weight model from Model Hub."
+                    "This local model profile is not enabled for AgentRuntime. "
+                    "Select an open-weight profile with agent tool support."
                 )
         self.store.set_session_model(session_id, profile_id, local_only)
 
@@ -340,10 +339,10 @@ class AgentRuntime:
             raise RuntimeError(
                 "selected model profile is unavailable or violates local-only policy"
             )
-        if not profile.hosted and getattr(profile, "dialect", None) != "ollama":
+        if not profile.hosted and not profile.agent_capable:
             raise RuntimeError(
-                "Legacy llama.cpp profiles are disabled for the agent. "
-                "Select an Ollama open-weight model from Model Hub."
+                "This local model profile is not enabled for AgentRuntime. "
+                "Select an open-weight profile with agent tool support."
             )
 
         from .providers.registry import get_provider_registry
