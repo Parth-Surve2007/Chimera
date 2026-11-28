@@ -318,7 +318,6 @@ class BlenderConnector(BaseApplicationConnector):
                     stderr=subprocess.DEVNULL,
                     shell=False,
                     close_fds=True,
-                    **_hidden_process_kwargs(),
                 )
             except OSError as exc:
                 return {"status": "failed", "error": f"Blender could not open the project: {exc}"}
