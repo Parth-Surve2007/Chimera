@@ -15,6 +15,7 @@ from .adapters.gemini_adapter import GeminiAdapter
 from .adapters.gemini_interactions_adapter import GeminiInteractionsAdapter
 from .adapters.meta_adapter import MetaModelAdapter
 from .adapters.local_adapter import LocalModelAdapter
+from .adapters.ollama_adapter import OllamaAdapter
 
 
 class ProviderRegistry:
@@ -30,6 +31,7 @@ class ProviderRegistry:
             ApiDialect.GEMINI_INTERACTIONS: GeminiInteractionsAdapter,
             ApiDialect.META_MODEL_API: MetaModelAdapter,
             ApiDialect.LLAMA_CPP: LocalModelAdapter,
+            ApiDialect.OLLAMA: OllamaAdapter,
             ApiDialect.CUSTOM: OpenAICompatibleAdapter,
         }
         self._custom_factories: dict[str, Callable[[ProviderConfig, Any], ModelProvider]] = {}
@@ -115,9 +117,7 @@ class ProviderRegistry:
 
         # 1. Explicit dialect override from profile (e.g. "gemini_interactions", "openai_responses")
         explicit_dialect_str = getattr(profile, "dialect", None)
-        if explicit_dialect_str and not hosted:
-            dialect: ApiDialect = ApiDialect.LLAMA_CPP
-        elif explicit_dialect_str:
+        if explicit_dialect_str:
             try:
                 dialect = ApiDialect(explicit_dialect_str)
             except ValueError:
@@ -151,6 +151,7 @@ class ProviderRegistry:
             dialect=dialect,
             base_url=base_url,
             hosted=hosted,
+            context_limit=getattr(profile, "context_limit", None),
         )
         setattr(config, "default_model", getattr(profile, "model_id", "default"))
 
