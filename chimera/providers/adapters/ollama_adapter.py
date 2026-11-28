@@ -21,6 +21,7 @@ from ..schemas import (
 )
 from ..usage import UniversalUsageAccountant
 from ..tool_schemas import openai_tool
+from ..ollama_manager import OllamaModelManager
 
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -224,6 +225,13 @@ class OllamaAdapter(ModelProvider):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        # Start only the already-installed local runtime. This never pulls or
+        # updates model weights; downloading remains an explicit Model Hub action.
+        try:
+            OllamaModelManager(self.base_url).ensure_server()
+        except RuntimeError as exc:
+            raise ProviderConnectionError(str(exc), self.config.provider_id, request.model) from exc
+
         started = time.perf_counter()
         try:
             with urllib.request.urlopen(
