@@ -177,6 +177,58 @@ def test_gemma_cua_capture_result_is_sent_as_a_local_image_turn(tmp_path):
     assert "computer.cua_capture_window" in formatted[1]["content"]
 
 
+def test_gemma_does_not_replay_a_screenshot_after_a_new_user_request(tmp_path):
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/0VQAAAAASUVORK5CYII="
+    )
+    screenshot = tmp_path / "old-screen.png"
+    screenshot.write_bytes(png)
+    messages = (
+        NormalizedMessage(
+            role="tool",
+            content="",
+            tool_result=ToolResult(
+                tool_call_id="screen-old",
+                name="computer.screenshot",
+                result={"status": "completed", "path": str(screenshot)},
+            ),
+        ),
+        NormalizedMessage(role="assistant", content="Previous turn completed."),
+        NormalizedMessage(role="user", content="What should I do next?"),
+    )
+
+    formatted = OllamaAdapter._format_messages(messages)
+
+    assert not any("images" in item for item in formatted)
+
+
+def test_gemma_does_not_replay_a_screenshot_after_a_later_computer_action():
+    messages = (
+        NormalizedMessage(
+            role="tool",
+            content="",
+            tool_result=ToolResult(
+                tool_call_id="screen-old",
+                name="computer.cua_capture_window",
+                result={"status": "completed", "screenshot_available": True, "vision_image_path": "C:/unused.jpg"},
+            ),
+        ),
+        NormalizedMessage(
+            role="tool",
+            content="",
+            tool_result=ToolResult(
+                tool_call_id="click-next",
+                name="computer.cua_click",
+                result={"status": "completed", "effect": "input_delivered"},
+            ),
+        ),
+    )
+
+    formatted = OllamaAdapter._format_messages(messages)
+
+    assert not any("images" in item for item in formatted)
+
+
 def test_ollama_adapter_rejects_non_loopback_urls():
     config = ProviderConfig(
         provider_id="ollama",
