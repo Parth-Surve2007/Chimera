@@ -288,3 +288,26 @@ def test_ollama_protocol_verification_requires_a_real_tool_call(monkeypatch, tmp
     assert result["tool"] == "computer.list_applications"
     assert result["executed_tool"] is False
     assert calls[0]["tools"][0]["function"]["name"] == "computer.list_applications"
+
+
+def test_legacy_llama_default_is_not_inherited_or_selectable(tmp_path):
+    profiles = ModelProfileStore(tmp_path / "model_profiles.json")
+    profiles.save(ModelProfile(
+        profile_id="old-llama",
+        provider_id="llama_cpp",
+        model_id="old-small-model",
+        hosted=False,
+        model_path="C:/models/old-small-model.gguf",
+        tool_calling=True,
+    ))
+    profiles.set_default("old-llama")
+    store = AgentSessionStore(tmp_path / "agent.db")
+    fallback = FallbackProvider()
+    runtime = AgentRuntime(store, fallback, profiles)
+    session_id = runtime.create_session(tmp_path)
+
+    assert store.session_model(session_id)["profile_id"] is None
+    assert runtime._provider_for(session_id) is fallback
+
+    with pytest.raises(ValueError, match="Legacy llama.cpp profiles are disabled"):
+        runtime.set_session_model(session_id, "old-llama", local_only=True)
