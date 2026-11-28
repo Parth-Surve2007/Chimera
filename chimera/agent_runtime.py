@@ -284,7 +284,6 @@ class AgentRuntime:
                     item for item in self.profile_store.list()
                     if item.profile_id == default_id and item.enabled and not item.hosted
                     and getattr(item, "dialect", None) == "ollama"
-                    and getattr(item, "dialect", None) == "ollama"
                 ),
                 None,
             )
@@ -312,6 +311,7 @@ class AgentRuntime:
                 (
                     item for item in self.profile_store.list()
                     if item.profile_id == default_id and item.enabled and not item.hosted
+                    and getattr(item, "dialect", None) == "ollama"
                 ),
                 None,
             )
@@ -333,6 +333,11 @@ class AgentRuntime:
         if profile is None or (selection["local_only"] and profile.hosted):
             raise RuntimeError(
                 "selected model profile is unavailable or violates local-only policy"
+            )
+        if not profile.hosted and getattr(profile, "dialect", None) != "ollama":
+            raise RuntimeError(
+                "Legacy llama.cpp profiles are disabled for the agent. "
+                "Select an Ollama open-weight model from Model Hub."
             )
 
         from .providers.registry import get_provider_registry
