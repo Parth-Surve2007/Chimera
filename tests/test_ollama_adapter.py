@@ -77,6 +77,10 @@ def test_ollama_adapter_uses_loopback_and_normalizes_tool_call(monkeypatch, tmp_
         captured["payload"] = json.loads(request.data.decode("utf-8"))
         return FakeResponse(response_payload)
 
+    monkeypatch.setattr(
+        "chimera.providers.adapters.ollama_adapter.OllamaModelManager.ensure_server",
+        lambda self: None,
+    )
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     config = ProviderConfig(
         provider_id="ollama",
@@ -238,3 +242,39 @@ def test_hosted_default_is_not_implicitly_selected(tmp_path):
 
     assert runtime._provider_for(session_id) is fallback
     assert store.session_model(session_id)["profile_id"] is None
+
+
+def test_ollama_protocol_verification_requires_a_real_tool_call(monkeypatch):
+    calls = []
+
+    def fake_urlopen(request, timeout=0):
+        payload = json.loads(request.data.decode("utf-8"))
+        calls.append(payload)
+        return FakeResponse({
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": {
+                        "name": "computer.list_applications",
+                        "arguments": {},
+                    }
+                }],
+            },
+            "prompt_eval_count": 30,
+            "eval_count": 10,
+        })
+
+    monkeypatch.setattr(
+        "chimera.providers.adapters.ollama_adapter.OllamaModelManager.ensure_server",
+        lambda self: None,
+    )
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = get_provider_registry().resolve_from_profile(_ollama_profile())
+
+    result = provider.verify_agent_protocol()
+
+    assert result["status"] == "ready"
+    assert result["tool"] == "computer.list_applications"
+    assert result["executed_tool"] is False
+    assert calls[0]["tools"][0]["function"]["name"] == "computer.list_applications"
