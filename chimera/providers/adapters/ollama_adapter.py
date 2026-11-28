@@ -180,8 +180,31 @@ class OllamaAdapter(ModelProvider):
 
     @staticmethod
     def _format_messages(messages: tuple) -> list[dict[str, Any]]:
+        # Attach pixels only for the latest tool result after the latest user
+        # request, and only when that latest tool result is itself a screenshot.
+        # This prevents stale desktop state from earlier turns or actions from
+        # being replayed as if it were the current screen.
+        last_user_index = max(
+            (index for index, item in enumerate(messages) if item.role == "user"),
+            default=-1,
+        )
+        latest_tool_index = max(
+            (
+                index for index, item in enumerate(messages)
+                if index > last_user_index and item.role == "tool" and item.tool_result
+            ),
+            default=-1,
+        )
+        latest_tool = messages[latest_tool_index] if latest_tool_index >= 0 else None
+        latest_screenshot_index = (
+            latest_tool_index
+            if latest_tool is not None
+            and latest_tool.tool_result.name in {"computer.screenshot", "computer.cua_capture_window"}
+            else None
+        )
+
         formatted = []
-        for message in messages:
+        for index, message in enumerate(messages):
             if message.role == "tool" and message.tool_result:
                 result = message.tool_result.result
                 content = (
@@ -194,7 +217,10 @@ class OllamaAdapter(ModelProvider):
                     "tool_name": message.tool_result.name,
                     "content": content,
                 })
-                screenshot = OllamaAdapter._screenshot_image(message.tool_result)
+                screenshot = (
+                    OllamaAdapter._screenshot_image(message.tool_result)
+                    if index == latest_screenshot_index else None
+                )
                 if screenshot:
                     # Preserve assistant -> tool history, then attach the fresh visual observation.
                     formatted.append({
