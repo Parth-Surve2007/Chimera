@@ -9,6 +9,7 @@ from chimera.providers.base import ProviderConfig
 from chimera.providers.normalization import normalize_messages
 from chimera.providers.registry import get_provider_registry
 from chimera.providers.schemas import ApiDialect, GenerationRequest, NormalizedMessage, ToolResult
+from chimera.providers.usage import UniversalUsageAccountant
 from chimera.providers.tool_schemas import argument_schema, openai_tool
 
 
@@ -91,7 +92,7 @@ def test_ollama_adapter_uses_loopback_and_normalizes_tool_call(monkeypatch, tmp_
         context_limit=8192,
     )
     config.default_model = "qwen3.5:4b"
-    provider = OllamaAdapter(config)
+    provider = OllamaAdapter(config, accountant=UniversalUsageAccountant(tmp_path / "usage.json"))
     request = GenerationRequest(
         model="qwen3.5:4b",
         messages=(NormalizedMessage(role="user", content="Make a simple scene in Blender."),),
@@ -245,7 +246,7 @@ def test_hosted_default_is_not_implicitly_selected(tmp_path):
     assert store.session_model(session_id)["profile_id"] is None
 
 
-def test_ollama_protocol_verification_requires_a_real_tool_call(monkeypatch):
+def test_ollama_protocol_verification_requires_a_real_tool_call(monkeypatch, tmp_path):
     calls = []
 
     def fake_urlopen(request, timeout=0):
@@ -271,7 +272,15 @@ def test_ollama_protocol_verification_requires_a_real_tool_call(monkeypatch):
         lambda self: None,
     )
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
-    provider = get_provider_registry().resolve_from_profile(_ollama_profile())
+    config = ProviderConfig(
+        provider_id="ollama",
+        display_name="Ollama local",
+        dialect=ApiDialect.OLLAMA,
+        hosted=False,
+        base_url="http://127.0.0.1:11434",
+    )
+    config.default_model = "qwen3.5:4b"
+    provider = OllamaAdapter(config, accountant=UniversalUsageAccountant(tmp_path / "usage.json"))
 
     result = provider.verify_agent_protocol()
 
