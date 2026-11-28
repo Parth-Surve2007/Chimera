@@ -805,8 +805,8 @@ class AgentRuntime:
                 raise ValueError("cwd must be an absolute path")
             if not Path(arguments["cwd"]).expanduser().is_dir():
                 raise ValueError("cwd must be an existing directory")
-            if not 1 <= arguments["timeout_seconds"] <= 300:
-                raise ValueError("timeout_seconds must be between 1 and 300")
+            if not 1 <= arguments["timeout_seconds"] <= 1800:
+                raise ValueError("timeout_seconds must be between 1 and 1800")
         if operation in {"computer.cua_inspect_window", "computer.cua_capture_window"}:
             if type(arguments["window_id"]) is not int or arguments["window_id"] <= 0:
                 raise ValueError("window_id must be a positive integer")
