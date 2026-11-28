@@ -132,9 +132,20 @@ def gemini_tool(item: dict[str, Any]) -> dict[str, Any] | None:
         return value
 
     schema = argument_schema(item.get("arguments"))
-    schema.pop("additionalProperties", None)
+
+    def strip_additional_properties(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: strip_additional_properties(item)
+                for key, item in value.items()
+                if key != "additionalProperties"
+            }
+        if isinstance(value, list):
+            return [strip_additional_properties(item) for item in value]
+        return value
+
     return {
         "name": tool_id,
         "description": str(item.get("description") or ""),
-        "parameters": uppercase_types(schema),
+        "parameters": uppercase_types(strip_additional_properties(schema)),
     }
