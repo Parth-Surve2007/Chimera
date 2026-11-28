@@ -152,7 +152,7 @@ class ProviderRegistry:
             base_url=base_url,
             hosted=hosted,
             context_limit=getattr(profile, "context_limit", None),
-            timeout_seconds=180.0 if dialect == ApiDialect.OLLAMA else 60.0,
+            timeout_seconds=900.0 if dialect == ApiDialect.OLLAMA else 60.0,
         )
         setattr(config, "default_model", getattr(profile, "model_id", "default"))
 
