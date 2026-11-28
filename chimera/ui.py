@@ -679,7 +679,7 @@ class MainWindow:
             ft.Column([
                 ft.Text("OPEN-WEIGHT AGENT MODEL", color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
                 ft.Text("Gemma 4 31B Thinking · local inference · native tool calling · no hosted fallback", color=TEXT, size=15, weight=ft.FontWeight.BOLD),
-                ft.Text("Download is operator-triggered. Chimera starts with a 32K context and supports the model's 256K window when configured; execution stays behind registered-tool permission gates.", color=SECONDARY, size=11),
+                ft.Text("Download is operator-triggered. Starts at 4K context (configurable up to 256K). Gemma 4 31B Q4 needs roughly 17.5 GB to load before extra context memory, so 16 GB systems may struggle or swap heavily. Execution stays behind registered-tool permission gates.", color=SECONDARY, size=11),
                 ft.Text(gemma_state, color=MUTED, size=10),
                 self._button(
                     "DOWNLOAD GEMMA 4 31B  /  SET AS DEFAULT",
@@ -806,7 +806,7 @@ class MainWindow:
                 hosted,
                 model_path=None,
                 base_url=base_url,
-                context_limit=32768 if not hosted else None,
+                context_limit=(4096 if not hosted and model_id.casefold().startswith("gemma4:31b") else 32768 if not hosted else None),
                 modalities=modalities,
                 tool_calling=bool(enable_tools),
                 structured_output=bool(enable_tools),
@@ -834,7 +834,7 @@ class MainWindow:
                 hosted=False,
                 display_name="Gemma 4 31B Thinking · Local Agent",
                 base_url="http://127.0.0.1:11434",
-                context_limit=32768,
+                context_limit=4096,
                 modalities=("text", "image"),
                 streaming=True,
                 tool_calling=True,
@@ -1632,7 +1632,7 @@ class MainWindow:
                 return "OLLAMA ERROR", str(exc)[:180], ACCENT
             if not any(name == profile.model_id or name.startswith(profile.model_id + ":") for name in installed):
                 return "MODEL DOWNLOAD REQUIRED", "Use DOWNLOAD GEMMA 4 31B in Model Hub. No cloud request will be made.", ACCENT
-            return "GEMMA 4 31B READY", "Open-weight model · local Ollama runtime · 32K default context, 256K max", FOCUS
+            return "GEMMA 4 31B READY", "Open-weight model · local Ollama runtime · 4K default context, 256K max", FOCUS
         provider = self.local_provider
         config = provider.config
         if not config.model_path:
