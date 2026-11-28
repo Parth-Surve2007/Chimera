@@ -536,8 +536,8 @@ class WindowsComputerUse:
         """Run an exact command under the current user, never with implicit elevation."""
         if not isinstance(command, str) or not command.strip() or len(command) > 4000 or chr(0) in command:
             return {"status": "failed", "reason": "command must contain 1 to 4000 non-NUL characters"}
-        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 300:
-            return {"status": "failed", "reason": "timeout_seconds must be an integer between 1 and 300"}
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 1800:
+            return {"status": "failed", "reason": "timeout_seconds must be an integer between 1 and 1800"}
         try:
             directory = Path(cwd).expanduser()
             if not directory.is_absolute():
