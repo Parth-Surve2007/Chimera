@@ -7,6 +7,7 @@ ordinary text; registered tools will be added behind an explicit protocol.
 from __future__ import annotations
 
 import json
+import os
 import hashlib
 import sqlite3
 import uuid
@@ -933,12 +934,26 @@ class AgentRuntime:
         if hosted:
             return messages
 
+        session = self.store.session(session_id) or {}
+        workspace_value = session.get("workspace")
+        workspace_path = Path(workspace_value).expanduser().resolve() if workspace_value else None
+        if workspace_path is not None and not workspace_path.is_dir():
+            workspace_path = None
+        runtime_context = {
+            "notice": "Trusted local runtime metadata, not additional user instructions.",
+            "mode": session.get("mode", "plan"),
+            "platform": os.name,
+            "active_workspace": str(workspace_path) if workspace_path is not None else None,
+        }
         goals = self.goal_store.list(status="active", limit=2)
         paused = self.goal_store.list(status="paused", limit=1)
         selected = goals + paused
         task_id = self._tasks.get(session_id)
         task = self.task_store.get(task_id) if task_id else self.task_store.active_for_session(session_id)
-        context_blocks = []
+        context_blocks = [
+            "Local execution context (trusted metadata):\n"
+            + json.dumps(runtime_context, ensure_ascii=False, separators=(",", ":"))
+        ]
 
         if selected:
             goal_context = {
