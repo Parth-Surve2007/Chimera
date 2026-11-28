@@ -357,7 +357,7 @@ def test_local_runtime_context_includes_active_workspace_mode_and_platform(tmp_p
         item.content for item in messages
         if item.role == "system" and item.content.startswith("Local execution context (trusted metadata):")
     )
-    metadata = json.loads(context.split("\\n", 1)[1])
+    metadata = json.loads(context.split("\n", 1)[1])
 
     assert metadata["mode"] == "build"
     assert metadata["platform"] in {"nt", "posix"}
@@ -372,7 +372,7 @@ def test_local_runtime_context_does_not_invent_a_workspace(tmp_path):
         item.content for item in messages
         if item.role == "system" and item.content.startswith("Local execution context (trusted metadata):")
     )
-    metadata = json.loads(context.split("\\n", 1)[1])
+    metadata = json.loads(context.split("\n", 1)[1])
     assert metadata["active_workspace"] is None
     assert metadata["mode"] == "plan"
 
