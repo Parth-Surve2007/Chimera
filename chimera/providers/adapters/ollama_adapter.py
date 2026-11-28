@@ -17,6 +17,7 @@ from ..schemas import (
     ExecutionProvenance,
     GenerationRequest,
     GenerationResponse,
+    NormalizedMessage,
     ToolCall,
 )
 from ..usage import UniversalUsageAccountant
@@ -345,7 +346,7 @@ class OllamaAdapter(ModelProvider):
         request = GenerationRequest(
             model=self.model_id,
             messages=(
-                __import__("chimera.providers.schemas", fromlist=["NormalizedMessage"]).NormalizedMessage(
+                NormalizedMessage(
                     role="user",
                     content=(
                         "This is a Chimera agent protocol self-test. "
