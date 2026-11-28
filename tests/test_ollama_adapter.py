@@ -345,6 +345,38 @@ def test_ollama_protocol_verification_requires_a_real_tool_call(monkeypatch, tmp
     assert calls[0]["tools"][0]["function"]["name"] == "computer.list_applications"
 
 
+def test_local_runtime_context_includes_active_workspace_mode_and_platform(tmp_path):
+    workspace = tmp_path / "agent-project"
+    workspace.mkdir()
+    store = AgentSessionStore(tmp_path / "agent.db")
+    runtime = AgentRuntime(store, FallbackProvider())
+    session_id = runtime.create_session(workspace=workspace, mode="build")
+
+    messages = runtime._messages_with_goal_context(session_id)
+    context = next(
+        item.content for item in messages
+        if item.role == "system" and item.content.startswith("Local execution context (trusted metadata):")
+    )
+    metadata = json.loads(context.split("\\n", 1)[1])
+
+    assert metadata["mode"] == "build"
+    assert metadata["platform"] in {"nt", "posix"}
+    assert metadata["active_workspace"] == str(workspace.resolve())
+
+
+def test_local_runtime_context_does_not_invent_a_workspace(tmp_path):
+    runtime = AgentRuntime(AgentSessionStore(tmp_path / "agent.db"), FallbackProvider())
+    session_id = runtime.create_session(workspace=None, mode="plan")
+    messages = runtime._messages_with_goal_context(session_id)
+    context = next(
+        item.content for item in messages
+        if item.role == "system" and item.content.startswith("Local execution context (trusted metadata):")
+    )
+    metadata = json.loads(context.split("\\n", 1)[1])
+    assert metadata["active_workspace"] is None
+    assert metadata["mode"] == "plan"
+
+
 def test_legacy_llama_default_is_not_inherited_or_selectable(tmp_path):
     profiles = ModelProfileStore(tmp_path / "model_profiles.json")
     profiles.save(ModelProfile(
