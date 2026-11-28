@@ -267,13 +267,16 @@ class MainWindow:
             profile_id = selection.get("profile_id")
             if not profile_id:
                 return None
-            return next(
+            profile = next(
                 (
                     item for item in self.profile_store.list()
                     if item.profile_id == profile_id and item.enabled
                 ),
                 None,
             )
+            if profile is not None and not profile.hosted and getattr(profile, "dialect", None) != "ollama":
+                return None
+            return profile
         except Exception:
             return None
 
