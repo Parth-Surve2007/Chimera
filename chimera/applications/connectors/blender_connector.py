@@ -127,6 +127,20 @@ class BlenderConnector(BaseApplicationConnector):
                     arguments_schema={},
                 ),
                 ApplicationAction(
+                    action_id="open_project",
+                    display_name="Open a Blender Project",
+                    description=(
+                        "Open an existing .blend project in the interactive Blender desktop window. "
+                        "Requires explicit approval. Blender auto-execution of embedded scripts is disabled."
+                    ),
+                    risk_level=ActionRiskLevel.LEVEL_2_REVERSIBLE,
+                    permission="blender.project.open",
+                    arguments_schema={"project_path": "string"},
+                    expected_side_effects=["Opens the selected .blend project in Blender"],
+                    reversibility="reversible",
+                    requires_approval=True,
+                ),
+                ApplicationAction(
                     action_id="create_scene",
                     display_name="Create and Render a 3D Scene",
                     description=(
@@ -273,6 +287,47 @@ class BlenderConnector(BaseApplicationConnector):
                 "status": "completed",
                 "installed": manifest.is_installed,
                 "executable": manifest.metadata.get("executable"),
+            }
+        if action_id == "open_project":
+            if not approved:
+                return {"status": "awaiting_approval", "permission": "blender.project.open"}
+            manifest = self.discover()
+            executable = manifest.metadata.get("executable")
+            if not executable:
+                return {
+                    "status": "unavailable",
+                    "error": "Blender executable was not found; configure CHIMERA_BLENDER_EXECUTABLE.",
+                }
+            raw_path = arguments.get("project_path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return {"status": "failed", "error": "project_path must be a non-empty absolute path"}
+            project_path = Path(raw_path).expanduser()
+            if not project_path.is_absolute() or project_path.suffix.casefold() != ".blend":
+                return {"status": "failed", "error": "project_path must be an absolute .blend path"}
+            try:
+                project_path = project_path.resolve(strict=True)
+            except OSError as exc:
+                return {"status": "failed", "error": f"project file is unavailable: {exc}"}
+            if not project_path.is_file():
+                return {"status": "failed", "error": "project_path must point to an existing .blend file"}
+            try:
+                process = subprocess.Popen(
+                    [executable, "--disable-autoexec", str(project_path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                    close_fds=True,
+                    **_hidden_process_kwargs(),
+                )
+            except OSError as exc:
+                return {"status": "failed", "error": f"Blender could not open the project: {exc}"}
+            return {
+                "status": "completed",
+                "launched": True,
+                "pid": process.pid,
+                "project_path": str(project_path),
+                "autoexec_disabled": True,
             }
         if action_id != "create_scene":
             return {"status": "failed", "error": f"Unsupported Blender action: {action_id}"}
