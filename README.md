@@ -467,7 +467,7 @@ Chimera is an ambitious computer-work platform, not a guarantee that every third
 - Ghidra-backed operations depend on the external installation and Java runtime.
 - Browser automation requires an installed Edge or Chrome executable and a working Playwright runtime.
 - Gemma 4 31B is a large model. Its actual speed and memory requirements depend on quantization, Ollama backend, context length and CPU/GPU offload; a 20 GB model download is not a promise that it will fit in GPU memory.
-- Local vision requires a compatible multimodal model and projector configuration.
+- The Gemma 4 31B Ollama profile accepts screenshots as native image inputs. The separate GGUF vision path remains optional for legacy/local adapters.
 
 When a capability is unavailable, Chimera should say so rather than pretend the task succeeded. That discipline is what makes broader computer control worth building.
 
