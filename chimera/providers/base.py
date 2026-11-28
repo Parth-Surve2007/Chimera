@@ -21,6 +21,7 @@ class ProviderConfig:
     custom_headers: dict[str, str] = field(default_factory=dict)
     timeout_seconds: float = 60.0
     privacy_mode: str = "standard"
+    context_limit: int | None = None
 
 
 class ModelProvider(abc.ABC):
@@ -86,6 +87,7 @@ class ModelProvider(abc.ABC):
             messages=tuple(norm_msgs),
             tools=tuple(tools),
             session_id=session_id,
+            context_limit=getattr(self.config, "context_limit", None),
         )
         resp = self.generate(req, cancel_event=cancel_event, on_delta=on_delta)
 
