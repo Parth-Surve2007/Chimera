@@ -125,8 +125,6 @@ class OpenAIResponsesAdapter(ModelProvider):
             tools_spec = []
             for item in request.tools:
                 tid = item.get("id", "")
-                if not tid.startswith(("workspace.", "computer.")):
-                    continue
                 converted = responses_tool(item)
                 if converted is not None:
                     tools_spec.append(converted)
