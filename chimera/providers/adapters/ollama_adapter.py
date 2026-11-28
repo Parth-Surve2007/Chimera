@@ -1,0 +1,300 @@
+"""Local Ollama adapter for downloadable open-weight models."""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any, Callable
+
+from ..base import ModelProvider, ProviderConfig
+from ..capabilities import ModelCapabilities
+from ..errors import ProviderConnectionError, ProviderMalformedResponseError
+from ..schemas import (
+    CapabilityStatus,
+    ExecutionProvenance,
+    GenerationRequest,
+    GenerationResponse,
+    ToolCall,
+)
+from ..usage import UniversalUsageAccountant
+from ..tool_schemas import openai_tool
+
+
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+
+
+class OllamaAdapter(ModelProvider):
+    """Runs an explicitly downloaded model through the loopback-only Ollama API.
+
+    No hosted fallback exists. The adapter refuses non-loopback URLs so a profile
+    cannot silently turn this local provider into a remote inference endpoint.
+    """
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        credentials: Any = None,
+        accountant: UniversalUsageAccountant | None = None,
+        provenance: ExecutionProvenance = ExecutionProvenance.LIVE_LOCAL,
+    ):
+        if config.hosted:
+            raise ValueError("Ollama profiles must be local (hosted=False)")
+        super().__init__(config, accountant)
+        self.credentials = credentials
+        self.provenance = provenance
+        self.base_url = (config.base_url or DEFAULT_OLLAMA_URL).rstrip("/")
+        self._validate_local_url(self.base_url)
+
+    @staticmethod
+    def _validate_local_url(value: str) -> None:
+        parsed = urllib.parse.urlparse(value)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "Ollama must use a plain HTTP loopback URL, such as http://127.0.0.1:11434"
+            )
+
+    @property
+    def model_id(self) -> str:
+        return str(getattr(self.config, "default_model", None) or "qwen3.5:4b")
+
+    def validate_credentials(self) -> bool:
+        # Ollama's local API is unauthenticated by design.
+        return True
+
+    def check_readiness(self) -> dict[str, Any]:
+        request = urllib.request.Request(self.base_url + "/api/tags", method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=2.0) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            models = payload.get("models", []) if isinstance(payload, dict) else []
+            installed = [
+                item.get("name")
+                for item in models
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            ]
+            return {
+                "status": "ready",
+                "url": self.base_url,
+                "model_installed": any(
+                    value == self.model_id or value.startswith(self.model_id + ":")
+                    for value in installed
+                ),
+                "installed_models": installed,
+            }
+        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            return {
+                "status": "unavailable",
+                "url": self.base_url,
+                "error": "Local Ollama server is not responding.",
+            }
+
+    def capabilities(self, model: str) -> ModelCapabilities:
+        return ModelCapabilities(
+            provider_id=self.config.provider_id,
+            model_id=model,
+            text_generation=CapabilityStatus.SUPPORTED,
+            streaming=CapabilityStatus.SUPPORTED,
+            tool_calling=CapabilityStatus.SUPPORTED,
+            parallel_tool_calls=CapabilityStatus.UNSUPPORTED,
+            structured_output=CapabilityStatus.SUPPORTED,
+            vision_input=CapabilityStatus.UNKNOWN,
+            context_window=getattr(self.config, "context_limit", None) or 8192,
+            input_token_accounting=CapabilityStatus.SUPPORTED,
+            output_token_accounting=CapabilityStatus.SUPPORTED,
+            reasoning_metadata=CapabilityStatus.UNKNOWN,
+            declared_by="ollama_local_runtime",
+        )
+
+    @staticmethod
+    def _format_messages(messages: tuple) -> list[dict[str, Any]]:
+        formatted = []
+        for message in messages:
+            if message.role == "tool" and message.tool_result:
+                result = message.tool_result.result
+                content = (
+                    json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                    if isinstance(result, (dict, list))
+                    else str(result)
+                )
+                formatted.append({
+                    "role": "tool",
+                    "tool_name": message.tool_result.name,
+                    "content": content,
+                })
+            elif message.role == "assistant" and message.tool_calls:
+                formatted.append({
+                    "role": "assistant",
+                    "content": message.content or "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            }
+                        }
+                        for call in message.tool_calls
+                    ],
+                })
+            else:
+                formatted.append({
+                    "role": message.role,
+                    "content": message.content,
+                })
+        return formatted
+
+    def generate(
+        self,
+        request: GenerationRequest,
+        cancel_event: Any = None,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> GenerationResponse:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("inference cancelled")
+
+        tools = []
+        for item in request.tools:
+            converted = openai_tool(item)
+            if converted is not None:
+                tools.append(converted)
+
+        context_limit = (
+            request.context_limit
+            or getattr(self.config, "context_limit", None)
+            or 8192
+        )
+        payload: dict[str, Any] = {
+            "model": request.model or self.model_id,
+            "messages": self._format_messages(request.messages),
+            "stream": False,
+            "think": True,
+            "keep_alive": "10m",
+            "options": {
+                "num_ctx": max(2048, min(int(context_limit), 32768)),
+                "temperature": 0.2,
+            },
+        }
+        if tools:
+            payload["tools"] = tools
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        http_request = urllib.request.Request(
+            self.base_url + "/api/chat",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        started = time.perf_counter()
+        try:
+            with urllib.request.urlopen(
+                http_request,
+                timeout=self.config.timeout_seconds,
+            ) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise ProviderConnectionError(
+                    "Ollama could not find the selected model. Download it from Model Hub first.",
+                    self.config.provider_id,
+                    request.model,
+                    exc.code,
+                ) from None
+            raise ProviderConnectionError(
+                f"Local Ollama request failed with HTTP {exc.code}.",
+                self.config.provider_id,
+                request.model,
+                exc.code,
+            ) from None
+        except (OSError, urllib.error.URLError) as exc:
+            raise ProviderConnectionError(
+                "Local Ollama server is unavailable. Start Ollama and retry.",
+                self.config.provider_id,
+                request.model,
+            ) from exc
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ProviderMalformedResponseError(
+                "Ollama returned an invalid response.",
+                self.config.provider_id,
+                request.model,
+            ) from exc
+
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("inference cancelled")
+
+        message = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(message, dict):
+            raise ProviderMalformedResponseError(
+                "Ollama returned no assistant message.",
+                self.config.provider_id,
+                request.model,
+            )
+
+        raw_calls = message.get("tool_calls") or []
+        if len(raw_calls) > 1:
+            raise ProviderMalformedResponseError(
+                "Ollama returned multiple tool calls; Chimera currently executes one call at a time.",
+                self.config.provider_id,
+                request.model,
+            )
+
+        parsed_calls = []
+        for raw_call in raw_calls:
+            function = raw_call.get("function", {}) if isinstance(raw_call, dict) else {}
+            name = function.get("name")
+            arguments = function.get("arguments", {})
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    arguments = None
+            if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+                raise ProviderMalformedResponseError(
+                    "Ollama returned a malformed tool call.",
+                    self.config.provider_id,
+                    request.model,
+                )
+            parsed_calls.append(ToolCall(
+                id=str(raw_call.get("id") or uuid.uuid4().hex),
+                name=name,
+                arguments=arguments,
+            ))
+
+        content = message.get("content") or ""
+        if not isinstance(content, str):
+            raise ProviderMalformedResponseError(
+                "Ollama returned a non-text assistant message.",
+                self.config.provider_id,
+                request.model,
+            )
+        if on_delta and content:
+            on_delta(content)
+
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        input_tokens = int(data.get("prompt_eval_count") or len(str(payload["messages"])) // 4)
+        output_tokens = int(data.get("eval_count") or len(content) // 4)
+        usage = self.accountant.record_usage(
+            provider_id=self.config.provider_id,
+            model_id=request.model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            duration_ms=duration_ms,
+            task_id=request.task_id,
+            session_id=request.session_id,
+            provenance=self.provenance,
+        )
+        return GenerationResponse(
+            content=content,
+            tool_calls=tuple(parsed_calls),
+            usage=usage,
+            model=request.model,
+            provider_id=self.config.provider_id,
+        )
