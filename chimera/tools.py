@@ -1,4 +1,4 @@
-"""Trusted, bounded workspace operations; no shell or generated-code execution."""
+"""Trusted workspace operations and approval-gated local computer capabilities."""
 from dataclasses import dataclass, asdict
 from pathlib import Path
 import fnmatch, hashlib, json, ntpath, os
@@ -41,6 +41,7 @@ OPERATIONS = {
     "computer.inspect_window": {"description": "List authorized app windows. Pass only session_id; returns hwnd/title. Use returned hwnd with computer.inspect_elements, not this tool.", "arguments": {"session_id": "string"}, "permission": "computer.observe"},
     "computer.inspect_pattern_support": {"description": "Inspect supported semantic patterns for an observed element", "arguments": {"session_id": "string", "reference_id": "string"}, "permission": "computer.observe"},
     "computer.launch": {"description": "Launch one installed Windows app after approval. EXACTLY one argument: executable (string), e.g. Notepad. Never pass browser_name or app_name.", "arguments": {"executable": "string"}, "permission": "computer.launch"},
+    "computer.run_command": {"description": "Run an exact local shell command as the signed-in user in an existing absolute working directory. Broad command-line access for scripts, development tools, package managers and OS utilities. Always requires Build Mode and a separate approval showing the exact command, cwd and timeout. No hidden elevation or approval bypass. Output is captured and bounded.", "arguments": {"command": "string", "cwd": "string", "timeout_seconds": "integer"}, "permission": "computer.execute"},
     "computer.screenshot": {"description": "Capture a fresh window observation from an operator-authorized application", "arguments": {"session_id": "string", "hwnd": "integer", "path": "string"}, "permission": "computer.screenshot"},
     "computer.inspect_visual_target": {"description": "Capture a freshly observed, foreground, authorized UIA element and describe it with an explicitly configured local vision GGUF. Requires screenshot approval. Returns visual observations only; it does not prove any action completed.", "arguments": {"session_id": "string", "reference_id": "string", "question": "string"}, "permission": "computer.screenshot"},
     "computer.cua_list_apps": {"description": "List applications reported by the optional Cua Driver background desktop backend. Read-only; does not authorize any application.", "arguments": {}, "permission": "computer.observe"},
