@@ -43,7 +43,7 @@ def _ollama_profile(**overrides):
         "hosted": False,
         "display_name": "Gemma 4 31B Thinking",
         "base_url": "http://127.0.0.1:11434",
-        "context_limit": 32768,
+        "context_limit": 4096,
         "tool_calling": True,
         "structured_output": True,
         "dialect": "ollama",
@@ -91,7 +91,7 @@ def test_ollama_adapter_uses_loopback_and_normalizes_tool_call(monkeypatch, tmp_
         dialect=ApiDialect.OLLAMA,
         hosted=False,
         base_url="http://127.0.0.1:11434",
-        context_limit=32768,
+        context_limit=4096,
     )
     config.default_model = "gemma4:31b"
     provider = OllamaAdapter(config, accountant=UniversalUsageAccountant(tmp_path / "usage.json"))
@@ -116,7 +116,7 @@ def test_ollama_adapter_uses_loopback_and_normalizes_tool_call(monkeypatch, tmp_
 
     assert captured["url"] == "http://127.0.0.1:11434/api/chat"
     assert captured["payload"]["model"] == "gemma4:31b"
-    assert captured["payload"]["options"]["num_ctx"] == 32768
+    assert captured["payload"]["options"]["num_ctx"] == 4096
     assert captured["payload"]["think"] is True
     assert captured["payload"]["tools"][0]["function"]["name"] == "application.blender.create_scene"
     assert result.tool_calls[0].name == "application.blender.create_scene"
