@@ -14,6 +14,7 @@ from .agent_runtime import AgentRuntime, AgentSessionStore
 from .goals import GoalStore
 from .workflow_integration import AgenticWorkflowOrchestrator
 from .builtin_capabilities import BUILTIN_CAPABILITIES
+from .providers.ollama_manager import OllamaModelManager, DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL
 try: import flet as ft
 except ImportError: ft = None
 
@@ -108,6 +109,25 @@ def traceability_rows(trace):
         rows.append((f"{item['requirement_id']} / {item.get('criterion_id') or 'NO CRITERION'}", coverage, item["requirement"] + "\n" + (item.get("proposal_intent") or "No proposal coverage recorded.") + "\n" + (item.get("unresolved") or "")))
     return rows
 
+class _UnconfiguredAgentProvider:
+    """Prevents an implicit fallback to the retired small local GGUF model."""
+
+    class _Config:
+        model_path = None
+
+    config = _Config()
+
+    def decide(self, messages, catalog, session=None, cancel_event=None):
+        raise RuntimeError(
+            "No agent model is selected. Open Model Hub and download Qwen3.5 4B."
+        )
+
+    def converse(self, messages, session=None, cancel_event=None, on_delta=None):
+        raise RuntimeError(
+            "No agent model is selected. Open Model Hub and download Qwen3.5 4B."
+        )
+
+
 def launch(registry):
     if ft is None: raise RuntimeError("Flet is not installed; run python -m pip install flet")
     return ft.run(lambda page: MainWindow(page, registry))
@@ -138,10 +158,30 @@ class MainWindow:
         self.agent_store = AgentSessionStore(registry.data_dir / "chimera.db")
         self.goal_store = GoalStore(registry.data_dir / "chimera.db")
         self.profile_store = ModelProfileStore(registry.data_dir / "model_profiles.json")
+        # Retain legacy llama.cpp settings for migration, but never make that
+        # runtime the agent's implicit brain. An operator-selected profile is
+        # required before the agent can reason or request tools.
         self.local_provider = LocalModelProvider(config_from_env())
-        self.agent_runtime = AgentRuntime(self.agent_store, self.local_provider, self.profile_store)
+        self.agent_runtime = AgentRuntime(
+            self.agent_store, _UnconfiguredAgentProvider(), self.profile_store
+        )
         self.active_page = "chat"
         self.agent_session_id = self.agent_runtime.create_session(self.workspace_path)
+        default_profile_id = self.profile_store.default()
+        default_profile = next(
+            (
+                item for item in self.profile_store.list()
+                if item.profile_id == default_profile_id and item.enabled and not item.hosted
+            ),
+            None,
+        )
+        if default_profile:
+            self.agent_runtime.set_session_model(
+                self.agent_session_id, default_profile.profile_id, local_only=True
+            )
+            self.model_boot_status = "selected"
+        else:
+            self.model_boot_status = "no_model"
         self.conversation_messages = []
         self.pending_agent_approval = None; self.live_events = []
         self.live_event_count = 0
@@ -160,8 +200,8 @@ class MainWindow:
         self.body = ft.Container(expand=True, padding=ft.Padding.all(0)); self.drawer = self._drawer(); self._show_overview()
         self.shell = ft.Column([self._topbar(), ft.Stack([self.body, self.drawer], expand=True), self._statusbar()], expand=True, spacing=0)
         if not self._show_intro(): page.add(self.shell)
-        # Keep a configured local model resident before the first prompt.
-        page.run_task(self._warm_local_model)
+        # No model is loaded or downloaded on startup. Model Hub performs
+        # the explicit local model download and selection flow.
     def _show_intro(self):
         if str(__import__("os").environ.get("CHIMERA_INTRO", "0")).lower() in ("0", "false", "off"): return False
         asset = Path(__file__).resolve().parent.parent / "assets" / "chimera_intro.gif"
@@ -220,9 +260,45 @@ class MainWindow:
         return ft.Container(ft.Column([ft.Text("NAVIGATION", color=MUTED, size=10), *buttons], spacing=3), width=210, right=18, top=10, bgcolor=SURFACE, border=ft.Border.all(1, BORDER), padding=ft.Padding.all(14), visible=False, shadow=ft.BoxShadow(blur_radius=18, color="#000000"))
     def _toggle_drawer(self, e=None): self.drawer.visible = not self.drawer.visible; self.page.update()
     def _navigate(self, handler): self.drawer.visible = False; handler(); self.page.update()
+    def _selected_agent_profile(self):
+        try:
+            selection = self.agent_store.session_model(self.agent_session_id)
+            profile_id = selection.get("profile_id")
+            if not profile_id:
+                return None
+            return next(
+                (
+                    item for item in self.profile_store.list()
+                    if item.profile_id == profile_id and item.enabled
+                ),
+                None,
+            )
+        except Exception:
+            return None
+
     def _runtime_state(self):
-        status = check_status(config_from_env())
-        return "RUNTIME: CONFIGURED" if status.state == "ready" else f"RUNTIME: {status.state.upper()}"
+        profile = self._selected_agent_profile()
+        if profile is None:
+            return "RUNTIME: NO AGENT MODEL"
+        if profile.hosted:
+            return "RUNTIME: HOSTED PROFILE SELECTED"
+        if getattr(profile, "dialect", None) == "ollama":
+            manager = OllamaModelManager()
+            if not manager.server_ready():
+                return "RUNTIME: OLLAMA OFFLINE"
+            try:
+                installed = manager.installed_models()
+            except Exception:
+                return "RUNTIME: OLLAMA UNAVAILABLE"
+            ready = any(
+                name == profile.model_id or name.startswith(profile.model_id + ":")
+                for name in installed
+            )
+            return "RUNTIME: QWEN3.5 READY" if ready else "RUNTIME: MODEL DOWNLOAD REQUIRED"
+        if getattr(profile, "dialect", None) == "llama_cpp":
+            status = check_status(self.local_provider.config)
+            return "RUNTIME: LEGACY LOCAL READY" if status.state == "ready" else "RUNTIME: LEGACY LOCAL OFFLINE"
+        return "RUNTIME: LOCAL PROFILE SELECTED"
     def _statusbar(self):
         try:
             custom_caps = len(self.registry.list())
@@ -580,9 +656,36 @@ class MainWindow:
     def _show_model_hub(self, e=None):
         self.active_page = "model"
         profiles = self.profile_store.list()
-        self.hub_id = ft.TextField(label="Profile ID", hint_text="e.g. local-llama-3b", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
-        self.hub_provider = ft.TextField(label="Provider ID", hint_text="e.g. llama_cpp or openai", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
-        self.hub_model = ft.TextField(label="Model ID or GGUF path", hint_text="Model name or full local .gguf path", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
+        qwen_state = "Ollama is not running"
+        try:
+            manager = OllamaModelManager()
+            if manager.server_ready():
+                installed = manager.installed_models()
+                qwen_state = (
+                    "Qwen3.5 4B is downloaded"
+                    if any(name == DEFAULT_OLLAMA_MODEL or name.startswith(DEFAULT_OLLAMA_MODEL + ":") for name in installed)
+                    else "Ollama is ready; Qwen3.5 4B needs downloading"
+                )
+        except Exception as exc:
+            qwen_state = f"Local runtime unavailable: {str(exc)[:160]}"
+        qwen_panel = ft.Container(
+            ft.Column([
+                ft.Text("OPEN-WEIGHT AGENT MODEL", color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
+                ft.Text("Qwen3.5 4B · local inference · native tool calling · no hosted fallback", color=TEXT, size=15, weight=ft.FontWeight.BOLD),
+                ft.Text("Download is operator-triggered. Chimera will use an 8K context by default and keep execution behind its registered-tool permission gates.", color=SECONDARY, size=11),
+                ft.Text(qwen_state, color=MUTED, size=10),
+                self._button(
+                    "DOWNLOAD QWEN3.5 4B  /  SET AS DEFAULT",
+                    self._download_qwen_model,
+                    disabled=getattr(self, "model_verifying", False),
+                ),
+            ], spacing=8),
+            bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=12,
+            padding=ft.Padding.all(18), width=940,
+        )
+        self.hub_id = ft.TextField(label="Profile ID", hint_text="e.g. qwen3.5-4b-local", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
+        self.hub_provider = ft.TextField(label="Provider ID", hint_text="e.g. ollama or openai", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
+        self.hub_model = ft.TextField(label="Model ID or GGUF path", hint_text="e.g. qwen3.5:4b or local model path", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
         self.hub_url = ft.TextField(label="API base URL", hint_text="Required only for hosted API profiles", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
         self.hub_secret = ft.TextField(label="API credential", hint_text="Used for this session; not stored in the profile", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, password=True, can_reveal_password=True, expand=True)
         self.hub_tools = ft.Checkbox(label="Allow this provider to request registered tool calls", value=True)
@@ -616,7 +719,7 @@ class MainWindow:
         form = ft.Container(
             ft.Column([
                 ft.Text("Add a model profile", color=TEXT, size=17, weight=ft.FontWeight.BOLD),
-                ft.Text("Local GGUF profiles run on this device. Hosted APIs are used only when you explicitly select that profile.", color=SECONDARY, size=11),
+                ft.Text("Open-weight local models are preferred. Hosted profiles remain separate and are never selected as a fallback.", color=SECONDARY, size=11),
                 ft.Row([self.hub_id, self.hub_provider], spacing=12),
                 ft.Row([self.hub_model, self.hub_url], spacing=12),
                 ft.Row([self.hub_secret, self.hub_dialect], spacing=12),
@@ -632,8 +735,9 @@ class MainWindow:
         )
 
         self._set([
-            self._page_heading("Model hub", "Choose the reasoning provider for this conversation, then inspect its declared capabilities."),
-            form,
+            self._page_heading("Model hub", "Choose the reasoning model that powers Chimera’s planning and tool decisions."),
+            qwen_panel,
+            form
             self._page_heading("Configured profiles", "Profiles are stored locally. Credentials are separate from profile metadata.", eyebrow="MODEL REGISTRY"),
             *(cards or [ft.Container(
                 ft.Text("No model profiles configured yet. Add a local GGUF or an explicitly selected API profile above.", color=MUTED, size=12),
@@ -685,13 +789,63 @@ class MainWindow:
             if hosted and self.hub_secret.value: CredentialStore().set(profile.provider_id, self.hub_secret.value)
             self.hub_secret.value = ""; self._toast("Model profile saved; provider testing remains explicit."); self._show_model_hub()
         except Exception as exc: self._toast(f"Profile save failed: {exc}")
+    async def _download_qwen_model(self, e=None):
+        if getattr(self, "model_verifying", False):
+            return
+        self.model_verifying = True
+        self._toast("Starting the local Qwen3.5 4B download. No hosted model is being used.")
+        try:
+            manager = OllamaModelManager()
+            output = await asyncio.to_thread(manager.pull_model, DEFAULT_OLLAMA_MODEL)
+            profile = ModelProfile(
+                profile_id="qwen3.5-4b-local",
+                provider_id="ollama",
+                model_id=DEFAULT_OLLAMA_MODEL,
+                hosted=False,
+                display_name="Qwen3.5 4B · Local Agent",
+                base_url="http://127.0.0.1:11434",
+                context_limit=8192,
+                modalities=("text",),
+                streaming=True,
+                tool_calling=True,
+                structured_output=True,
+                capability_evidence="downloaded_open_weight_local_model",
+                enabled=True,
+                dialect="ollama",
+            )
+            self.profile_store.save(profile)
+            self.profile_store.set_default(profile.profile_id)
+            self.agent_runtime.set_session_model(
+                self.agent_session_id, profile.profile_id, local_only=True
+            )
+            self.model_boot_status = "ready"
+            self.local_verification = None
+            self._toast("Qwen3.5 4B downloaded and selected. Chimera is now using the local Ollama provider.")
+            self._show_model_hub()
+            self._refresh_runtime_indicators()
+        except Exception as exc:
+            self._toast(f"Qwen3.5 download failed: {exc}")
+        finally:
+            self.model_verifying = False
+
     def _toggle_model(self, profile_id):
         try:
             profile = next(p for p in self.profile_store.list() if p.profile_id == profile_id); self.profile_store.set_enabled(profile_id, not profile.enabled); self._show_model_hub()
         except Exception as exc: self._toast(f"Profile update failed: {exc}")
     def _set_default_model(self, profile_id):
-        try: self.profile_store.set_default(profile_id); self._toast("Default model updated."); self._show_model_hub()
-        except Exception as exc: self._toast(f"Default model update failed: {exc}")
+        try:
+            profile = next((item for item in self.profile_store.list() if item.profile_id == profile_id), None)
+            if profile is None or not profile.enabled:
+                raise ValueError("Enabled model profile not found")
+            if profile.hosted:
+                raise ValueError("Hosted models cannot be selected as Chimera's local default")
+            self.profile_store.set_default(profile_id)
+            self.agent_runtime.set_session_model(self.agent_session_id, profile_id, local_only=True)
+            self._toast("Local default updated and selected for this chat.")
+            self._show_model_hub()
+            self._refresh_runtime_indicators()
+        except Exception as exc:
+            self._toast(f"Default model update failed: {exc}")
     def _remove_model(self, profile_id):
         def confirm(_=None):
             try:
@@ -998,7 +1152,8 @@ class MainWindow:
         except Exception:
             pass
         self.local_provider = LocalModelProvider(config_from_env())
-        self.agent_runtime.provider = self.local_provider
+        # Saving legacy llama.cpp paths does not replace the selected agent
+        # profile and never becomes an implicit agent fallback.
         self.local_verification = None
         self.model_boot_status = "checking"
         self._toast(f"Saved. Provider state: {_upper(check_status(self.local_provider.config).state)}")
@@ -1407,17 +1562,10 @@ class MainWindow:
         self.page.update()
 
     def _active_model_label(self):
-        try:
-            selection = self.agent_store.session_model(self.agent_session_id)
-            profile_id = selection.get("profile_id")
-            if profile_id:
-                profile = next((item for item in self.profile_store.list() if item.profile_id == profile_id), None)
-                if profile:
-                    return profile.display_name or Path(profile.model_path or profile.model_id).name
-            path = self.local_provider.config.model_path
-            return path.name if path else "No local model selected"
-        except Exception:
-            return "Model configuration unavailable"
+        profile = self._selected_agent_profile()
+        if profile is None:
+            return "No agent model selected"
+        return profile.display_name or profile.model_id
 
     def _refresh_runtime_indicators(self):
         local_state = self._runtime_state().replace("RUNTIME: ", "")
@@ -1437,10 +1585,26 @@ class MainWindow:
                 pass
 
     def _model_runtime_summary(self):
+        profile = self._selected_agent_profile()
+        if profile is None:
+            return "AGENT MODEL NOT SET", "Download Qwen3.5 4B in Model Hub to enable the local agent.", ACCENT
+        if profile.hosted:
+            return "HOSTED PROFILE SELECTED", "This profile is used only because it was explicitly selected.", SECONDARY
+        if getattr(profile, "dialect", None) == "ollama":
+            manager = OllamaModelManager()
+            if not manager.server_ready():
+                return "OLLAMA OFFLINE", "Start the local Ollama runtime or use Model Hub to start it during download.", ACCENT
+            try:
+                installed = manager.installed_models()
+            except Exception as exc:
+                return "OLLAMA ERROR", str(exc)[:180], ACCENT
+            if not any(name == profile.model_id or name.startswith(profile.model_id + ":") for name in installed):
+                return "MODEL DOWNLOAD REQUIRED", "Use DOWNLOAD QWEN3.5 4B in Model Hub. No cloud request will be made.", ACCENT
+            return "QWEN3.5 4B READY", "Open-weight model · local Ollama runtime · 8K context cap", FOCUS
         provider = self.local_provider
         config = provider.config
         if not config.model_path:
-            return "MODEL NOT SET", "Choose a local GGUF in the Model Bay.", ACCENT
+            return "LOCAL MODEL NOT READY", "The selected profile does not have a usable local runtime.", ACCENT
         base = check_status(config)
         if base.state != "ready":
             return "RUNTIME OFFLINE", base.detail, ACCENT
