@@ -205,6 +205,7 @@ def test_provider_registry_resolves_explicit_ollama_local_profile():
     provider = get_provider_registry().resolve_from_profile(profile)
     assert isinstance(provider, OllamaAdapter)
     assert provider.model_id == "qwen3.5:4b"
+    assert provider.provenance.value == "LIVE_LOCAL"
 
 
 def test_agent_runtime_inherits_only_local_default_profile(tmp_path):
