@@ -24,6 +24,7 @@ from ..schemas import (
     ToolCall,
 )
 from ..usage import UniversalUsageAccountant
+from ..tool_schemas import responses_tool
 
 
 class OpenAIResponsesAdapter(ModelProvider):
@@ -102,6 +103,14 @@ class OpenAIResponsesAdapter(ModelProvider):
                     "call_id": tr.tool_call_id,
                     "output": json.dumps(tr.result, separators=(",", ":")) if isinstance(tr.result, (dict, list)) else str(tr.result),
                 })
+            elif msg.role == "assistant" and msg.tool_calls:
+                for call in msg.tool_calls:
+                    input_items.append({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": json.dumps(call.arguments, separators=(",", ":")),
+                    })
             else:
                 input_items.append({
                     "role": msg.role,
@@ -118,12 +127,9 @@ class OpenAIResponsesAdapter(ModelProvider):
                 tid = item.get("id", "")
                 if not tid.startswith(("workspace.", "computer.")):
                     continue
-                tools_spec.append({
-                    "type": "function",
-                    "name": tid,
-                    "description": item.get("description", ""),
-                    "parameters": {"type": "object", "properties": item.get("arguments", {})},
-                })
+                converted = responses_tool(item)
+                if converted is not None:
+                    tools_spec.append(converted)
             if tools_spec:
                 payload["tools"] = tools_spec
 
