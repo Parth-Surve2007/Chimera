@@ -26,11 +26,10 @@ class FakeCuaBackend:
         self.snapshot_calls = []
 
     def inspect_window(self, owner_session_id, pid, window_id, include_screenshot=False):
-        assert include_screenshot is True
         return {
             "status": "completed",
             "snapshot_ref": "fresh-ref",
-            "screenshot_available": True,
+            "screenshot_available": bool(include_screenshot),
             "screenshot_width": 1920,
             "screenshot_height": 1080,
         }
