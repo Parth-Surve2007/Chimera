@@ -679,7 +679,7 @@ class MainWindow:
             ft.Column([
                 ft.Text("OPEN-WEIGHT AGENT MODEL", color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
                 ft.Text("Gemma 4 31B Thinking · local inference · native tool calling · no hosted fallback", color=TEXT, size=15, weight=ft.FontWeight.BOLD),
-                ft.Text("Download is operator-triggered. Chimera will use an 8K context by default and keep execution behind its registered-tool permission gates.", color=SECONDARY, size=11),
+                ft.Text("Download is operator-triggered. Chimera starts with a 32K context and supports the model's 256K window when configured; execution stays behind registered-tool permission gates.", color=SECONDARY, size=11),
                 ft.Text(gemma_state, color=MUTED, size=10),
                 self._button(
                     "DOWNLOAD GEMMA 4 31B  /  SET AS DEFAULT",
@@ -1632,7 +1632,7 @@ class MainWindow:
                 return "OLLAMA ERROR", str(exc)[:180], ACCENT
             if not any(name == profile.model_id or name.startswith(profile.model_id + ":") for name in installed):
                 return "MODEL DOWNLOAD REQUIRED", "Use DOWNLOAD GEMMA 4 31B in Model Hub. No cloud request will be made.", ACCENT
-            return "GEMMA 4 31B READY", "Open-weight model · local Ollama runtime · 8K context cap", FOCUS
+            return "GEMMA 4 31B READY", "Open-weight model · local Ollama runtime · 32K default context, 256K max", FOCUS
         provider = self.local_provider
         config = provider.config
         if not config.model_path:
