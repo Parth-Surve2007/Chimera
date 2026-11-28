@@ -68,9 +68,15 @@ class OllamaAdapter(ModelProvider):
     @staticmethod
     def _validate_local_url(value: str) -> None:
         parsed = urllib.parse.urlparse(value)
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
         if (
             parsed.scheme != "http"
             or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or port not in (None, 11434)
+            or parsed.path not in ("", "/")
             or parsed.username
             or parsed.password
             or parsed.query
