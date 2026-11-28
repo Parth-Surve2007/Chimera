@@ -155,10 +155,13 @@ class ProviderRegistry:
         )
         setattr(config, "default_model", getattr(profile, "model_id", "default"))
 
+        resolved_provenance = (
+            provenance if hosted else ExecutionProvenance.LIVE_LOCAL
+        )
         return self.create_provider(
             config,
             credentials=credentials,
-            provenance=provenance,
+            provenance=resolved_provenance,
             local_provider=local_provider,
             accountant=accountant,
         )
