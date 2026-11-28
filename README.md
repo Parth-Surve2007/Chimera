@@ -265,7 +265,8 @@ Local-first is an architectural choice, not just a badge.
 - Python 3.11 or newer for a source checkout.
 - Internet access during initial dependency installation.
 - WinGet for optional companion-app setup.
-- A local GGUF model and matching llama.cpp executable for local inference.
+- **Recommended local agent setup:** install the Ollama desktop runtime, then download Qwen3.5 4B from Chimera's Model Hub.
+- **Legacy local setup (optional):** a GGUF model and matching llama.cpp executable.
 
 ### 1. Clone the repository
 
