@@ -14,6 +14,7 @@ class ApiDialect(str, enum.Enum):
     GEMINI_INTERACTIONS = "gemini_interactions"
     META_MODEL_API = "meta_model_api"
     LLAMA_CPP = "llama_cpp"
+    OLLAMA = "ollama"
     CUSTOM = "custom"
 
 
