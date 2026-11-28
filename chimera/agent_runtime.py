@@ -276,7 +276,19 @@ class AgentRuntime:
 
     def create_session(self, workspace: Path | None = None, mode: str = "plan") -> str:
         model = str(getattr(getattr(self.provider, "config", None), "model_path", "")) or None
-        return self.store.create_session(workspace, model, mode)
+        session_id = self.store.create_session(workspace, model, mode)
+        if self.profile_store:
+            default_id = self.profile_store.default()
+            default_profile = next(
+                (
+                    item for item in self.profile_store.list()
+                    if item.profile_id == default_id and item.enabled and not item.hosted
+                ),
+                None,
+            )
+            if default_profile is not None:
+                self.store.set_session_model(session_id, default_profile.profile_id, local_only=True)
+        return session_id
 
     def set_session_model(self, session_id: str, profile_id: str | None, local_only: bool = True):
         if self.profile_store and profile_id:
