@@ -455,6 +455,7 @@ class CommandSessionManager:
                 "root_exited": root_exited,
                 "live_descendant_processes": live_descendant_count,
                 "process_tree_exited": record.process_tree_exited,
+                "timed_out": record.timed_out,
                 "termination_reason": record.termination_reason,
                 "output": selected,
                 "next_sequence": next_sequence,
