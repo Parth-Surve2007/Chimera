@@ -68,3 +68,59 @@ def test_plan_mode_allows_screenshot_observation_but_not_desktop_mutation():
     assert TaskPolicy.validate("plan", "computer.screenshot", "computer.screenshot")
     with pytest.raises(PermissionError, match="Plan Mode is read-only"):
         TaskPolicy.validate("plan", "computer.cua_click", "computer.input")
+
+
+def test_interactive_terminal_tools_are_registered_with_plan_read_only_status(tmp_path):
+    operations = tool_catalog()["operations"]
+    assert operations["computer.start_command"]["permission"] == "computer.execute"
+    assert operations["computer.command_status"]["permission"] == "computer.observe"
+    assert operations["computer.write_command_stdin"]["permission"] == "computer.execute"
+    assert operations["computer.stop_command"]["permission"] == "computer.execute"
+
+    assert TaskPolicy.validate("plan", "computer.command_status", "computer.observe")
+    for tool in ("computer.start_command", "computer.write_command_stdin", "computer.stop_command"):
+        with pytest.raises(PermissionError, match="Plan Mode is read-only"):
+            TaskPolicy.validate("plan", tool, "computer.execute")
+
+
+def test_interactive_terminal_tools_are_offered_without_desktop_authorization(tmp_path):
+    runtime = AgentRuntime(AgentSessionStore(tmp_path / "chimera.db"), UnusedProvider())
+    session_id = runtime.create_session(mode="build")
+    catalog = runtime._protocol_catalog(runtime.store.session(session_id))
+    available = {item["id"] for item in catalog["tools"]}
+    assert {
+        "computer.start_command",
+        "computer.command_status",
+        "computer.write_command_stdin",
+        "computer.stop_command",
+    }.issubset(available)
+
+
+def test_interactive_terminal_arguments_are_strict_and_bounded(tmp_path):
+    cwd = str(tmp_path.resolve())
+    AgentRuntime._validate_arguments(
+        "computer.start_command",
+        {"command": "python -u server.py", "cwd": cwd, "timeout_seconds": 120},
+    )
+    AgentRuntime._validate_arguments(
+        "computer.command_status",
+        {"command_session_id": "abc", "after_sequence": 0, "wait_seconds": 2},
+    )
+    AgentRuntime._validate_arguments(
+        "computer.write_command_stdin",
+        {"command_session_id": "abc", "input": "yes", "send_newline": True},
+    )
+    AgentRuntime._validate_arguments(
+        "computer.stop_command",
+        {"command_session_id": "abc", "grace_seconds": 2},
+    )
+    with pytest.raises(ValueError, match="wait_seconds"):
+        AgentRuntime._validate_arguments(
+            "computer.command_status",
+            {"command_session_id": "abc", "wait_seconds": 11},
+        )
+    with pytest.raises(ValueError, match="unsupported arguments"):
+        AgentRuntime._validate_arguments(
+            "computer.stop_command",
+            {"command_session_id": "abc", "force": True},
+        )
