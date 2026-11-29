@@ -275,7 +275,7 @@ def test_run_command_capture_preserves_utf8_split_across_pipe_reads(monkeypatch,
         pid = 987654324
 
         def __init__(self):
-            self.stdout = FakePipe([b"caf\xc3", b"\xa9 😀"])
+            self.stdout = FakePipe([b"caf\xc3", b"\xa9 \xf0\x9f", b"\x98\x80"])
             self.stderr = FakePipe([])
             self.returncode = 0
 
