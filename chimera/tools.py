@@ -1,7 +1,7 @@
 """Trusted workspace operations and approval-gated local computer capabilities."""
 from dataclasses import dataclass, asdict
 from pathlib import Path
-import fnmatch, hashlib, json, ntpath, os
+import fnmatch, hashlib, json, ntpath, os, stat, uuid
 
 MAX_FILE = 2_000_000
 CREATE_FILE_SUFFIXES = {
@@ -31,6 +31,7 @@ OPERATIONS = {
     "read_text": {"description": "Read a bounded UTF-8 text file", "arguments": {"path": "string"}, "permission": "workspace.read"},
     "create_artifact": {"description": "Create a new Markdown or text artifact in the execution output directory", "arguments": {"name": "string", "content": "string"}, "permission": "execution.write"},
     "create_file": {"description": "Create a new plain-text or source file inside the attached workspace without overwriting existing files. Supports .txt and common text/source extensions. The path must be workspace-relative.", "arguments": {"path": "string", "content": "string"}, "permission": "execution.write"},
+    "edit_file": {"description": "Safely patch one exact, unique text in an existing workspace source/text file. Supply the current SHA-256 from inspect_file, the exact old_text, and new_text. Refuses stale hashes, ambiguous matches, links, and paths outside the workspace. Writes atomically and requires explicit Build Mode approval.", "arguments": {"path": "string", "expected_sha256": "string", "old_text": "string", "new_text": "string"}, "permission": "execution.write"},
     "create_document": {"description": "Create a real Microsoft Word .docx document in the attached workspace. Provide a workspace-relative .docx path, document title, and content. Does not require Microsoft Word to be installed.", "arguments": {"path": "string", "title": "string", "content": "string"}, "permission": "execution.write"},
     "create_pdf": {"description": "Create a genuine, parseable PDF in the attached workspace from supplied text. Requires explicit Build Mode approval; verifies extracted text, page count, file size and SHA-256 before returning.", "arguments": {"path": "string", "title": "string", "content": "string"}, "permission": "execution.write"},
     "computer.list_applications": {"description": "List currently visible Windows applications and observed window identities", "arguments": {}, "permission": "computer.observe"},
@@ -173,6 +174,120 @@ class WorkspaceTools:
                 path = self._path(arguments.get("path")); stat = path.stat()
                 if stat.st_size > MAX_FILE: raise ValueError("file exceeds the inspect limit")
                 return OperationResult(operation_id, "completed", {"path": str(path.relative_to(self.workspace)), "bytes": stat.st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "is_text_candidate": path.suffix.casefold() in {".py", ".js", ".ts", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}})
+            if operation_id == "edit_file":
+                relative = arguments.get("path")
+                expected_sha256 = arguments.get("expected_sha256")
+                old_text = arguments.get("old_text")
+                new_text = arguments.get("new_text")
+                if not isinstance(relative, str) or not relative.strip():
+                    raise ValueError("file path must be a non-empty workspace-relative path")
+                normalized = relative.replace("\\", "/")
+                drive, _tail = ntpath.splitdrive(relative)
+                parts = normalized.split("/")
+                if (
+                    normalized.startswith("/")
+                    or Path(relative).is_absolute()
+                    or drive
+                    or any(part in {"", ".", ".."} for part in parts)
+                ):
+                    raise ValueError("edit path must be a normalized workspace-relative path without traversal")
+                if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(
+                    char not in "0123456789abcdefABCDEF" for char in expected_sha256
+                ):
+                    raise ValueError("expected_sha256 must be a 64-character hexadecimal SHA-256")
+                if not isinstance(old_text, str) or not old_text:
+                    raise ValueError("old_text must be non-empty so the edit has an exact anchor")
+                if len(old_text.encode("utf-8")) > MAX_FILE:
+                    raise ValueError("old_text exceeds the 2 MB edit limit")
+                if not isinstance(new_text, str) or len(new_text.encode("utf-8")) > MAX_FILE:
+                    raise ValueError("new_text exceeds the 2 MB edit limit")
+                target = self._path(relative)
+                if target.suffix.casefold() not in CREATE_FILE_SUFFIXES:
+                    raise ValueError("edit_file supports only known text and source-code extensions")
+                # Do not edit a symlink or traverse a linked directory, even if
+                # the resolved target happens to remain inside the workspace.
+                cursor = self.workspace
+                for part in parts:
+                    cursor = cursor / part
+                    if cursor.is_symlink():
+                        raise ValueError("edit_file refuses symlinked paths")
+                    if os.name == "nt" and cursor.exists():
+                        attributes = getattr(cursor.lstat(), "st_file_attributes", 0)
+                        if attributes & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                            raise ValueError("edit_file refuses Windows reparse points and junctions")
+                if not target.is_file():
+                    raise ValueError("edit_file target must be an existing regular file")
+                source_bytes = target.read_bytes()
+                if len(source_bytes) > MAX_FILE:
+                    raise ValueError("file exceeds the 2 MB edit limit")
+                source_text = source_bytes.decode("utf-8")
+                current_sha256 = hashlib.sha256(source_bytes).hexdigest()
+                if current_sha256.casefold() != expected_sha256.casefold():
+                    return OperationResult(
+                        operation_id, "blocked",
+                        {"path": target.relative_to(self.workspace).as_posix(),
+                         "expected_sha256": expected_sha256,
+                         "current_sha256": current_sha256,
+                         "conflict": True},
+                        "file changed since it was inspected; no edit was made. Re-read the current file and prepare a fresh patch.",
+                    )
+                match_count = source_text.count(old_text)
+                if match_count != 1:
+                    return OperationResult(
+                        operation_id, "failed",
+                        {"path": target.relative_to(self.workspace).as_posix(),
+                         "match_count": match_count,
+                         "current_sha256": current_sha256},
+                        "old_text must match exactly once; no edit was made. Inspect the file and provide a more specific exact block.",
+                    )
+                updated_text = source_text.replace(old_text, new_text, 1)
+                if updated_text == source_text:
+                    return OperationResult(
+                        operation_id, "failed",
+                        {"path": target.relative_to(self.workspace).as_posix(),
+                         "current_sha256": current_sha256},
+                        "the requested patch makes no change",
+                    )
+                updated_bytes = updated_text.encode("utf-8")
+                if len(updated_bytes) > MAX_FILE:
+                    raise ValueError("edited file would exceed the 2 MB size limit")
+                if not approved:
+                    return OperationResult(
+                        operation_id, "awaiting_approval",
+                        {"path": target.relative_to(self.workspace).as_posix(),
+                         "expected_sha256": current_sha256,
+                         "match_count": 1,
+                         "old_text_preview": old_text[:240],
+                         "new_text_preview": new_text[:240]},
+                        "explicit Build Mode approval is required for this exact one-match file patch",
+                    )
+                temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    with temporary.open("x", encoding="utf-8", newline="") as stream:
+                        stream.write(updated_text)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+                    os.replace(temporary, target)
+                finally:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                result_bytes = target.read_bytes()
+                result_sha256 = hashlib.sha256(result_bytes).hexdigest()
+                return OperationResult(
+                    operation_id, "completed",
+                    {"path": target.relative_to(self.workspace).as_posix(),
+                     "bytes_before": len(source_bytes),
+                     "bytes_after": len(result_bytes),
+                     "sha256_before": current_sha256,
+                     "sha256": result_sha256,
+                     "matches_replaced": 1,
+                     "atomic_write": True,
+                     "independent_verification": result_bytes == updated_bytes},
+                )
+
             if operation_id == "search_files":
                 pattern = arguments.get("pattern")
                 if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 240:
