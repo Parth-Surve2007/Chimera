@@ -514,6 +514,10 @@ For application integrations, prefer a manifest-backed connector with explicit p
 </p>
 
 
+### Safe workspace source editing
+
+`workspace.edit_file` patches one exact, unique text block in an existing UTF-8 source or text file. The caller must provide the file's current SHA-256 and the exact old/new text. Chimera rejects stale hashes, multiple matches, symlink/reparse paths, unsupported file types, and edits above 2 MB. It preflights the patch before showing the approval request, writes through a same-directory temporary file followed by an atomic replace, and returns before/after hashes plus an independent byte check. It never silently overwrites a file or applies a fuzzy patch.
+
 ### Interactive local terminal sessions
 
 Chimera can keep approved command-line processes alive for workflows that do not fit a one-shot shell call:
