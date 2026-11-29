@@ -297,3 +297,47 @@ def test_run_command_capture_preserves_utf8_split_across_pipe_reads(monkeypatch,
     assert result["status"] == "completed"
     assert result["stdout"] == "café 😀"
     assert result["stdout_truncated"] is False
+
+
+def test_run_command_timeout_terminates_observed_descendant_process(monkeypatch, tmp_path):
+    import base64
+    import os
+    import shlex
+    import subprocess
+    import sys
+    import time
+
+    import psutil
+
+    child_code = "import time; time.sleep(30)"
+    encoded_child = base64.b64encode(child_code.encode("utf-8")).decode("ascii")
+    parent_code = (
+        "import base64,subprocess,sys,time; "
+        f"child=subprocess.Popen([sys.executable,'-c',base64.b64decode('{encoded_child}').decode()]); "
+        "print(child.pid,flush=True); time.sleep(30)"
+    )
+    parts = [sys.executable, "-c", parent_code]
+    command = subprocess.list2cmdline(parts) if os.name == "nt" else shlex.join(parts)
+
+    result = WindowsComputerUse().run_command(
+        command, str(tmp_path), timeout_seconds=1, approved=True
+    )
+
+    assert result["status"] == "timed_out"
+    assert result["timed_out"] is True
+    assert result["output_streams_drained"] is True
+    child_pid_text = result["stdout"].strip().splitlines()
+    assert child_pid_text, result
+    child_pid = int(child_pid_text[-1])
+
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            child = psutil.Process(child_pid)
+            if not child.is_running() or child.status() == psutil.STATUS_ZOMBIE:
+                break
+        except psutil.NoSuchProcess:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"command descendant {child_pid} survived the timeout")
