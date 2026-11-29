@@ -1,7 +1,7 @@
 """Trusted workspace operations and approval-gated local computer capabilities."""
 from dataclasses import dataclass, asdict
 from pathlib import Path
-import fnmatch, hashlib, json, ntpath, os, stat, uuid
+import fnmatch, hashlib, json, ntpath, os, stat as stat_module, uuid
 
 MAX_FILE = 2_000_000
 CREATE_FILE_SUFFIXES = {
@@ -267,7 +267,7 @@ class WorkspaceTools:
                         stream.write(updated_text)
                         stream.flush()
                         os.fsync(stream.fileno())
-                    os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+                    os.chmod(temporary, stat_module.S_IMODE(target.stat().st_mode))
                     # Recheck immediately before the atomic swap so a user
                     # edit made after preflight/approval is never overwritten.
                     latest_bytes = target.read_bytes()
