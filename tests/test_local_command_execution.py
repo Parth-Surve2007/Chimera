@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import pytest
 
 from chimera.agent_runtime import AgentRuntime, AgentSessionStore
@@ -260,3 +258,42 @@ def test_run_command_timeout_kills_process_and_reports_timeout(monkeypatch, tmp_
     assert result["timed_out"] is True
     assert result["return_code"] == -9
     assert process.killed is True
+
+
+def test_run_command_capture_preserves_utf8_split_across_pipe_reads(monkeypatch, tmp_path):
+    class FakePipe:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+
+        def read(self, _size):
+            return self.chunks.pop(0) if self.chunks else b""
+
+        def close(self):
+            return None
+
+    class FakeProcess:
+        pid = 987654324
+
+        def __init__(self):
+            self.stdout = FakePipe([b"caf\xc3", b"\xa9 😀"])
+            self.stderr = FakePipe([])
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    process = FakeProcess()
+    monkeypatch.setattr(
+        "chimera.computer_use.subprocess.Popen",
+        lambda *_args, **_kwargs: process,
+    )
+    result = WindowsComputerUse().run_command(
+        "unicode-output", str(tmp_path), timeout_seconds=10, approved=True
+    )
+
+    assert result["status"] == "completed"
+    assert result["stdout"] == "café 😀"
+    assert result["stdout_truncated"] is False
