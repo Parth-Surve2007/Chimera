@@ -26,7 +26,7 @@ def _collect_until(manager, command_session_id, owner, expected, timeout=10):
         text = "".join(item["text"] for item in collected)
         if expected in text:
             return latest, text
-        if latest["process_status"] not in {"running"}:
+        if latest["process_status"] not in {"running", "draining"}:
             # Give the output reader one final chance to drain the closed pipe.
             latest = manager.status(
                 command_session_id,
@@ -89,7 +89,7 @@ def test_interactive_command_session_supports_stdout_stdin_and_completion(tmp_pa
         )
         assert "received:confirm" in output
         deadline = time.monotonic() + 5
-        while completed["process_status"] == "running" and time.monotonic() < deadline:
+        while completed["process_status"] in {"running", "draining"} and time.monotonic() < deadline:
             completed = manager.status(
                 command_session_id,
                 owner_session_id="conversation-a",
@@ -200,5 +200,57 @@ def test_command_session_runtime_timeout_stops_the_process(tmp_path):
         assert latest is not None
         assert latest["process_status"] == "timed_out"
         assert latest["termination_reason"] == "timeout"
+    finally:
+        manager.close_all()
+
+
+def test_command_status_pages_output_without_skipping_unread_chunks(tmp_path):
+    script = tmp_path / "paged_output.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.write('x' * 40000)\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    manager = CommandSessionManager()
+    try:
+        started = manager.start(
+            _command_for(script), tmp_path, 30,
+            owner_session_id="conversation-a", approved=True,
+        )
+        command_session_id = started["command_session_id"]
+        deadline = time.monotonic() + 10
+        latest = None
+        while time.monotonic() < deadline:
+            latest = manager.status(
+                command_session_id,
+                owner_session_id="conversation-a",
+                wait_seconds=1,
+            )
+            if latest["process_status"] == "completed":
+                break
+        assert latest is not None
+        assert latest["process_status"] == "completed"
+
+        first = manager.status(
+            command_session_id,
+            owner_session_id="conversation-a",
+            after_sequence=0,
+        )
+        first_text = "".join(item["text"] for item in first["output"])
+        assert 0 < len(first_text) <= 24000
+        assert first["more_output_available"] is True
+        assert first["output_truncated"] is False
+
+        second = manager.status(
+            command_session_id,
+            owner_session_id="conversation-a",
+            after_sequence=first["next_sequence"],
+        )
+        second_text = "".join(item["text"] for item in second["output"])
+        assert first["next_sequence"] < second["next_sequence"]
+        assert first_text + second_text == "x" * 40000
+        assert second["more_output_available"] is False
+        assert second["output_truncated"] is False
     finally:
         manager.close_all()
