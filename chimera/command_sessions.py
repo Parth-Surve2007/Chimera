@@ -345,59 +345,47 @@ class CommandSessionManager:
                 pass
             with record.lock:
                 record.active_readers = max(0, record.active_readers - 1)
-                if record.process_exited and record.active_readers == 0:
+                if record.process_tree_exited and record.active_readers == 0:
                     record.finished_at = time.monotonic()
                 record.output_event.set()
 
-    @staticmethod
-    def _terminate_tree(record: _CommandSession, grace_seconds: int, reason: str) -> int | None:
-        process = record.process
-        if process.poll() is not None:
-            return process.returncode
-        record.termination_reason = reason
-        grace_seconds = max(0, min(int(grace_seconds), 10))
-        try:
-            if os.name == "nt":
-                try:
-                    process.send_signal(signal.CTRL_BREAK_EVENT)
-                except (OSError, ValueError, AttributeError):
-                    pass
-                try:
-                    return process.wait(timeout=grace_seconds)
-                except subprocess.TimeoutExpired:
-                    subprocess.run(
-                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        check=False,
-                    )
-            else:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    return process.wait(timeout=grace_seconds)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            try:
-                return process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return process.wait(timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            try:
-                process.kill()
-                return process.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                return process.poll()
-
     def _watch(self, record: _CommandSession) -> None:
+        deadline = record.started_at + record.timeout_seconds
+        try:
+            while True:
+                self._observe_process_tree(record)
+                root_running = record.process.poll() is None
+                live = self._live_processes(record)
+                live_descendants = any(
+                    candidate.pid != record.process.pid for candidate in live
+                )
+                if not root_running:
+                    with record.lock:
+                        record.process_exited = True
+                        record.return_code = record.process.poll()
+                if not root_running and not live_descendants:
+                    break
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    record.timed_out = True
+                    self._terminate_tree(record, 2, "timeout")
+                    break
+                # Poll often enough to remember short-lived child processes;
+                # the output readers run independently and remain non-blocking.
+                record.output_event.wait(min(0.1, remaining))
+                record.output_event.clear()
+        finally:
+            self._observe_process_tree(record)
+            tree_exited = not self._has_live_processes(record)
+            with record.lock:
+                record.return_code = record.process.poll()
+                record.process_exited = record.return_code is not None
+                record.process_tree_exited = tree_exited
+                if tree_exited and record.active_readers == 0:
+                    record.finished_at = time.monotonic()
+                record.output_event.set()
+
         try:
             record.process.wait(timeout=record.timeout_seconds)
         except subprocess.TimeoutExpired:
@@ -502,7 +490,7 @@ class CommandSessionManager:
                 "input": text,
                 "send_newline": send_newline,
             }
-        if record.process.poll() is not None or record.process.stdin is None:
+        if not self._has_live_processes(record) or record.process.stdin is None:
             return {"status": "failed", "reason": "command session is no longer accepting input"}
         payload = text + ("\r\n" if send_newline and os.name == "nt" else "\n" if send_newline else "")
         try:
@@ -547,31 +535,34 @@ class CommandSessionManager:
                 "cwd": record.cwd,
                 "grace_seconds": grace_seconds,
             }
-        if record.process.poll() is not None:
+        if not self._has_live_processes(record):
             return {
                 "status": "completed",
                 "process_status": "already_exited",
                 "command_session_id": command_session_id,
                 "return_code": record.process.returncode,
             }
-        return_code = self._terminate_tree(record, grace_seconds, "operator")
+        self._terminate_tree(record, grace_seconds, "operator")
+        tree_exited = not self._has_live_processes(record)
         with record.lock:
             record.return_code = record.process.poll()
-            record.process_exited = True
-            if record.active_readers == 0:
+            record.process_exited = record.return_code is not None
+            record.process_tree_exited = tree_exited
+            if tree_exited and record.active_readers == 0:
                 record.finished_at = time.monotonic()
             record.output_event.set()
         return {
             "status": "completed",
-            "process_status": "stopped",
+            "process_status": "stopped" if tree_exited else "stopping",
             "command_session_id": command_session_id,
-            "return_code": return_code,
+            "return_code": record.return_code,
             "termination_reason": "operator",
+            "process_tree_exited": tree_exited,
         }
 
     def close_all(self) -> None:
         with self._lock:
             records = list(self._sessions.values())
         for record in records:
-            if record.process.poll() is None:
+            if self._has_live_processes(record):
                 self._terminate_tree(record, 1, "runtime_shutdown")
