@@ -173,3 +173,153 @@ def test_agent_runtime_discovers_blender_and_requires_approval_before_creation(t
     assert any(event.event_type == "tool.permission.required" for event in events)
     assert any(event.event_type == "tool.permission.granted" for event in events)
     assert any(event.event_type == "tool.completed" for event in events)
+
+
+def test_blender_open_project_is_approval_gated_and_disables_autoexec(tmp_path, monkeypatch):
+    executable = tmp_path / "blender"
+    executable.write_text("test executable", encoding="utf-8")
+    project = tmp_path / "verified.blend"
+    project.write_bytes(b"existing blend project")
+    monkeypatch.setenv("CHIMERA_BLENDER_EXECUTABLE", str(executable))
+    connector = BlenderConnector()
+
+    calls = []
+
+    def fake_popen(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(pid=4321)
+
+    monkeypatch.setattr(
+        "chimera.applications.connectors.blender_connector.subprocess.Popen",
+        fake_popen,
+    )
+
+    pending = connector.execute_action(
+        "open_project", {"project_path": str(project)}, approved=False
+    )
+    assert pending == {
+        "status": "awaiting_approval",
+        "permission": "blender.project.open",
+    }
+    assert calls == []
+
+    result = connector.execute_action(
+        "open_project", {"project_path": str(project)}, approved=True
+    )
+
+    assert result["status"] == "completed"
+    assert result["launched"] is True
+    assert result["pid"] == 4321
+    assert result["autoexec_disabled"] is True
+    assert calls[0][0] == [str(executable.resolve()), "--disable-autoexec", str(project.resolve())]
+    assert calls[0][1]["shell"] is False
+
+
+def test_blender_open_project_rejects_non_blend_and_missing_paths(tmp_path, monkeypatch):
+    executable = tmp_path / "blender"
+    executable.write_text("test executable", encoding="utf-8")
+    monkeypatch.setenv("CHIMERA_BLENDER_EXECUTABLE", str(executable))
+    connector = BlenderConnector()
+
+    wrong_suffix = tmp_path / "notes.txt"
+    wrong_suffix.write_text("not a blend file", encoding="utf-8")
+    wrong = connector.execute_action(
+        "open_project", {"project_path": str(wrong_suffix)}, approved=True
+    )
+    missing = connector.execute_action(
+        "open_project", {"project_path": str(tmp_path / "missing.blend")}, approved=True
+    )
+
+    assert wrong["status"] == "failed"
+    assert ".blend" in wrong["error"]
+    assert missing["status"] == "failed"
+    assert "unavailable" in missing["error"]
+
+
+class BlenderOpenProjectProvider:
+    def __init__(self, project_path, render_path):
+        self.project_path = project_path
+        self.render_path = render_path
+        self.calls = 0
+        self.catalog = None
+
+    def decide(self, messages, catalog, session=None, cancel_event=None):
+        self.calls += 1
+        if self.calls == 1:
+            self.catalog = catalog
+            return {
+                "type": "tool_call",
+                "tool": "application.blender.create_scene",
+                "invocation_id": "scene-create-1",
+                "arguments": {
+                    "output_blend_path": self.project_path,
+                    "output_render_path": self.render_path,
+                    "recipe_json": _recipe(),
+                },
+            }
+        if self.calls == 2:
+            return {
+                "type": "tool_call",
+                "tool": "application.blender.open_project",
+                "invocation_id": "scene-open-1",
+                "arguments": {"project_path": self.project_path},
+            }
+        return {
+            "type": "message",
+            "content": "The scene was created, verified, and opened in Blender.",
+        }
+
+
+def test_agent_can_create_then_open_blender_project_with_separate_approvals(tmp_path, monkeypatch):
+    executable = tmp_path / "blender"
+    executable.write_text("test executable", encoding="utf-8")
+    monkeypatch.setenv("CHIMERA_BLENDER_EXECUTABLE", str(executable))
+
+    def fake_run(command, **kwargs):
+        config_path = Path(command[command.index("--config") + 1])
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        Path(config["blend_path"]).write_bytes(b"verified blend project")
+        Path(config["render_path"]).write_bytes(b"verified png render")
+        return SimpleNamespace(returncode=0, stdout="render complete", stderr="")
+
+    opened = []
+
+    def fake_popen(command, **kwargs):
+        opened.append((command, kwargs))
+        return SimpleNamespace(pid=6789)
+
+    monkeypatch.setattr(
+        "chimera.applications.connectors.blender_connector.subprocess.run",
+        fake_run,
+    )
+    monkeypatch.setattr(
+        "chimera.applications.connectors.blender_connector.subprocess.Popen",
+        fake_popen,
+    )
+
+    project_path = str((tmp_path / "created-scene.blend").resolve())
+    render_path = str((tmp_path / "created-scene.png").resolve())
+    provider = BlenderOpenProjectProvider(project_path, render_path)
+    runtime = AgentRuntime(AgentSessionStore(tmp_path / "agent.db"), provider)
+    session_id = runtime.create_session(workspace=tmp_path, mode="build")
+
+    create_pending = runtime.send(session_id, "Create a Blender scene and open it in the Blender window.")
+    assert create_pending["status"] == "awaiting_approval"
+    assert any(item["id"] == "application.blender.open_project" for item in provider.catalog["tools"])
+    assert not Path(project_path).exists()
+    assert opened == []
+
+    open_pending = runtime.approve_pending(session_id, approve=True)
+    assert open_pending["status"] == "awaiting_approval"
+    assert Path(project_path).is_file()
+    assert Path(render_path).is_file()
+    assert opened == []
+
+    completed = runtime.approve_pending(session_id, approve=True)
+    assert completed["status"] == "completed"
+    assert "opened in Blender" in completed["message"].content
+    assert opened[0][0] == [str(executable.resolve()), "--disable-autoexec", project_path]
+    assert opened[0][1]["shell"] is False
+    events = runtime.store.events(session_id)
+    assert len([event for event in events if event.event_type == "tool.permission.required"]) >= 2
+    assert len([event for event in events if event.event_type == "tool.permission.granted"]) >= 2

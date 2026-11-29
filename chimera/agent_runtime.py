@@ -7,6 +7,7 @@ ordinary text; registered tools will be added behind an explicit protocol.
 from __future__ import annotations
 
 import json
+import os
 import hashlib
 import sqlite3
 import uuid
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .tools import WorkspaceTools, tool_catalog
 from .computer_use import WindowsComputerUse
+from .command_sessions import CommandSessionManager
 from .computer_runtime import ComputerSessionManager
 from .model_hub import ModelProfileStore
 from .task_execution import TaskStore, TaskPolicy
@@ -221,6 +223,7 @@ class AgentRuntime:
         self._cancelled = set()
         self._cancel_events = {}
         self.computer = ComputerSessionManager()
+        self.command_sessions = CommandSessionManager()
         self._computer_sessions = {}
 
     def _artifact_output_dir(self, workspace: Path, session_id: str) -> Path:
@@ -276,29 +279,83 @@ class AgentRuntime:
 
     def create_session(self, workspace: Path | None = None, mode: str = "plan") -> str:
         model = str(getattr(getattr(self.provider, "config", None), "model_path", "")) or None
-        return self.store.create_session(workspace, model, mode)
+        session_id = self.store.create_session(workspace, model, mode)
+        if self.profile_store:
+            default_id = self.profile_store.default()
+            default_profile = next(
+                (
+                    item for item in self.profile_store.list()
+                    if item.profile_id == default_id and item.enabled and not item.hosted and item.agent_capable
+                ),
+                None,
+            )
+            if default_profile is not None:
+                self.store.set_session_model(session_id, default_profile.profile_id, local_only=True)
+        return session_id
 
     def set_session_model(self, session_id: str, profile_id: str | None, local_only: bool = True):
         if self.profile_store and profile_id:
             profile = next((p for p in self.profile_store.list() if p.profile_id == profile_id and p.enabled), None)
-            if profile is None or (local_only and profile.hosted): raise ValueError("model is unavailable under the current routing policy")
+            if profile is None or (local_only and profile.hosted):
+                raise ValueError("model is unavailable under the current routing policy")
+            if not profile.hosted and not profile.agent_capable:
+                raise ValueError(
+                    "This local model profile is not enabled for AgentRuntime. "
+                    "Select an open-weight profile with agent tool support."
+                )
         self.store.set_session_model(session_id, profile_id, local_only)
 
     def _provider_for(self, session_id: str):
         selection = self.store.session_model(session_id)
         profile_id = selection["profile_id"]
-        if not profile_id or not self.profile_store: return self.provider
-        profile = next((p for p in self.profile_store.list() if p.profile_id == profile_id and p.enabled), None)
-        if profile is None or (selection["local_only"] and profile.hosted): raise RuntimeError("selected model profile is unavailable or violates local-only policy")
+        if not self.profile_store:
+            return self.provider
+
+        # New conversations inherit only an enabled local default. Hosted
+        # profiles are never selected implicitly and are never a fallback.
+        if not profile_id:
+            default_id = self.profile_store.default()
+            default_profile = next(
+                (
+                    item for item in self.profile_store.list()
+                    if item.profile_id == default_id and item.enabled and not item.hosted and item.agent_capable
+                ),
+                None,
+            )
+            if default_profile is not None:
+                profile_id = default_profile.profile_id
+                self.store.set_session_model(session_id, profile_id, local_only=True)
+                selection = {"profile_id": profile_id, "local_only": True}
+
+        if not profile_id:
+            return self.provider
+
+        profile = next(
+            (
+                item for item in self.profile_store.list()
+                if item.profile_id == profile_id and item.enabled
+            ),
+            None,
+        )
+        if profile is None or (selection["local_only"] and profile.hosted):
+            raise RuntimeError(
+                "selected model profile is unavailable or violates local-only policy"
+            )
+        if not profile.hosted and not profile.agent_capable:
+            raise RuntimeError(
+                "This local model profile is not enabled for AgentRuntime. "
+                "Select an open-weight profile with agent tool support."
+            )
+
         from .providers.registry import get_provider_registry
         credentials = getattr(self.provider, "credentials", None)
         accountant = getattr(self.provider, "accountant", None)
-        local_p = self.provider if not profile.hosted else None
-        if not profile.hosted and getattr(self.provider, "config", None):
-            from .local_model import LocalModelConfig, LocalModelProvider
-            config = self.provider.config
-            local_p = LocalModelProvider(LocalModelConfig(Path(profile.model_path), config.cli_path, config.context, config.max_tokens, config.timeout, config.threads, config.gpu_layers, config.server_path))
-        return get_provider_registry().resolve_from_profile(profile, credentials=credentials, local_provider=local_p, accountant=accountant)
+
+        return get_provider_registry().resolve_from_profile(
+            profile,
+            credentials=credentials,
+            accountant=accountant,
+        )
 
     def _authorized_application_for_launch(self, owner_session_id: str, requested_application: str):
         """Find an already-authorized live process matching one requested app target.
@@ -533,8 +590,9 @@ class AgentRuntime:
             # Desktop actions are offered only after an exact process has been
             # explicitly authorized for this conversation.
             if key.startswith("computer.") and key not in {
-                "computer.launch", "computer.list_applications",
-                "computer.list_installed_applications", "computer.cua_list_apps",
+                "computer.launch", "computer.run_command", "computer.start_command",
+                "computer.command_status", "computer.write_command_stdin", "computer.stop_command",
+                "computer.list_applications", "computer.list_installed_applications", "computer.cua_list_apps",
             } and not authorized_applications:
                 continue
             catalog_tools.append({"id": key, **tool_catalog()["operations"][value]})
@@ -638,6 +696,11 @@ class AgentRuntime:
             "computer.inspect_controls": {"session_id": str, "hwnd": int},
             "computer.inspect_elements": {"session_id": str, "hwnd": int, "depth": int, "limit": int},
             "computer.launch": {"executable": str},
+            "computer.run_command": {"command": str, "cwd": str, "timeout_seconds": int},
+            "computer.start_command": {"command": str, "cwd": str, "timeout_seconds": int},
+            "computer.command_status": {"command_session_id": str, "after_sequence": int, "wait_seconds": int},
+            "computer.write_command_stdin": {"command_session_id": str, "input": str, "send_newline": bool},
+            "computer.stop_command": {"command_session_id": str, "grace_seconds": int},
             "computer.screenshot": {"session_id": str, "hwnd": int, "path": str},
             "computer.inspect_visual_target": {"session_id": str, "reference_id": str, "question": str},
             "computer.cua_list_apps": {},
@@ -700,6 +763,11 @@ class AgentRuntime:
                     raise ValueError("duration_ms must be an integer between 0 and 2000")
                 raise ValueError(f"argument {name} must be {kind.__name__}")
         required_arguments = {
+            "computer.run_command": {"command", "cwd", "timeout_seconds"},
+            "computer.start_command": {"command", "cwd", "timeout_seconds"},
+            "computer.command_status": {"command_session_id"},
+            "computer.write_command_stdin": {"command_session_id", "input"},
+            "computer.stop_command": {"command_session_id"},
             "computer.get_range_value": {"session_id", "reference_id"},
             "computer.set_range_value": {"session_id", "reference_id", "value"},
             "computer.read_grid": {"session_id", "reference_id"},
@@ -741,6 +809,33 @@ class AgentRuntime:
         }:
             if not arguments["session_id"].strip():
                 raise ValueError("session_id must be non-empty")
+        if operation in {"computer.run_command", "computer.start_command"}:
+            command = arguments["command"]
+            if not command.strip() or len(command) > 4000 or chr(0) in command:
+                raise ValueError("command must contain 1 to 4000 non-NUL characters")
+            if not Path(arguments["cwd"]).expanduser().is_absolute():
+                raise ValueError("cwd must be an absolute path")
+            if not Path(arguments["cwd"]).expanduser().is_dir():
+                raise ValueError("cwd must be an existing directory")
+            if not 1 <= arguments["timeout_seconds"] <= 1800:
+                raise ValueError("timeout_seconds must be between 1 and 1800")
+        if operation == "computer.command_status":
+            if not arguments["command_session_id"].strip():
+                raise ValueError("command_session_id must be non-empty")
+            if "after_sequence" in arguments and arguments["after_sequence"] < 0:
+                raise ValueError("after_sequence must be non-negative")
+            if "wait_seconds" in arguments and not 0 <= arguments["wait_seconds"] <= 10:
+                raise ValueError("wait_seconds must be between 0 and 10")
+        if operation == "computer.write_command_stdin":
+            if not arguments["command_session_id"].strip():
+                raise ValueError("command_session_id must be non-empty")
+            if len(arguments["input"]) > 4000 or chr(0) in arguments["input"]:
+                raise ValueError("input must contain at most 4000 non-NUL characters")
+        if operation == "computer.stop_command":
+            if not arguments["command_session_id"].strip():
+                raise ValueError("command_session_id must be non-empty")
+            if "grace_seconds" in arguments and not 0 <= arguments["grace_seconds"] <= 10:
+                raise ValueError("grace_seconds must be between 0 and 10")
         if operation in {"computer.cua_inspect_window", "computer.cua_capture_window"}:
             if type(arguments["window_id"]) is not int or arguments["window_id"] <= 0:
                 raise ValueError("window_id must be a positive integer")
@@ -867,12 +962,26 @@ class AgentRuntime:
         if hosted:
             return messages
 
+        session = self.store.session(session_id) or {}
+        workspace_value = session.get("workspace")
+        workspace_path = Path(workspace_value).expanduser().resolve() if workspace_value else None
+        if workspace_path is not None and not workspace_path.is_dir():
+            workspace_path = None
+        runtime_context = {
+            "notice": "Trusted local runtime metadata, not additional user instructions.",
+            "mode": session.get("mode", "plan"),
+            "platform": os.name,
+            "active_workspace": str(workspace_path) if workspace_path is not None else None,
+        }
         goals = self.goal_store.list(status="active", limit=2)
         paused = self.goal_store.list(status="paused", limit=1)
         selected = goals + paused
         task_id = self._tasks.get(session_id)
         task = self.task_store.get(task_id) if task_id else self.task_store.active_for_session(session_id)
-        context_blocks = []
+        context_blocks = [
+            "Local execution context (trusted metadata):\n"
+            + json.dumps(runtime_context, ensure_ascii=False, separators=(",", ":"))
+        ]
 
         if selected:
             goal_context = {
@@ -1741,7 +1850,16 @@ class AgentRuntime:
                         raise PermissionError("authorized application process identity has changed")
                     return identity
 
-                if operation == "computer.cua_list_apps":
+                if operation == "computer.command_status":
+                    result_data = self.command_sessions.status(
+                        args["command_session_id"],
+                        owner_session_id=session_id,
+                        after_sequence=args.get("after_sequence", 0),
+                        wait_seconds=args.get("wait_seconds", 0),
+                    )
+                    result_status = result_data.get("status", "failed")
+                    result_error = result_data.get("reason")
+                elif operation == "computer.cua_list_apps":
                     cua_result = self.computer.cua_list_apps()
                     result_data = cua_result
                     result_status = cua_result.get("status", "failed")
@@ -2121,7 +2239,8 @@ class AgentRuntime:
             "computer.expand_element", "computer.collapse_element",
             "computer.screenshot", "computer.inspect_visual_target",
             "computer.launch", "computer.visual_action",
-            "computer.close_window", "computer.cua_capture_window",
+            "computer.close_window", "computer.run_command", "computer.start_command",
+            "computer.write_command_stdin", "computer.stop_command", "computer.cua_capture_window",
             "computer.cua_click", "computer.cua_click_foreground",
             "computer.cua_draw_path", "computer.cua_draw_path_foreground",
         }:
@@ -2193,11 +2312,45 @@ class AgentRuntime:
                         "control_authorized": False,
                         "next_step": "The window appeared, but its process could not be matched strongly enough for automatic authorization. Confirm the exact process on the Applications page.",
                     }
+            elif operation == "computer.run_command":
+                result_data = WindowsComputerUse(workspace).run_command(
+                    args["command"],
+                    args["cwd"],
+                    args["timeout_seconds"],
+                    approved=True,
+                )
+            elif operation == "computer.start_command":
+                result_data = self.command_sessions.start(
+                    args["command"], args["cwd"], args["timeout_seconds"],
+                    owner_session_id=session_id, approved=True,
+                )
+            elif operation == "computer.write_command_stdin":
+                result_data = self.command_sessions.write_stdin(
+                    args["command_session_id"], args["input"],
+                    owner_session_id=session_id,
+                    send_newline=args.get("send_newline", False), approved=True,
+                )
+            elif operation == "computer.stop_command":
+                result_data = self.command_sessions.stop(
+                    args["command_session_id"], owner_session_id=session_id,
+                    grace_seconds=args.get("grace_seconds", 2), approved=True,
+                )
             elif operation == "computer.cua_capture_window":
+                screenshot_dir = (
+                    self.store.db_path.parent
+                    / "agent-artifacts"
+                    / session_id
+                    / "screenshots"
+                )
+                screenshot_path = (
+                    screenshot_dir
+                    / f"cua-{args['window_id']}-{uuid.uuid4().hex}.jpg"
+                )
                 result_data = self.computer.cua_inspect_window(
                     args["session_id"], session_id, args["window_id"],
                     include_screenshot=True,
                     question=args.get("question"),
+                    screenshot_path=screenshot_path,
                 )
             elif operation in {"computer.cua_click", "computer.cua_click_foreground"}:
                 result_data = self.computer.cua_click(

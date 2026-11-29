@@ -24,6 +24,7 @@ from ..schemas import (
     ToolCall,
 )
 from ..usage import UniversalUsageAccountant
+from ..tool_schemas import anthropic_tool
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 
@@ -117,30 +118,11 @@ class AnthropicMessagesAdapter(ModelProvider):
         return system_text, formatted
 
     def _format_tools(self, tools: tuple) -> list[dict[str, Any]]:
-        result = []
-        for item in tools:
-            tool_id = item.get("id", "")
-            if not tool_id.startswith(("workspace.", "computer.")):
-                continue
-            properties = {}
-            for name, kind in item.get("arguments", {}).items():
-                t = "string"
-                if kind is bool or kind == "boolean":
-                    t = "boolean"
-                elif kind in (int, "integer", "int"):
-                    t = "integer"
-                elif kind in (dict, "object"):
-                    t = "object"
-                properties[name] = {"type": t}
-            result.append({
-                "name": tool_id,
-                "description": item.get("description", ""),
-                "input_schema": {
-                    "type": "object",
-                    "properties": properties,
-                },
-            })
-        return result
+        return [
+            converted
+            for item in tools
+            if (converted := anthropic_tool(item)) is not None
+        ]
 
     def generate(
         self,

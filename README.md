@@ -107,15 +107,16 @@ Chimera already has a growing set of working foundations and specialist integrat
 
 ### Local-first model runtime
 
-- Run local GGUF models through a configured llama.cpp `llama-server`.
-- Configure `llama-cli` for one-shot inference when preferred.
-- Save model profiles, runtime settings and conversation-level model selection.
-- Use structured JSON decisions and native model chat templates when supported.
-- Configure compatible external API providers explicitly.
+- Run downloadable open-weight models through the local Ollama runtime. The Model Hub quick setup targets **Google Gemma 4 31B Thinking** with native function calling, image input and a 4K memory-conscious default context profile (configurable up to the model's 256K context).
+- Ollama must be installed separately. Chimera starts its loopback-only local server when needed; the roughly 20 GB Gemma 4 31B weights are pulled only after the operator presses **DOWNLOAD GEMMA 4 31B / SET AS DEFAULT** in Model Hub.
+- Legacy GGUF models remain supported through configured llama.cpp `llama-server` or explicitly selected `llama-cli` profiles, but they are no longer the implicit agent fallback.
+- Save model profiles, local defaults, runtime settings and conversation-level model selection.
+- Use structured tool calls and provider-native message formats, including assistant tool-call history and returned tool results.
+- Registered workspace, computer, application and agent tools are exposed to compatible local models through normalized JSON schemas. Gemma receives fresh screenshots as native image inputs so it can observe, act and re-observe through the same tool loop.
 - No automatic hosted fallback when a local model fails.
-- No silent model downloads.
+- No silent model downloads or model switches.
 
-Chimera is **local-first, not local-only**. You decide where inference happens.
+Chimera's default agent path is **open-weight and local**. Hosted API profiles remain optional and must be explicitly configured and selected.
 
 ### Persistent agent runtime
 
@@ -137,6 +138,7 @@ Chimera is **local-first, not local-only**. You decide where inference happens.
 - Use foreground-scoped input for observed UIA targets when semantic actions are not available.
 - Optional Cua Driver background snapshots and interactions when installed.
 - Require separate approval for protected interactions and higher-risk escalation.
+- Run general local shell commands for development tools, scripts and OS utilities. Every command requires Build Mode and a separate approval showing the exact command, absolute working directory and timeout; execution uses the signed-in user account without hidden elevation.
 - Re-observe after actions instead of confusing input delivery with task completion.
 
 A visible or installed application is not automatically authorized. Desktop control remains tied to a verified process and the operator's decision.
@@ -173,7 +175,7 @@ This is the foundation for workflows such as reading a source text file, turning
 
 | Integration | Current role | Requirement |
 |---|---|---|
-| **Blender** | Validated scene recipes, primitive-based 3D scene creation, saved BLEND projects and PNG previews. | Blender installed locally. |
+| **Blender** | Validated primitive-scene recipes, saved BLEND projects, PNG previews, and approval-gated opening of an existing project in the interactive Blender window. | Blender installed locally; project creation/opening uses separate approval gates. |
 | **Ghidra** | Installation discovery and bounded binary inspection, including supported strings and function analysis. | Ghidra and its required Java runtime. |
 | **REA** | Built-in static artifact identification and inspection for supported binary formats. | No separate application for built-in analysis. |
 | **Browser** | Isolated browser inspection and controlled web interaction. | Edge or Chrome executable and Playwright runtime. |
@@ -237,7 +239,7 @@ The runtime is built to:
 - Distinguish success from attempted, failed, blocked or unverified work.
 - Avoid silently changing model providers or escalating an action.
 
-**The agent proposes. The operator authorizes. The runtime executes. Evidence decides.**
+**The agent proposes. The operator authorizes. The runtime executes. Evidence decides.** General command execution is powerful by design, but it is never silently auto-approved: each exact command is reviewed and run as the current user, with no implicit administrator elevation.
 
 ---
 
@@ -264,7 +266,8 @@ Local-first is an architectural choice, not just a badge.
 - Python 3.11 or newer for a source checkout.
 - Internet access during initial dependency installation.
 - WinGet for optional companion-app setup.
-- A local GGUF model and matching llama.cpp executable for local inference.
+- **Recommended local agent setup:** install the Ollama desktop runtime, then download Gemma 4 31B Thinking from Chimera's Model Hub (approximately 20 GB). Start at 4K context; raising context increases memory use substantially. Google's Q4 loading estimate is about 17.5 GB before additional context cache.
+- **Legacy local setup (optional):** a GGUF model and matching llama.cpp executable.
 
 ### 1. Clone the repository
 
@@ -463,8 +466,8 @@ Chimera is an ambitious computer-work platform, not a guarantee that every third
 - Blender scene generation currently targets validated primitive-based recipes rather than unrestricted modelling.
 - Ghidra-backed operations depend on the external installation and Java runtime.
 - Browser automation requires an installed Edge or Chrome executable and a working Playwright runtime.
-- Local model quality, context limits, GPU memory and inference speed depend on the selected GGUF and llama.cpp build.
-- Local vision requires a compatible multimodal model and projector configuration.
+- Gemma 4 31B is a large model. Its actual speed and memory requirements depend on quantization, Ollama backend, context length and CPU/GPU offload; a 20 GB model download is not a promise that it will fit in GPU memory.
+- The Gemma 4 31B Ollama profile accepts screenshots as native image inputs. The separate GGUF vision path remains optional for legacy/local adapters.
 
 When a capability is unavailable, Chimera should say so rather than pretend the task succeeded. That discipline is what makes broader computer control worth building.
 
@@ -509,3 +512,15 @@ For application integrations, prefer a manifest-backed connector with explicit p
   <strong>CHIMERA</strong><br>
   <em>Local intelligence. Desktop-wide ambition. Work with evidence.</em>
 </p>
+
+
+### Interactive local terminal sessions
+
+Chimera can keep approved command-line processes alive for workflows that do not fit a one-shot shell call:
+
+- computer.start_command starts a development server, watcher, REPL, or interactive CLI in an existing working directory. Build Mode and approval of the exact command, directory, and runtime are required.
+- computer.command_status reads process state and bounded stdout/stderr output. Use next_sequence as after_sequence to fetch only new output. This status operation is read-only and available in Plan Mode.
+- computer.write_command_stdin sends exact text to a running process. Each input is separately approved.
+- computer.stop_command stops the process tree after explicit approval.
+
+Sessions are scoped to the Chimera conversation that created them, run as the signed-in user without implicit elevation, have a maximum runtime of 30 minutes, and retain at most 128 KB of output per process. Chimera limits the number of concurrent sessions and stops remaining sessions during runtime shutdown. These are local process controls, not a remote shell or privilege-escalation mechanism.

@@ -21,6 +21,7 @@ class ModelProfile:
     capability_evidence: str = "declared"
     enabled: bool = True
     dialect: str | None = None  # Explicit API dialect override (e.g. "gemini_interactions", "openai_responses")
+    agent_capable: bool = False  # Explicitly approved profile capability for AgentRuntime tool orchestration
 
 class ModelProfileStore:
     def __init__(self, path: Path): self.path = Path(path)

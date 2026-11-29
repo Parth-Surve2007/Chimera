@@ -24,6 +24,7 @@ from ..schemas import (
     ToolCall,
 )
 from ..usage import UniversalUsageAccountant
+from ..tool_schemas import gemini_tool
 
 DEFAULT_GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
@@ -125,13 +126,9 @@ class GeminiInteractionsAdapter(ModelProvider):
             tools_list = []
             for item in request.tools:
                 tid = item.get("id", "")
-                if not tid.startswith(("workspace.", "computer.")):
-                    continue
-                tools_list.append({
-                    "name": tid,
-                    "description": item.get("description", ""),
-                    "parameters": {"type": "object", "properties": item.get("arguments", {})},
-                })
+                converted = gemini_tool(item)
+                if converted is not None:
+                    tools_list.append(converted)
             if tools_list:
                 payload["tools"] = tools_list
 
