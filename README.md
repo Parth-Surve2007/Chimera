@@ -512,3 +512,15 @@ For application integrations, prefer a manifest-backed connector with explicit p
   <strong>CHIMERA</strong><br>
   <em>Local intelligence. Desktop-wide ambition. Work with evidence.</em>
 </p>
+
+
+### Interactive local terminal sessions
+
+Chimera can keep approved command-line processes alive for workflows that do not fit a one-shot shell call:
+
+- computer.start_command starts a development server, watcher, REPL, or interactive CLI in an existing working directory. Build Mode and approval of the exact command, directory, and runtime are required.
+- computer.command_status reads process state and bounded stdout/stderr output. Use next_sequence as after_sequence to fetch only new output. This status operation is read-only and available in Plan Mode.
+- computer.write_command_stdin sends exact text to a running process. Each input is separately approved.
+- computer.stop_command stops the process tree after explicit approval.
+
+Sessions are scoped to the Chimera conversation that created them, run as the signed-in user without implicit elevation, have a maximum runtime of 30 minutes, and retain at most 128 KB of output per process. Chimera limits the number of concurrent sessions and stops remaining sessions during runtime shutdown. These are local process controls, not a remote shell or privilege-escalation mechanism.
