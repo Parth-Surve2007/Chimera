@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .tools import WorkspaceTools, tool_catalog
 from .computer_use import WindowsComputerUse
+from .command_sessions import CommandSessionManager
 from .computer_runtime import ComputerSessionManager
 from .model_hub import ModelProfileStore
 from .task_execution import TaskStore, TaskPolicy
@@ -222,6 +223,7 @@ class AgentRuntime:
         self._cancelled = set()
         self._cancel_events = {}
         self.computer = ComputerSessionManager()
+        self.command_sessions = CommandSessionManager()
         self._computer_sessions = {}
 
     def _artifact_output_dir(self, workspace: Path, session_id: str) -> Path:
@@ -588,8 +590,9 @@ class AgentRuntime:
             # Desktop actions are offered only after an exact process has been
             # explicitly authorized for this conversation.
             if key.startswith("computer.") and key not in {
-                "computer.launch", "computer.run_command", "computer.list_applications",
-                "computer.list_installed_applications", "computer.cua_list_apps",
+                "computer.launch", "computer.run_command", "computer.start_command",
+                "computer.command_status", "computer.write_command_stdin", "computer.stop_command",
+                "computer.list_applications", "computer.list_installed_applications", "computer.cua_list_apps",
             } and not authorized_applications:
                 continue
             catalog_tools.append({"id": key, **tool_catalog()["operations"][value]})
@@ -694,6 +697,10 @@ class AgentRuntime:
             "computer.inspect_elements": {"session_id": str, "hwnd": int, "depth": int, "limit": int},
             "computer.launch": {"executable": str},
             "computer.run_command": {"command": str, "cwd": str, "timeout_seconds": int},
+            "computer.start_command": {"command": str, "cwd": str, "timeout_seconds": int},
+            "computer.command_status": {"command_session_id": str, "after_sequence": int, "wait_seconds": int},
+            "computer.write_command_stdin": {"command_session_id": str, "input": str, "send_newline": bool},
+            "computer.stop_command": {"command_session_id": str, "grace_seconds": int},
             "computer.screenshot": {"session_id": str, "hwnd": int, "path": str},
             "computer.inspect_visual_target": {"session_id": str, "reference_id": str, "question": str},
             "computer.cua_list_apps": {},
@@ -757,6 +764,10 @@ class AgentRuntime:
                 raise ValueError(f"argument {name} must be {kind.__name__}")
         required_arguments = {
             "computer.run_command": {"command", "cwd", "timeout_seconds"},
+            "computer.start_command": {"command", "cwd", "timeout_seconds"},
+            "computer.command_status": {"command_session_id"},
+            "computer.write_command_stdin": {"command_session_id", "input"},
+            "computer.stop_command": {"command_session_id"},
             "computer.get_range_value": {"session_id", "reference_id"},
             "computer.set_range_value": {"session_id", "reference_id", "value"},
             "computer.read_grid": {"session_id", "reference_id"},
@@ -798,7 +809,7 @@ class AgentRuntime:
         }:
             if not arguments["session_id"].strip():
                 raise ValueError("session_id must be non-empty")
-        if operation == "computer.run_command":
+        if operation in {"computer.run_command", "computer.start_command"}:
             command = arguments["command"]
             if not command.strip() or len(command) > 4000 or chr(0) in command:
                 raise ValueError("command must contain 1 to 4000 non-NUL characters")
@@ -808,6 +819,23 @@ class AgentRuntime:
                 raise ValueError("cwd must be an existing directory")
             if not 1 <= arguments["timeout_seconds"] <= 1800:
                 raise ValueError("timeout_seconds must be between 1 and 1800")
+        if operation == "computer.command_status":
+            if not arguments["command_session_id"].strip():
+                raise ValueError("command_session_id must be non-empty")
+            if "after_sequence" in arguments and arguments["after_sequence"] < 0:
+                raise ValueError("after_sequence must be non-negative")
+            if "wait_seconds" in arguments and not 0 <= arguments["wait_seconds"] <= 10:
+                raise ValueError("wait_seconds must be between 0 and 10")
+        if operation == "computer.write_command_stdin":
+            if not arguments["command_session_id"].strip():
+                raise ValueError("command_session_id must be non-empty")
+            if len(arguments["input"]) > 4000 or chr(0) in arguments["input"]:
+                raise ValueError("input must contain at most 4000 non-NUL characters")
+        if operation == "computer.stop_command":
+            if not arguments["command_session_id"].strip():
+                raise ValueError("command_session_id must be non-empty")
+            if "grace_seconds" in arguments and not 0 <= arguments["grace_seconds"] <= 10:
+                raise ValueError("grace_seconds must be between 0 and 10")
         if operation in {"computer.cua_inspect_window", "computer.cua_capture_window"}:
             if type(arguments["window_id"]) is not int or arguments["window_id"] <= 0:
                 raise ValueError("window_id must be a positive integer")
@@ -1822,7 +1850,16 @@ class AgentRuntime:
                         raise PermissionError("authorized application process identity has changed")
                     return identity
 
-                if operation == "computer.cua_list_apps":
+                if operation == "computer.command_status":
+                    result_data = self.command_sessions.status(
+                        args["command_session_id"],
+                        owner_session_id=session_id,
+                        after_sequence=args.get("after_sequence", 0),
+                        wait_seconds=args.get("wait_seconds", 0),
+                    )
+                    result_status = result_data.get("status", "failed")
+                    result_error = result_data.get("reason")
+                elif operation == "computer.cua_list_apps":
                     cua_result = self.computer.cua_list_apps()
                     result_data = cua_result
                     result_status = cua_result.get("status", "failed")
@@ -2202,7 +2239,8 @@ class AgentRuntime:
             "computer.expand_element", "computer.collapse_element",
             "computer.screenshot", "computer.inspect_visual_target",
             "computer.launch", "computer.visual_action",
-            "computer.close_window", "computer.run_command", "computer.cua_capture_window",
+            "computer.close_window", "computer.run_command", "computer.start_command",
+            "computer.write_command_stdin", "computer.stop_command", "computer.cua_capture_window",
             "computer.cua_click", "computer.cua_click_foreground",
             "computer.cua_draw_path", "computer.cua_draw_path_foreground",
         }:
@@ -2280,6 +2318,22 @@ class AgentRuntime:
                     args["cwd"],
                     args["timeout_seconds"],
                     approved=True,
+                )
+            elif operation == "computer.start_command":
+                result_data = self.command_sessions.start(
+                    args["command"], args["cwd"], args["timeout_seconds"],
+                    owner_session_id=session_id, approved=True,
+                )
+            elif operation == "computer.write_command_stdin":
+                result_data = self.command_sessions.write_stdin(
+                    args["command_session_id"], args["input"],
+                    owner_session_id=session_id,
+                    send_newline=args.get("send_newline", False), approved=True,
+                )
+            elif operation == "computer.stop_command":
+                result_data = self.command_sessions.stop(
+                    args["command_session_id"], owner_session_id=session_id,
+                    grace_seconds=args.get("grace_seconds", 2), approved=True,
                 )
             elif operation == "computer.cua_capture_window":
                 screenshot_dir = (
