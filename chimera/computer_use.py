@@ -5,8 +5,10 @@ execution is separately approved, audited, and never implicitly elevated.
 """
 from __future__ import annotations
 
+import codecs
 import ctypes
 import json
+import signal
 import os
 import re
 import shutil
@@ -16,6 +18,131 @@ import threading
 from ctypes import wintypes
 from dataclasses import dataclass, asdict
 from pathlib import Path
+
+
+
+_COMMAND_CAPTURE_LIMIT = 24_000
+_COMMAND_DRAIN_GRACE_SECONDS = 3.0
+
+
+def _capture_command_pipe(pipe) -> dict[str, object]:
+    """Continuously drain a pipe while retaining only a bounded UTF-8 prefix."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pieces: list[str] = []
+    captured = 0
+    truncated = False
+
+    def append(value: str) -> None:
+        nonlocal captured, truncated
+        if not value:
+            return
+        remaining = _COMMAND_CAPTURE_LIMIT - captured
+        if remaining > 0:
+            kept = value[:remaining]
+            pieces.append(kept)
+            captured += len(kept)
+        if len(value) > max(0, remaining):
+            truncated = True
+
+    try:
+        while True:
+            chunk = pipe.read(4096)
+            if not chunk:
+                break
+            if isinstance(chunk, bytes):
+                append(decoder.decode(chunk, final=False))
+            else:
+                append(str(chunk))
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            append(decoder.decode(b"", final=True))
+        except (UnicodeDecodeError, ValueError):
+            pass
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+    return {"text": "".join(pieces), "truncated": truncated}
+
+
+def _observe_command_tree(root_pid: int, observed: dict[int, float]) -> None:
+    """Remember process identities while the approved command is still alive."""
+    try:
+        import psutil
+
+        root = psutil.Process(root_pid)
+        for candidate in [root, *root.children(recursive=True)]:
+            try:
+                observed.setdefault(candidate.pid, candidate.create_time())
+            except (psutil.Error, OSError):
+                continue
+    except (ImportError, OSError):
+        return
+    except Exception:
+        return
+
+
+def _terminate_command_tree(
+    root_pid: int,
+    observed: dict[int, float],
+    grace_seconds: float = 1.5,
+) -> int:
+    """Terminate only PID/create-time identities observed beneath this command."""
+    try:
+        import psutil
+    except ImportError:
+        if os.name != "nt":
+            try:
+                os.killpg(root_pid, signal.SIGTERM)
+                time.sleep(min(grace_seconds, 1.0))
+                os.killpg(root_pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        else:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(root_pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return 0
+
+    identities = dict(observed)
+    _observe_command_tree(root_pid, identities)
+    targets = []
+    for pid, expected_created in identities.items():
+        try:
+            candidate = psutil.Process(pid)
+            if abs(candidate.create_time() - expected_created) > 0.02:
+                continue
+            if candidate.is_running() and candidate.status() != psutil.STATUS_ZOMBIE:
+                targets.append(candidate)
+        except (psutil.Error, OSError):
+            continue
+
+    # Stop children before their parent so the shell cannot continue spawning.
+    for candidate in reversed(targets):
+        try:
+            candidate.terminate()
+        except (psutil.Error, OSError):
+            pass
+    _gone, alive = psutil.wait_procs(targets, timeout=max(0.0, grace_seconds))
+    for candidate in alive:
+        try:
+            candidate.kill()
+        except (psutil.Error, OSError):
+            pass
+    if alive:
+        psutil.wait_procs(alive, timeout=2.0)
+    return len(targets)
 
 
 def _is_windows_platform() -> bool:
@@ -533,7 +660,7 @@ class WindowsComputerUse:
         timeout_seconds: int = 120,
         approved: bool = False,
     ) -> dict:
-        """Run an exact command under the current user, never with implicit elevation."""
+        """Run an exact user-level command with bounded output and tree cleanup."""
         if not isinstance(command, str) or not command.strip() or len(command) > 4000 or chr(0) in command:
             return {"status": "failed", "reason": "command must contain 1 to 4000 non-NUL characters"}
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 1800:
@@ -556,37 +683,27 @@ class WindowsComputerUse:
                 "timeout_seconds": timeout_seconds,
                 "execution_identity": "current signed-in user",
                 "elevation": "none",
+                "output_limit_chars_per_stream": _COMMAND_CAPTURE_LIMIT,
             }
 
         started = time.perf_counter()
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+        options = {
+            "shell": True,
+            "cwd": str(directory),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "bufsize": 0,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            options["creationflags"] = creationflags
+        else:
+            options["start_new_session"] = True
+
         try:
-            completed = subprocess.run(
-                command,
-                shell=True,
-                cwd=str(directory),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_seconds,
-                check=False,
-                close_fds=True,
-            )
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
-            returncode = int(completed.returncode)
-            timed_out = False
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout or ""
-            stderr = exc.stderr or ""
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode("utf-8", errors="replace")
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode("utf-8", errors="replace")
-            returncode = None
-            timed_out = True
+            process = subprocess.Popen(command, **options)
         except OSError as exc:
             return {
                 "status": "failed",
@@ -596,11 +713,77 @@ class WindowsComputerUse:
                 "duration_ms": int((time.perf_counter() - started) * 1000),
             }
 
-        def bounded(value: str) -> tuple[str, bool]:
-            return value[:24000], len(value) > 24000
+        captures: dict[str, dict[str, object]] = {}
+        readers = []
+        for stream_name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
+            if pipe is None:
+                captures[stream_name] = {"text": "", "truncated": False}
+                continue
+            reader = threading.Thread(
+                target=lambda name=stream_name, source=pipe: captures.__setitem__(
+                    name, _capture_command_pipe(source)
+                ),
+                name=f"chimera-command-capture-{stream_name}-{process.pid}",
+                daemon=True,
+            )
+            readers.append(reader)
+            reader.start()
 
-        stdout, stdout_truncated = bounded(str(stdout))
-        stderr, stderr_truncated = bounded(str(stderr))
+        observed_processes: dict[int, float] = {}
+        deadline = started + timeout_seconds
+        timed_out = False
+        while process.poll() is None:
+            _observe_command_tree(process.pid, observed_processes)
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                process.wait(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            except OSError:
+                break
+
+        if timed_out:
+            _terminate_command_tree(process.pid, observed_processes)
+        else:
+            # One last snapshot catches short-lived children before a shell
+            # exits and leaves a descendant holding inherited output handles.
+            _observe_command_tree(process.pid, observed_processes)
+
+        for reader in readers:
+            reader.join(timeout=_COMMAND_DRAIN_GRACE_SECONDS)
+
+        incomplete_streams = any(reader.is_alive() for reader in readers)
+        terminated_descendants = 0
+        if incomplete_streams:
+            # A background child that inherited stdout/stderr would otherwise
+            # keep this synchronous operation alive forever. Stop only process
+            # identities observed as children of the approved shell.
+            terminated_descendants = _terminate_command_tree(
+                process.pid, observed_processes
+            )
+            for reader in readers:
+                reader.join(timeout=2.0)
+            incomplete_streams = any(reader.is_alive() for reader in readers)
+
+        if process.poll() is None:
+            _terminate_command_tree(process.pid, observed_processes)
+            try:
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                    process.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+        stdout_data = captures.get("stdout", {"text": "", "truncated": False})
+        stderr_data = captures.get("stderr", {"text": "", "truncated": False})
+        stdout = str(stdout_data.get("text") or "")
+        stderr = str(stderr_data.get("text") or "")
+        returncode = process.poll()
         status = "timed_out" if timed_out else "completed" if returncode == 0 else "failed"
         return {
             "status": status,
@@ -610,12 +793,15 @@ class WindowsComputerUse:
             "elevation": "none",
             "timeout_seconds": timeout_seconds,
             "timed_out": timed_out,
-            "return_code": returncode,
+            "return_code": int(returncode) if returncode is not None else None,
             "duration_ms": int((time.perf_counter() - started) * 1000),
             "stdout": stdout,
             "stderr": stderr,
-            "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated,
+            "stdout_truncated": bool(stdout_data.get("truncated")),
+            "stderr_truncated": bool(stderr_data.get("truncated")),
+            "output_limit_chars_per_stream": _COMMAND_CAPTURE_LIMIT,
+            "output_streams_drained": not incomplete_streams,
+            "observed_processes_terminated": terminated_descendants,
         }
 
 

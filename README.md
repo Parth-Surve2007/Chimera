@@ -514,12 +514,16 @@ For application integrations, prefer a manifest-backed connector with explicit p
 </p>
 
 
+### Bounded one-shot command execution
+
+`computer.run_command` drains stdout and stderr concurrently instead of collecting unlimited output in memory. It retains at most 24,000 characters per stream, marks truncated output, applies the configured timeout, and attempts to terminate process identities observed below the approved shell if the timeout fires or descendants keep output pipes open. The result reports whether both output streams drained. Use the interactive session tools for servers, watchers, and programs that need ongoing input.
+
 ### Interactive local terminal sessions
 
 Chimera can keep approved command-line processes alive for workflows that do not fit a one-shot shell call:
 
 - computer.start_command starts a development server, watcher, REPL, or interactive CLI in an existing working directory. Build Mode and approval of the exact command, directory, and runtime are required.
-- computer.command_status reads process state and bounded stdout/stderr output. Use next_sequence as after_sequence to fetch only new output. This status operation is read-only and available in Plan Mode.
+- computer.command_status reads process state and bounded stdout/stderr output. Output is returned oldest-first in pages; pass next_sequence as after_sequence and keep reading while more_output_available is true. The session manager tracks observed child processes by PID and creation time, so a shell root can exit while process_status remains running for a surviving child. In that case root_exited is true and live_descendant_processes reports tracked children. An approved stop targets the tracked process tree, including descendants that outlive the shell. A process may enter draining after the full tree exits while its final output pipes close. process_tree_exited and streams_drained must both be true before treating it as fully finished. output_truncated signals that older output was evicted from the bounded buffer. Status is read-only and available in Plan Mode.
 - computer.write_command_stdin sends exact text to a running process. Each input is separately approved.
 - computer.stop_command stops the process tree after explicit approval.
 

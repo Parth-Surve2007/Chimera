@@ -8,8 +8,10 @@ cannot block on a full pipe or consume unbounded memory.
 from __future__ import annotations
 
 import atexit
+import codecs
 import os
 import signal
+import psutil
 import subprocess
 import threading
 import time
@@ -27,6 +29,7 @@ MAX_OUTPUT_CHARS = 128_000
 MAX_RETURN_CHARS = 24_000
 MAX_ACTIVE_SESSIONS = 8
 MAX_RETAINED_SESSIONS = 64
+MAX_TRACKED_PROCESSES = 256
 SESSION_RETENTION_SECONDS = 3600
 
 
@@ -50,6 +53,10 @@ class _CommandSession:
     return_code: int | None = None
     termination_reason: str | None = None
     timed_out: bool = False
+    process_exited: bool = False
+    active_readers: int = 2
+    observed_processes: dict[int, float] = field(default_factory=dict)
+    process_tree_exited: bool = False
 
 
 class CommandSessionManager:
@@ -124,7 +131,7 @@ class CommandSessionManager:
 
         with self._lock:
             self._prune_locked()
-            active = sum(1 for item in self._sessions.values() if item.process.poll() is None)
+            active = sum(1 for item in self._sessions.values() if self._has_live_processes(item))
             if active >= MAX_ACTIVE_SESSIONS:
                 return {
                     "status": "failed",
@@ -165,6 +172,7 @@ class CommandSessionManager:
                 timeout_seconds=timeout_seconds,
             )
             self._sessions[command_session_id] = record
+            self._observe_process_tree(record)
 
         for stream_name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
             if pipe is not None:
@@ -193,6 +201,104 @@ class CommandSessionManager:
             "note": "The command is running in a Chimera-owned terminal session. Poll computer.command_status for output and exit state.",
         }
 
+    def _observe_process_tree(self, record: _CommandSession) -> None:
+        """Track descendants by PID plus creation time to avoid PID-reuse kills."""
+        try:
+            root = psutil.Process(record.process.pid)
+            candidates = [root, *root.children(recursive=True)]
+        except (psutil.Error, OSError):
+            return
+        identities = []
+        for candidate in candidates:
+            try:
+                identities.append((candidate.pid, candidate.create_time()))
+            except (psutil.Error, OSError):
+                continue
+        with record.lock:
+            for pid, created in identities:
+                if pid in record.observed_processes:
+                    continue
+                if len(record.observed_processes) >= MAX_TRACKED_PROCESSES:
+                    break
+                record.observed_processes[pid] = created
+
+    def _live_processes(self, record: _CommandSession) -> list:
+        """Return only still-running processes matching observed creation times."""
+        identities = dict(record.observed_processes)
+        if record.process.poll() is None:
+            try:
+                root = psutil.Process(record.process.pid)
+                identities.setdefault(root.pid, root.create_time())
+            except (psutil.Error, OSError):
+                pass
+        live = []
+        for pid, expected_created in identities.items():
+            try:
+                candidate = psutil.Process(pid)
+                if abs(candidate.create_time() - expected_created) > 0.02:
+                    continue
+                if candidate.is_running() and candidate.status() != psutil.STATUS_ZOMBIE:
+                    live.append(candidate)
+            except (psutil.Error, OSError):
+                continue
+        return live
+
+    def _has_live_processes(self, record: _CommandSession) -> bool:
+        if record.process.poll() is None:
+            return True
+        return any(candidate.pid != record.process.pid for candidate in self._live_processes(record))
+
+    def _terminate_tree(
+        self,
+        record: _CommandSession,
+        grace_seconds: int,
+        reason: str,
+    ) -> int:
+        """Stop the root command and every still-live observed descendant."""
+        record.termination_reason = reason
+        self._observe_process_tree(record)
+        targets = self._live_processes(record)
+        if os.name == "nt":
+            if record.process.poll() is None:
+                try:
+                    record.process.send_signal(signal.CTRL_BREAK_EVENT)
+                except (OSError, ValueError, AttributeError):
+                    pass
+        else:
+            try:
+                # The command was launched in its own process group. This also
+                # reaches descendants after the original shell has exited.
+                os.killpg(record.process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+        # Explicit per-process termination covers Windows and descendants
+        # that changed process groups after being observed.
+        for candidate in reversed(targets):
+            try:
+                candidate.terminate()
+            except (psutil.Error, OSError):
+                pass
+        grace = max(0, min(int(grace_seconds), 10))
+        _gone, alive = psutil.wait_procs(targets, timeout=grace)
+        for candidate in alive:
+            try:
+                candidate.kill()
+            except (psutil.Error, OSError):
+                pass
+        if alive:
+            psutil.wait_procs(alive, timeout=2.0)
+        if record.process.poll() is None:
+            try:
+                record.process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    record.process.kill()
+                    record.process.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return len(targets)
+
     def _append_output(self, record: _CommandSession, stream: str, value: str) -> None:
         if not value:
             return
@@ -213,83 +319,72 @@ class CommandSessionManager:
             record.output_event.set()
 
     def _drain(self, record: _CommandSession, stream_name: str, pipe) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
             while True:
                 chunk = pipe.read(4096)
                 if not chunk:
                     break
-                if isinstance(chunk, bytes):
-                    decoded = chunk.decode("utf-8", errors="replace")
-                else:
-                    decoded = str(chunk)
+                decoded = (
+                    decoder.decode(chunk, final=False)
+                    if isinstance(chunk, bytes)
+                    else str(chunk)
+                )
                 self._append_output(record, stream_name, decoded)
         except (OSError, ValueError):
             pass
         finally:
+            # Preserve multi-byte UTF-8 characters split across pipe reads.
+            try:
+                tail = decoder.decode(b"", final=True)
+                self._append_output(record, stream_name, tail)
+            except (UnicodeDecodeError, ValueError):
+                pass
             try:
                 pipe.close()
             except OSError:
                 pass
-            record.output_event.set()
-
-    @staticmethod
-    def _terminate_tree(record: _CommandSession, grace_seconds: int, reason: str) -> int | None:
-        process = record.process
-        if process.poll() is not None:
-            return process.returncode
-        record.termination_reason = reason
-        grace_seconds = max(0, min(int(grace_seconds), 10))
-        try:
-            if os.name == "nt":
-                try:
-                    process.send_signal(signal.CTRL_BREAK_EVENT)
-                except (OSError, ValueError, AttributeError):
-                    pass
-                try:
-                    return process.wait(timeout=grace_seconds)
-                except subprocess.TimeoutExpired:
-                    subprocess.run(
-                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        check=False,
-                    )
-            else:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    return process.wait(timeout=grace_seconds)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            try:
-                return process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return process.wait(timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            try:
-                process.kill()
-                return process.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                return process.poll()
+            with record.lock:
+                record.active_readers = max(0, record.active_readers - 1)
+                if record.process_tree_exited and record.active_readers == 0:
+                    record.finished_at = time.monotonic()
+                record.output_event.set()
 
     def _watch(self, record: _CommandSession) -> None:
+        deadline = record.started_at + record.timeout_seconds
         try:
-            record.process.wait(timeout=record.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            record.timed_out = True
-            self._terminate_tree(record, 2, "timeout")
+            while True:
+                self._observe_process_tree(record)
+                root_running = record.process.poll() is None
+                live = self._live_processes(record)
+                live_descendants = any(
+                    candidate.pid != record.process.pid for candidate in live
+                )
+                if not root_running:
+                    with record.lock:
+                        record.process_exited = True
+                        record.return_code = record.process.poll()
+                if not root_running and not live_descendants:
+                    break
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    record.timed_out = True
+                    self._terminate_tree(record, 2, "timeout")
+                    break
+                # Poll often enough to remember short-lived child processes;
+                # the output readers run independently and remain non-blocking.
+                record.output_event.wait(min(0.1, remaining))
+                record.output_event.clear()
         finally:
+            self._observe_process_tree(record)
+            tree_exited = not self._has_live_processes(record)
             with record.lock:
                 record.return_code = record.process.poll()
-                record.finished_at = time.monotonic()
+                record.process_exited = record.return_code is not None
+                record.process_tree_exited = tree_exited
+                if tree_exited and record.active_readers == 0:
+                    record.finished_at = time.monotonic()
                 record.output_event.set()
 
     def _owned(self, command_session_id: str, owner_session_id: str) -> _CommandSession | None:
@@ -319,32 +414,36 @@ class CommandSessionManager:
         record = self._owned(command_session_id, owner_session_id)
         if record is None:
             return {"status": "failed", "reason": "unknown or unauthorized command session"}
-        if wait_seconds and record.process.poll() is None:
+        if wait_seconds and (self._has_live_processes(record) or record.active_readers > 0):
             record.output_event.wait(wait_seconds)
             record.output_event.clear()
         with record.lock:
             events = [dict(item) for item in record.output if item["sequence"] > after_sequence]
-            # Return the newest bounded tail in chronological order.
+            # Page output oldest-first. Never advance the cursor past chunks
+            # that did not fit in this response, or the model would skip output.
             selected = []
             chars = 0
-            for item in reversed(events):
+            for item in events:
                 size = len(item["text"])
                 if chars + size > MAX_RETURN_CHARS:
-                    remaining = MAX_RETURN_CHARS - chars
-                    if remaining > 0:
-                        item["text"] = item["text"][-remaining:]
-                        selected.append(item)
                     break
                 selected.append(item)
                 chars += size
-            selected.reverse()
             truncated = after_sequence < record.output_dropped_through
+            live_processes = self._live_processes(record)
+            live_descendant_count = sum(
+                1 for candidate in live_processes
+                if candidate.pid != record.process.pid
+            )
+            root_exited = record.process.poll() is not None
             process_status = (
-                "running" if record.process.poll() is None
+                "running" if not root_exited or live_descendant_count > 0
                 else "timed_out" if record.timed_out
                 else "stopped" if record.termination_reason == "operator"
+                else "draining" if record.active_readers > 0
                 else "completed"
             )
+            next_sequence = selected[-1]["sequence"] if selected else after_sequence
             return {
                 "status": "completed",
                 "process_status": process_status,
@@ -353,10 +452,16 @@ class CommandSessionManager:
                 "cwd": record.cwd,
                 "elapsed_seconds": round(time.monotonic() - record.started_at, 2),
                 "return_code": record.process.poll(),
+                "root_exited": root_exited,
+                "live_descendant_processes": live_descendant_count,
+                "process_tree_exited": record.process_tree_exited,
+                "timed_out": record.timed_out,
                 "termination_reason": record.termination_reason,
                 "output": selected,
-                "next_sequence": record.output_sequence,
+                "next_sequence": next_sequence,
+                "more_output_available": next_sequence < record.output_sequence,
                 "output_truncated": truncated,
+                "streams_drained": record.active_readers == 0,
             }
 
     def write_stdin(
@@ -383,14 +488,20 @@ class CommandSessionManager:
                 "input": text,
                 "send_newline": send_newline,
             }
-        if record.process.poll() is not None or record.process.stdin is None:
+        if not self._has_live_processes(record) or record.process.stdin is None:
             return {"status": "failed", "reason": "command session is no longer accepting input"}
         payload = text + ("\r\n" if send_newline and os.name == "nt" else "\n" if send_newline else "")
         try:
+            encoded = payload.encode("utf-8")
             with record.input_lock:
-                record.process.stdin.write(payload.encode("utf-8"))
+                pending = memoryview(encoded)
+                while pending:
+                    written = record.process.stdin.write(pending)
+                    if not written:
+                        raise BrokenPipeError("terminal stdin closed before all input was delivered")
+                    pending = pending[written:]
                 record.process.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as exc:
+        except (BrokenPipeError, OSError, ValueError, UnicodeEncodeError) as exc:
             return {"status": "failed", "reason": f"terminal input could not be delivered: {exc}"}
         return {
             "status": "completed",
@@ -422,29 +533,34 @@ class CommandSessionManager:
                 "cwd": record.cwd,
                 "grace_seconds": grace_seconds,
             }
-        if record.process.poll() is not None:
+        if not self._has_live_processes(record):
             return {
                 "status": "completed",
                 "process_status": "already_exited",
                 "command_session_id": command_session_id,
                 "return_code": record.process.returncode,
             }
-        return_code = self._terminate_tree(record, grace_seconds, "operator")
+        self._terminate_tree(record, grace_seconds, "operator")
+        tree_exited = not self._has_live_processes(record)
         with record.lock:
             record.return_code = record.process.poll()
-            record.finished_at = time.monotonic()
+            record.process_exited = record.return_code is not None
+            record.process_tree_exited = tree_exited
+            if tree_exited and record.active_readers == 0:
+                record.finished_at = time.monotonic()
             record.output_event.set()
         return {
             "status": "completed",
-            "process_status": "stopped",
+            "process_status": "stopped" if tree_exited else "stopping",
             "command_session_id": command_session_id,
-            "return_code": return_code,
+            "return_code": record.return_code,
             "termination_reason": "operator",
+            "process_tree_exited": tree_exited,
         }
 
     def close_all(self) -> None:
         with self._lock:
             records = list(self._sessions.values())
         for record in records:
-            if record.process.poll() is None:
+            if self._has_live_processes(record):
                 self._terminate_tree(record, 1, "runtime_shutdown")
