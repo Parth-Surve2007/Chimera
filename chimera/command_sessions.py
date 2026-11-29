@@ -336,7 +336,7 @@ class CommandSessionManager:
         record = self._owned(command_session_id, owner_session_id)
         if record is None:
             return {"status": "failed", "reason": "unknown or unauthorized command session"}
-        if wait_seconds and record.process.poll() is None:
+        if wait_seconds and (record.process.poll() is None or record.active_readers > 0):
             record.output_event.wait(wait_seconds)
             record.output_event.clear()
         with record.lock:
