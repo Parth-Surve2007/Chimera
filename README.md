@@ -514,6 +514,10 @@ For application integrations, prefer a manifest-backed connector with explicit p
 </p>
 
 
+### Bounded one-shot command execution
+
+`computer.run_command` drains stdout and stderr concurrently instead of collecting unlimited output in memory. It retains at most 24,000 characters per stream, marks truncated output, applies the configured timeout, and attempts to terminate process identities observed below the approved shell if the timeout fires or descendants keep output pipes open. The result reports whether both output streams drained. Use the interactive session tools for servers, watchers, and programs that need ongoing input.
+
 ### Interactive local terminal sessions
 
 Chimera can keep approved command-line processes alive for workflows that do not fit a one-shot shell call:
