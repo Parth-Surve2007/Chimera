@@ -50,6 +50,8 @@ class _CommandSession:
     return_code: int | None = None
     termination_reason: str | None = None
     timed_out: bool = False
+    process_exited: bool = False
+    active_readers: int = 2
 
 
 class CommandSessionManager:
@@ -230,7 +232,11 @@ class CommandSessionManager:
                 pipe.close()
             except OSError:
                 pass
-            record.output_event.set()
+            with record.lock:
+                record.active_readers = max(0, record.active_readers - 1)
+                if record.process_exited and record.active_readers == 0:
+                    record.finished_at = time.monotonic()
+                record.output_event.set()
 
     @staticmethod
     def _terminate_tree(record: _CommandSession, grace_seconds: int, reason: str) -> int | None:
@@ -289,7 +295,9 @@ class CommandSessionManager:
         finally:
             with record.lock:
                 record.return_code = record.process.poll()
-                record.finished_at = time.monotonic()
+                record.process_exited = True
+                if record.active_readers == 0:
+                    record.finished_at = time.monotonic()
                 record.output_event.set()
 
     def _owned(self, command_session_id: str, owner_session_id: str) -> _CommandSession | None:
@@ -324,27 +332,25 @@ class CommandSessionManager:
             record.output_event.clear()
         with record.lock:
             events = [dict(item) for item in record.output if item["sequence"] > after_sequence]
-            # Return the newest bounded tail in chronological order.
+            # Page output oldest-first. Never advance the cursor past chunks
+            # that did not fit in this response, or the model would skip output.
             selected = []
             chars = 0
-            for item in reversed(events):
+            for item in events:
                 size = len(item["text"])
                 if chars + size > MAX_RETURN_CHARS:
-                    remaining = MAX_RETURN_CHARS - chars
-                    if remaining > 0:
-                        item["text"] = item["text"][-remaining:]
-                        selected.append(item)
                     break
                 selected.append(item)
                 chars += size
-            selected.reverse()
             truncated = after_sequence < record.output_dropped_through
             process_status = (
                 "running" if record.process.poll() is None
                 else "timed_out" if record.timed_out
                 else "stopped" if record.termination_reason == "operator"
+                else "draining" if record.active_readers > 0
                 else "completed"
             )
+            next_sequence = selected[-1]["sequence"] if selected else after_sequence
             return {
                 "status": "completed",
                 "process_status": process_status,
@@ -355,8 +361,10 @@ class CommandSessionManager:
                 "return_code": record.process.poll(),
                 "termination_reason": record.termination_reason,
                 "output": selected,
-                "next_sequence": record.output_sequence,
+                "next_sequence": next_sequence,
+                "more_output_available": next_sequence < record.output_sequence,
                 "output_truncated": truncated,
+                "streams_drained": record.active_readers == 0,
             }
 
     def write_stdin(
@@ -387,10 +395,11 @@ class CommandSessionManager:
             return {"status": "failed", "reason": "command session is no longer accepting input"}
         payload = text + ("\r\n" if send_newline and os.name == "nt" else "\n" if send_newline else "")
         try:
+            encoded = payload.encode("utf-8")
             with record.input_lock:
-                record.process.stdin.write(payload.encode("utf-8"))
+                record.process.stdin.write(encoded)
                 record.process.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as exc:
+        except (BrokenPipeError, OSError, ValueError, UnicodeEncodeError) as exc:
             return {"status": "failed", "reason": f"terminal input could not be delivered: {exc}"}
         return {
             "status": "completed",
@@ -432,7 +441,9 @@ class CommandSessionManager:
         return_code = self._terminate_tree(record, grace_seconds, "operator")
         with record.lock:
             record.return_code = record.process.poll()
-            record.finished_at = time.monotonic()
+            record.process_exited = True
+            if record.active_readers == 0:
+                record.finished_at = time.monotonic()
             record.output_event.set()
         return {
             "status": "completed",
