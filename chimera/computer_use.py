@@ -801,7 +801,7 @@ class WindowsComputerUse:
             "stderr_truncated": bool(stderr_data.get("truncated")),
             "output_limit_chars_per_stream": _COMMAND_CAPTURE_LIMIT,
             "output_streams_drained": not incomplete_streams,
-            "observed_descendants_terminated": terminated_descendants,
+            "observed_processes_terminated": terminated_descendants,
         }
 
 
