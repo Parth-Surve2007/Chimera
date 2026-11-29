@@ -50,7 +50,7 @@ def test_edit_file_requires_approval_then_atomically_verifies_patch(tmp_path):
 def test_edit_file_rejects_stale_hash_without_overwriting_newer_content(tmp_path):
     target = tmp_path / "main.py"
     original = "VALUE = 1\n"
-    target.write_text(original, encoding="utf-8")
+    target.write_bytes(original.encode("utf-8"))
     tools = WorkspaceTools(tmp_path, tmp_path / "out")
     arguments = _arguments("main.py", original, "VALUE = 1", "VALUE = 2")
 
@@ -58,7 +58,7 @@ def test_edit_file_rejects_stale_hash_without_overwriting_newer_content(tmp_path
     assert pending.status == "awaiting_approval"
 
     newer = "VALUE = 3  # operator edit\n"
-    target.write_text(newer, encoding="utf-8")
+    target.write_bytes(newer.encode("utf-8"))
     result = tools.run("edit_file", arguments, approved=True)
 
     assert result.status == "blocked"
@@ -70,7 +70,7 @@ def test_edit_file_rejects_stale_hash_without_overwriting_newer_content(tmp_path
 def test_edit_file_refuses_ambiguous_anchor_and_no_match(tmp_path):
     target = tmp_path / "main.py"
     source = "VALUE = 1\nVALUE = 1\n"
-    target.write_text(source, encoding="utf-8")
+    target.write_bytes(source.encode("utf-8"))
     tools = WorkspaceTools(tmp_path, tmp_path / "out")
 
     duplicate = tools.run(
@@ -95,7 +95,7 @@ def test_edit_file_refuses_workspace_escape_symlinks_and_unsupported_types(tmp_p
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = workspace / "source.py"
-    source.write_text("VALUE = 1\n", encoding="utf-8")
+    source.write_bytes(b"VALUE = 1\n")
     tools = WorkspaceTools(workspace, workspace / "out")
     arguments = _arguments("source.py", "VALUE = 1\n", "VALUE = 1", "VALUE = 2")
 
