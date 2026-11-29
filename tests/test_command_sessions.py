@@ -288,3 +288,51 @@ def test_terminal_reader_preserves_utf8_split_across_pipe_chunks():
     assert "".join(item["text"] for item in record.output) == "hello 😀"
     assert record.active_readers == 0
     assert record.finished_at is not None
+
+
+def test_command_status_waits_for_pipe_drain_after_process_exit():
+    from collections import deque
+    from types import SimpleNamespace
+    import threading
+
+    class WaitProbe:
+        def __init__(self):
+            self.wait_seconds = None
+
+        def wait(self, seconds):
+            self.wait_seconds = seconds
+            return False
+
+        def clear(self):
+            return None
+
+    manager = CommandSessionManager()
+    probe = WaitProbe()
+    record = SimpleNamespace(
+        command_session_id="session-draining",
+        owner_session_id="conversation-a",
+        command="example",
+        cwd=".",
+        process=SimpleNamespace(poll=lambda: 0),
+        started_at=time.monotonic(),
+        output=deque(),
+        output_sequence=0,
+        output_dropped_through=0,
+        output_chars=0,
+        output_event=probe,
+        lock=threading.RLock(),
+        active_readers=1,
+        timed_out=False,
+        termination_reason=None,
+    )
+    manager._sessions[record.command_session_id] = record
+
+    result = manager.status(
+        record.command_session_id,
+        owner_session_id="conversation-a",
+        wait_seconds=3,
+    )
+
+    assert probe.wait_seconds == 3
+    assert result["process_status"] == "draining"
+    assert result["streams_drained"] is False
