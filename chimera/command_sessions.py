@@ -11,6 +11,7 @@ import atexit
 import codecs
 import os
 import signal
+import psutil
 import subprocess
 import threading
 import time
@@ -28,6 +29,7 @@ MAX_OUTPUT_CHARS = 128_000
 MAX_RETURN_CHARS = 24_000
 MAX_ACTIVE_SESSIONS = 8
 MAX_RETAINED_SESSIONS = 64
+MAX_TRACKED_PROCESSES = 256
 SESSION_RETENTION_SECONDS = 3600
 
 
@@ -53,6 +55,8 @@ class _CommandSession:
     timed_out: bool = False
     process_exited: bool = False
     active_readers: int = 2
+    observed_processes: dict[int, float] = field(default_factory=dict)
+    process_tree_exited: bool = False
 
 
 class CommandSessionManager:
@@ -127,7 +131,7 @@ class CommandSessionManager:
 
         with self._lock:
             self._prune_locked()
-            active = sum(1 for item in self._sessions.values() if item.process.poll() is None)
+            active = sum(1 for item in self._sessions.values() if self._has_live_processes(item))
             if active >= MAX_ACTIVE_SESSIONS:
                 return {
                     "status": "failed",
@@ -195,6 +199,104 @@ class CommandSessionManager:
             "output_limit_chars": MAX_OUTPUT_CHARS,
             "note": "The command is running in a Chimera-owned terminal session. Poll computer.command_status for output and exit state.",
         }
+
+    def _observe_process_tree(self, record: _CommandSession) -> None:
+        """Track descendants by PID plus creation time to avoid PID-reuse kills."""
+        try:
+            root = psutil.Process(record.process.pid)
+            candidates = [root, *root.children(recursive=True)]
+        except (psutil.Error, OSError):
+            return
+        identities = []
+        for candidate in candidates:
+            try:
+                identities.append((candidate.pid, candidate.create_time()))
+            except (psutil.Error, OSError):
+                continue
+        with record.lock:
+            for pid, created in identities:
+                if pid in record.observed_processes:
+                    continue
+                if len(record.observed_processes) >= MAX_TRACKED_PROCESSES:
+                    break
+                record.observed_processes[pid] = created
+
+    def _live_processes(self, record: _CommandSession) -> list:
+        """Return only still-running processes matching observed creation times."""
+        identities = dict(record.observed_processes)
+        if record.process.poll() is None:
+            try:
+                root = psutil.Process(record.process.pid)
+                identities.setdefault(root.pid, root.create_time())
+            except (psutil.Error, OSError):
+                pass
+        live = []
+        for pid, expected_created in identities.items():
+            try:
+                candidate = psutil.Process(pid)
+                if abs(candidate.create_time() - expected_created) > 0.02:
+                    continue
+                if candidate.is_running() and candidate.status() != psutil.STATUS_ZOMBIE:
+                    live.append(candidate)
+            except (psutil.Error, OSError):
+                continue
+        return live
+
+    def _has_live_processes(self, record: _CommandSession) -> bool:
+        if record.process.poll() is None:
+            return True
+        return any(candidate.pid != record.process.pid for candidate in self._live_processes(record))
+
+    def _terminate_tree(
+        self,
+        record: _CommandSession,
+        grace_seconds: int,
+        reason: str,
+    ) -> int:
+        """Stop the root command and every still-live observed descendant."""
+        record.termination_reason = reason
+        self._observe_process_tree(record)
+        targets = self._live_processes(record)
+        if os.name == "nt":
+            if record.process.poll() is None:
+                try:
+                    record.process.send_signal(signal.CTRL_BREAK_EVENT)
+                except (OSError, ValueError, AttributeError):
+                    pass
+        else:
+            try:
+                # The command was launched in its own process group. This also
+                # reaches descendants after the original shell has exited.
+                os.killpg(record.process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+        # Explicit per-process termination covers Windows and descendants
+        # that changed process groups after being observed.
+        for candidate in reversed(targets):
+            try:
+                candidate.terminate()
+            except (psutil.Error, OSError):
+                pass
+        grace = max(0, min(int(grace_seconds), 10))
+        _gone, alive = psutil.wait_procs(targets, timeout=grace)
+        for candidate in alive:
+            try:
+                candidate.kill()
+            except (psutil.Error, OSError):
+                pass
+        if alive:
+            psutil.wait_procs(alive, timeout=2.0)
+        if record.process.poll() is None:
+            try:
+                record.process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    record.process.kill()
+                    record.process.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return len(targets)
 
     def _append_output(self, record: _CommandSession, stream: str, value: str) -> None:
         if not value:
