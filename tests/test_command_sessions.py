@@ -322,6 +322,8 @@ def test_command_status_waits_for_pipe_drain_after_process_exit():
         output_event=probe,
         lock=threading.RLock(),
         active_readers=1,
+        observed_processes={},
+        process_tree_exited=False,
         timed_out=False,
         termination_reason=None,
     )
@@ -336,3 +338,95 @@ def test_command_status_waits_for_pipe_drain_after_process_exit():
     assert probe.wait_seconds == 3
     assert result["process_status"] == "draining"
     assert result["streams_drained"] is False
+
+
+def test_command_session_tracks_background_child_after_shell_exits_and_can_stop_it(tmp_path):
+    import base64
+    import os
+    import shlex
+    import subprocess
+    import sys
+    import time
+
+    import psutil
+
+    child_code = "import time; time.sleep(30)"
+    encoded_child = base64.b64encode(child_code.encode("utf-8")).decode("ascii")
+    parent_code = (
+        "import base64,subprocess,sys,time; "
+        f"child=subprocess.Popen([sys.executable,'-c',base64.b64decode('{encoded_child}').decode()]); "
+        "print(child.pid,flush=True); time.sleep(0.5)"
+    )
+    parts = [sys.executable, "-u", "-c", parent_code]
+    command = subprocess.list2cmdline(parts) if os.name == "nt" else shlex.join(parts)
+
+    manager = CommandSessionManager()
+    try:
+        started = manager.start(
+            command, tmp_path, 20,
+            owner_session_id="conversation-a", approved=True,
+        )
+        command_session_id = started["command_session_id"]
+        cursor = 0
+        output = []
+        child_pid = None
+        latest = None
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            latest = manager.status(
+                command_session_id,
+                owner_session_id="conversation-a",
+                after_sequence=cursor,
+                wait_seconds=1,
+            )
+            assert latest["status"] == "completed"
+            output.extend(latest["output"])
+            cursor = latest["next_sequence"]
+            text = "".join(item["text"] for item in output)
+            if child_pid is None:
+                for line in text.splitlines():
+                    if line.strip().isdigit():
+                        child_pid = int(line.strip())
+                        break
+            if (
+                child_pid is not None
+                and latest["root_exited"]
+                and latest["live_descendant_processes"] > 0
+            ):
+                break
+        assert latest is not None
+        assert child_pid is not None, output
+        assert latest["root_exited"] is True
+        assert latest["process_status"] == "running"
+        assert latest["live_descendant_processes"] >= 1
+
+        pending = manager.stop(
+            command_session_id,
+            owner_session_id="conversation-a",
+            approved=False,
+        )
+        assert pending["status"] == "awaiting_approval"
+
+        stopped = manager.stop(
+            command_session_id,
+            owner_session_id="conversation-a",
+            grace_seconds=1,
+            approved=True,
+        )
+        assert stopped["status"] == "completed"
+        assert stopped["process_status"] == "stopped"
+        assert stopped["process_tree_exited"] is True
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                child = psutil.Process(child_pid)
+                if not child.is_running() or child.status() == psutil.STATUS_ZOMBIE:
+                    break
+            except psutil.NoSuchProcess:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"background terminal child {child_pid} survived approved stop")
+    finally:
+        manager.close_all()
