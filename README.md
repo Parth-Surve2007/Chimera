@@ -519,7 +519,7 @@ For application integrations, prefer a manifest-backed connector with explicit p
 Chimera can keep approved command-line processes alive for workflows that do not fit a one-shot shell call:
 
 - computer.start_command starts a development server, watcher, REPL, or interactive CLI in an existing working directory. Build Mode and approval of the exact command, directory, and runtime are required.
-- computer.command_status reads process state and bounded stdout/stderr output. Use next_sequence as after_sequence to fetch only new output. This status operation is read-only and available in Plan Mode.
+- computer.command_status reads process state and bounded stdout/stderr output. Output is returned oldest-first in pages; pass next_sequence as after_sequence and keep reading while more_output_available is true. A process may enter draining after exit while its final output pipes close. output_truncated signals that older output was evicted from the bounded buffer. Status is read-only and available in Plan Mode.
 - computer.write_command_stdin sends exact text to a running process. Each input is separately approved.
 - computer.stop_command stops the process tree after explicit approval.
 
