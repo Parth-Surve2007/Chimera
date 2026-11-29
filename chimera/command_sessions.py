@@ -387,19 +387,6 @@ class CommandSessionManager:
                     record.finished_at = time.monotonic()
                 record.output_event.set()
 
-        try:
-            record.process.wait(timeout=record.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            record.timed_out = True
-            self._terminate_tree(record, 2, "timeout")
-        finally:
-            with record.lock:
-                record.return_code = record.process.poll()
-                record.process_exited = True
-                if record.active_readers == 0:
-                    record.finished_at = time.monotonic()
-                record.output_event.set()
-
     def _owned(self, command_session_id: str, owner_session_id: str) -> _CommandSession | None:
         if (
             not isinstance(command_session_id, str)
