@@ -38,7 +38,7 @@ def _collect_until(manager, command_session_id, owner, expected, timeout=10):
             text = "".join(item["text"] for item in collected)
             if expected in text:
                 return latest, text
-            if latest["process_status"] != "running":
+            if latest["process_status"] not in {"running", "draining"}:
                 break
     raise AssertionError(f"expected terminal output {expected!r}; got {collected!r}")
 
