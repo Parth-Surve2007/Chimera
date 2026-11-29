@@ -172,6 +172,7 @@ class CommandSessionManager:
                 timeout_seconds=timeout_seconds,
             )
             self._sessions[command_session_id] = record
+            self._observe_process_tree(record)
 
         for stream_name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
             if pipe is not None:
@@ -426,7 +427,7 @@ class CommandSessionManager:
         record = self._owned(command_session_id, owner_session_id)
         if record is None:
             return {"status": "failed", "reason": "unknown or unauthorized command session"}
-        if wait_seconds and (record.process.poll() is None or record.active_readers > 0):
+        if wait_seconds and (self._has_live_processes(record) or record.active_readers > 0):
             record.output_event.wait(wait_seconds)
             record.output_event.clear()
         with record.lock:
@@ -442,8 +443,14 @@ class CommandSessionManager:
                 selected.append(item)
                 chars += size
             truncated = after_sequence < record.output_dropped_through
+            live_processes = self._live_processes(record)
+            live_descendant_count = sum(
+                1 for candidate in live_processes
+                if candidate.pid != record.process.pid
+            )
+            root_exited = record.process.poll() is not None
             process_status = (
-                "running" if record.process.poll() is None
+                "running" if not root_exited or live_descendant_count > 0
                 else "timed_out" if record.timed_out
                 else "stopped" if record.termination_reason == "operator"
                 else "draining" if record.active_readers > 0
@@ -458,6 +465,9 @@ class CommandSessionManager:
                 "cwd": record.cwd,
                 "elapsed_seconds": round(time.monotonic() - record.started_at, 2),
                 "return_code": record.process.poll(),
+                "root_exited": root_exited,
+                "live_descendant_processes": live_descendant_count,
+                "process_tree_exited": record.process_tree_exited,
                 "termination_reason": record.termination_reason,
                 "output": selected,
                 "next_sequence": next_sequence,
