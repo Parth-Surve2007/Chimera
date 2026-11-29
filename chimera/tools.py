@@ -268,6 +268,19 @@ class WorkspaceTools:
                         stream.flush()
                         os.fsync(stream.fileno())
                     os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+                    # Recheck immediately before the atomic swap so a user
+                    # edit made after preflight/approval is never overwritten.
+                    latest_bytes = target.read_bytes()
+                    latest_sha256 = hashlib.sha256(latest_bytes).hexdigest()
+                    if latest_sha256 != current_sha256:
+                        return OperationResult(
+                            operation_id, "blocked",
+                            {"path": target.relative_to(self.workspace).as_posix(),
+                             "expected_sha256": current_sha256,
+                             "current_sha256": latest_sha256,
+                             "conflict": True},
+                            "file changed while the patch was being prepared; no edit was made. Re-read and prepare a fresh patch.",
+                        )
                     os.replace(temporary, target)
                 finally:
                     try:
