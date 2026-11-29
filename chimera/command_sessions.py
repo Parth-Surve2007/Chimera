@@ -8,6 +8,7 @@ cannot block on a full pipe or consume unbounded memory.
 from __future__ import annotations
 
 import atexit
+import codecs
 import os
 import signal
 import subprocess
@@ -215,19 +216,27 @@ class CommandSessionManager:
             record.output_event.set()
 
     def _drain(self, record: _CommandSession, stream_name: str, pipe) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
             while True:
                 chunk = pipe.read(4096)
                 if not chunk:
                     break
-                if isinstance(chunk, bytes):
-                    decoded = chunk.decode("utf-8", errors="replace")
-                else:
-                    decoded = str(chunk)
+                decoded = (
+                    decoder.decode(chunk, final=False)
+                    if isinstance(chunk, bytes)
+                    else str(chunk)
+                )
                 self._append_output(record, stream_name, decoded)
         except (OSError, ValueError):
             pass
         finally:
+            # Preserve multi-byte UTF-8 characters split across pipe reads.
+            try:
+                tail = decoder.decode(b"", final=True)
+                self._append_output(record, stream_name, tail)
+            except (UnicodeDecodeError, ValueError):
+                pass
             try:
                 pipe.close()
             except OSError:
@@ -397,7 +406,12 @@ class CommandSessionManager:
         try:
             encoded = payload.encode("utf-8")
             with record.input_lock:
-                record.process.stdin.write(encoded)
+                pending = memoryview(encoded)
+                while pending:
+                    written = record.process.stdin.write(pending)
+                    if not written:
+                        raise BrokenPipeError("terminal stdin closed before all input was delivered")
+                    pending = pending[written:]
                 record.process.stdin.flush()
         except (BrokenPipeError, OSError, ValueError, UnicodeEncodeError) as exc:
             return {"status": "failed", "reason": f"terminal input could not be delivered: {exc}"}
