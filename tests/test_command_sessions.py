@@ -254,3 +254,37 @@ def test_command_status_pages_output_without_skipping_unread_chunks(tmp_path):
         assert second["output_truncated"] is False
     finally:
         manager.close_all()
+
+
+def test_terminal_reader_preserves_utf8_split_across_pipe_chunks():
+    from collections import deque
+    from types import SimpleNamespace
+    import threading
+
+    class ChunkPipe:
+        def __init__(self):
+            self.chunks = deque([b"hello \xf0\x9f", b"\x98\x80", b""])
+
+        def read(self, _size):
+            return self.chunks.popleft()
+
+        def close(self):
+            return None
+
+    record = SimpleNamespace(
+        lock=threading.RLock(),
+        output=deque(),
+        output_chars=0,
+        output_sequence=0,
+        output_dropped_through=0,
+        output_event=threading.Event(),
+        active_readers=1,
+        process_exited=True,
+        finished_at=None,
+    )
+    manager = CommandSessionManager()
+    manager._drain(record, "stdout", ChunkPipe())
+
+    assert "".join(item["text"] for item in record.output) == "hello 😀"
+    assert record.active_readers == 0
+    assert record.finished_at is not None
