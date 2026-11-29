@@ -30,11 +30,49 @@ def test_general_command_tool_is_offered_without_an_authorized_desktop_app(tmp_p
 
 
 def test_run_command_requires_approval_and_runs_exact_command_as_current_user(monkeypatch, tmp_path):
+    import subprocess
+
+    class FakePipe:
+        def __init__(self, value):
+            self.value = value
+            self.read_count = 0
+            self.closed = False
+
+        def read(self, size):
+            self.read_count += 1
+            if not self.value:
+                return b""
+            chunk, self.value = self.value[:size], self.value[size:]
+            return chunk
+
+        def close(self):
+            self.closed = True
+
+    class FakeProcess:
+        pid = 987654321
+
+        def __init__(self):
+            self.stdout = FakePipe(b"command-output")
+            self.stderr = FakePipe(b"")
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
     calls = []
-    def fake_run(command, **kwargs):
+    process = FakeProcess()
+
+    def fake_popen(command, **kwargs):
         calls.append((command, kwargs))
-        return SimpleNamespace(returncode=0, stdout="command-output", stderr="")
-    monkeypatch.setattr("chimera.computer_use.subprocess.run", fake_run)
+        return process
+
+    monkeypatch.setattr("chimera.computer_use.subprocess.Popen", fake_popen)
     computer = WindowsComputerUse()
     pending = computer.run_command("echo approved", str(tmp_path), timeout_seconds=17, approved=False)
     assert pending["status"] == "awaiting_approval"
@@ -42,16 +80,23 @@ def test_run_command_requires_approval_and_runs_exact_command_as_current_user(mo
     assert pending["cwd"] == str(tmp_path.resolve())
     assert pending["execution_identity"] == "current signed-in user"
     assert pending["elevation"] == "none"
+    assert pending["output_limit_chars_per_stream"] == 24000
     assert calls == []
+
     completed = computer.run_command("echo approved", str(tmp_path), timeout_seconds=17, approved=True)
     assert completed["status"] == "completed"
     assert completed["return_code"] == 0
     assert completed["stdout"] == "command-output"
+    assert completed["stderr"] == ""
+    assert completed["stdout_truncated"] is False
+    assert completed["output_streams_drained"] is True
     assert calls[0][0] == "echo approved"
     assert calls[0][1]["shell"] is True
     assert calls[0][1]["cwd"] == str(tmp_path.resolve())
-    assert calls[0][1]["timeout"] == 17
-    assert calls[0][1]["stdin"] is not None
+    assert calls[0][1]["stdin"] == subprocess.DEVNULL
+    assert calls[0][1]["stdout"] == subprocess.PIPE
+    assert calls[0][1]["stderr"] == subprocess.PIPE
+    assert calls[0][1]["bufsize"] == 0
 
 
 def test_run_command_rejects_bad_timeout_and_nonexistent_cwd(tmp_path):
@@ -124,3 +169,94 @@ def test_interactive_terminal_arguments_are_strict_and_bounded(tmp_path):
             "computer.stop_command",
             {"command_session_id": "abc", "force": True},
         )
+
+
+def test_run_command_stream_capture_is_bounded_and_reports_truncation(monkeypatch, tmp_path):
+    class FakePipe:
+        def __init__(self, value):
+            self.value = value
+
+        def read(self, size):
+            if not self.value:
+                return b""
+            chunk, self.value = self.value[:size], self.value[size:]
+            return chunk
+
+        def close(self):
+            return None
+
+    class FakeProcess:
+        pid = 987654322
+
+        def __init__(self):
+            self.stdout = FakePipe(b"x" * 50000)
+            self.stderr = FakePipe(b"y" * 35000)
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    process = FakeProcess()
+    monkeypatch.setattr(
+        "chimera.computer_use.subprocess.Popen",
+        lambda *_args, **_kwargs: process,
+    )
+    result = WindowsComputerUse().run_command(
+        "generate output", str(tmp_path), timeout_seconds=10, approved=True
+    )
+
+    assert result["status"] == "completed"
+    assert len(result["stdout"]) == 24000
+    assert len(result["stderr"]) == 24000
+    assert result["stdout_truncated"] is True
+    assert result["stderr_truncated"] is True
+    assert result["output_streams_drained"] is True
+
+
+def test_run_command_timeout_kills_process_and_reports_timeout(monkeypatch, tmp_path):
+    import subprocess
+
+    class FakePipe:
+        def read(self, _size):
+            return b""
+
+        def close(self):
+            return None
+
+    class FakeProcess:
+        pid = 987654323
+
+        def __init__(self):
+            self.stdout = FakePipe()
+            self.stderr = FakePipe()
+            self.returncode = None
+            self.killed = False
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("long-command", timeout)
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+    process = FakeProcess()
+    monkeypatch.setattr(
+        "chimera.computer_use.subprocess.Popen",
+        lambda *_args, **_kwargs: process,
+    )
+    result = WindowsComputerUse().run_command(
+        "long command", str(tmp_path), timeout_seconds=1, approved=True
+    )
+
+    assert result["status"] == "timed_out"
+    assert result["timed_out"] is True
+    assert result["return_code"] == -9
+    assert process.killed is True
