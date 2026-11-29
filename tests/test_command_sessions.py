@@ -280,6 +280,7 @@ def test_terminal_reader_preserves_utf8_split_across_pipe_chunks():
         output_event=threading.Event(),
         active_readers=1,
         process_exited=True,
+        process_tree_exited=True,
         finished_at=None,
     )
     manager = CommandSessionManager()
