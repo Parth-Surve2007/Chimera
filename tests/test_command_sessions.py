@@ -88,6 +88,13 @@ def test_interactive_command_session_supports_stdout_stdin_and_completion(tmp_pa
             manager, command_session_id, "conversation-a", "received:confirm"
         )
         assert "received:confirm" in output
+        deadline = time.monotonic() + 5
+        while completed["process_status"] == "running" and time.monotonic() < deadline:
+            completed = manager.status(
+                command_session_id,
+                owner_session_id="conversation-a",
+                wait_seconds=1,
+            )
         assert completed["process_status"] == "completed"
         assert completed["return_code"] == 0
     finally:
