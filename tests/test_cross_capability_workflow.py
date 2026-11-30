@@ -861,3 +861,89 @@ def test_workflow_recovery_uses_agent_start_event_when_task_projection_lags(test
     assert reports[0]["status"] == "recovery_required"
     assert recovered.steps[0].execution_state == StepState.RECOVERY_REQUIRED
     assert "tool.started event exists" in recovered.steps[0].error
+
+def test_workflow_plan_store_records_ordered_metadata_only_timeline(test_env):
+    store = WorkflowPlanStore(test_env["tmp_path"] / "workflow_timeline.db")
+    step = WorkflowStep(
+        step_id=uuid.uuid4().hex,
+        position=0,
+        objective="Inspect workspace files",
+        capability="workspace",
+        tool="list_files",
+        arguments={"relative": ".", "recursive": False},
+        dependencies=[],
+        expected_output="A list of workspace files",
+        risk_level=RiskLevel.SAFE,
+        required_permissions=["workspace.read"],
+        approval_required=False,
+        execution_state=StepState.PENDING,
+    )
+    plan = WorkflowPlan(
+        plan_id=uuid.uuid4().hex,
+        task_id=uuid.uuid4().hex,
+        objective="Create an auditable workflow",
+        steps=[step],
+        created_at="2026-11-30T00:00:00Z",
+        status="pending",
+    )
+
+    store.save_plan(plan)
+    initial = store.list_events(plan.plan_id)
+    assert [event["event_type"] for event in initial] == [
+        "plan.created", "step.created"
+    ]
+    assert initial[0]["to_state"] == "pending"
+    assert initial[1]["to_state"] == "pending"
+
+    plan.status = "running"
+    step.execution_state = StepState.RUNNING
+    step.invocation_id = "wf-timeline-invocation"
+    store.save_plan(plan)
+    store.save_plan(plan)  # An unchanged snapshot must not create duplicate events.
+
+    step.execution_state = StepState.COMPLETED
+    step.verification_status = "verified"
+    step.result_data = {
+        "status": "completed",
+        "data": {"files": ["private-report.txt"]},
+    }
+    plan.status = "completed"
+    store.save_plan(plan)
+
+    events = store.list_events(plan.plan_id)
+    assert [event["event_type"] for event in events] == [
+        "plan.created",
+        "step.created",
+        "plan.state",
+        "step.state",
+        "step.invocation",
+        "plan.state",
+        "step.state",
+        "step.verification",
+    ]
+    assert events[2]["from_state"] == "pending"
+    assert events[2]["to_state"] == "running"
+    assert events[3]["from_state"] == "pending"
+    assert events[3]["to_state"] == "running"
+    assert events[-1]["from_state"] == "unknown"
+    assert events[-1]["to_state"] == "verified"
+    assert [event["sequence"] for event in events] == sorted(
+        event["sequence"] for event in events
+    )
+
+    # Timeline entries are metadata-only; they must not duplicate tool output,
+    # arguments, or workspace filenames into the audit stream.
+    serialized_payloads = json.dumps([event["payload"] for event in events])
+    assert "private-report.txt" not in serialized_payloads
+    assert "arguments" not in serialized_payloads
+    assert "result" not in serialized_payloads
+
+    latest = store.list_events(plan.plan_id, limit=2)
+    assert [event["event_type"] for event in latest] == [
+        "step.state", "step.verification"
+    ]
+    with pytest.raises(ValueError, match="event limit"):
+        store.list_events(plan.plan_id, limit=0)
+    with pytest.raises(ValueError, match="plan_id"):
+        store.list_events(" ", limit=10)
+

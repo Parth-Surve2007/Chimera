@@ -668,6 +668,38 @@ class MainWindow:
                 for step in plan.steps
                 if step.execution_state.value in {"recovery_required", "blocked"} and step.error
             ][:4]
+            timeline_rows = []
+            try:
+                timeline = self.workflow_orchestrator.plan_store.list_events(plan.plan_id, limit=4)
+            except Exception:
+                timeline = []
+            steps_by_id = {step.step_id: step for step in plan.steps}
+            for event in timeline:
+                event_type = event.get("event_type")
+                step = steps_by_id.get(event.get("step_id"))
+                subject = (step.objective[:42] if step else "Workflow")
+                before = str(event.get("from_state") or "").replace("_", " ").upper()
+                after = str(event.get("to_state") or "").replace("_", " ").upper()
+                if event_type == "plan.created":
+                    description = "Plan created"
+                elif event_type == "plan.state":
+                    description = f"Plan state: {after}"
+                elif event_type == "step.created":
+                    description = f"Step added: {subject}"
+                elif event_type == "step.state":
+                    description = f"{subject}: {before or 'NEW'} to {after}"
+                elif event_type == "step.invocation":
+                    description = f"{subject}: invocation updated"
+                elif event_type == "step.verification":
+                    description = f"{subject}: verification {after}"
+                elif event_type == "step.removed":
+                    description = f"{subject}: removed"
+                else:
+                    description = event_type.replace(".", " ").replace("_", " ")
+                moment = str(event.get("created_at") or "")[:19].replace("T", " ")
+                timeline_rows.append(
+                    ft.Text(f"{moment}  ·  {description}", color=MUTED, size=9)
+                )
             actions = []
             if plan.status == "interrupted":
                 actions.append(ft.TextButton(
@@ -689,6 +721,8 @@ class MainWindow:
                     ),
                     *step_rows,
                     *step_errors,
+                    *([ft.Text("RECENT ACTIVITY", color=SECONDARY, size=9, weight=ft.FontWeight.BOLD)] if timeline_rows else []),
+                    *timeline_rows,
                     *actions,
                 ], spacing=6),
                 bgcolor=ELEVATED, border=ft.Border.all(1, BORDER), border_radius=10,

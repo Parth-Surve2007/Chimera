@@ -153,13 +153,34 @@ class WorkflowPlanStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_workflow_plans_task ON workflow_plans(task_id);
                 CREATE INDEX IF NOT EXISTS idx_workflow_step_events_plan ON workflow_step_events(plan_id, step_id);
+                CREATE TABLE IF NOT EXISTS workflow_plan_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    plan_id TEXT NOT NULL,
+                    step_id TEXT,
+                    event_type TEXT NOT NULL,
+                    from_state TEXT,
+                    to_state TEXT,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_workflow_plan_events_timeline
+                    ON workflow_plan_events(plan_id, sequence);
                 """
             )
 
     def save_plan(self, plan: WorkflowPlan) -> None:
+        """Persist the plan snapshot and append metadata-only lifecycle events atomically."""
+        snapshot = plan.to_dict()
+        plan_data = json.dumps(snapshot, separators=(",", ":"))
+        now = _now()
         with sqlite3.connect(self.db_path) as db:
-            plan_data = json.dumps(plan.to_dict(), separators=(",", ":"))
-            now = _now()
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT plan_data, status FROM workflow_plans WHERE plan_id=?",
+                (plan.plan_id,),
+            ).fetchone()
+            previous = json.loads(existing[0]) if existing else None
             db.execute(
                 """
                 INSERT OR REPLACE INTO workflow_plans
@@ -168,6 +189,145 @@ class WorkflowPlanStore:
                 """,
                 (plan.plan_id, plan.task_id, plan.objective, plan_data, plan.status, plan.created_at, now),
             )
+
+            if previous is None:
+                self._append_timeline_event(
+                    db, plan.plan_id, None, "plan.created", None, plan.status,
+                    {"step_count": len(plan.steps)}, now,
+                )
+                for step in plan.steps:
+                    self._append_timeline_event(
+                        db, plan.plan_id, step.step_id, "step.created", None,
+                        step.execution_state.value,
+                        {"position": step.position, "tool": step.tool}, now,
+                    )
+                return
+
+            previous_status = previous.get("status", existing[1])
+            if previous_status != plan.status:
+                self._append_timeline_event(
+                    db, plan.plan_id, None, "plan.state", previous_status, plan.status,
+                    {}, now,
+                )
+
+            previous_steps = {
+                item.get("step_id"): item for item in previous.get("steps", [])
+                if item.get("step_id")
+            }
+            current_steps = {step.step_id: step for step in plan.steps}
+            for step_id, step in current_steps.items():
+                old = previous_steps.get(step_id)
+                if old is None:
+                    self._append_timeline_event(
+                        db, plan.plan_id, step.step_id, "step.created", None,
+                        step.execution_state.value,
+                        {"position": step.position, "tool": step.tool}, now,
+                    )
+                    continue
+
+                old_state = old.get("execution_state", "pending")
+                new_state = step.execution_state.value
+                if old_state != new_state:
+                    self._append_timeline_event(
+                        db, plan.plan_id, step.step_id, "step.state",
+                        old_state, new_state,
+                        {
+                            "position": step.position,
+                            "tool": step.tool,
+                            "invocation_id": step.invocation_id,
+                            "verification_status": step.verification_status,
+                        },
+                        now,
+                    )
+
+                old_invocation = old.get("invocation_id")
+                if old_invocation != step.invocation_id:
+                    self._append_timeline_event(
+                        db, plan.plan_id, step.step_id, "step.invocation", None, None,
+                        {
+                            "previous_invocation_id": old_invocation,
+                            "invocation_id": step.invocation_id,
+                        },
+                        now,
+                    )
+
+                old_verification = old.get("verification_status", "unknown")
+                if old_verification != step.verification_status:
+                    self._append_timeline_event(
+                        db, plan.plan_id, step.step_id, "step.verification",
+                        old_verification, step.verification_status,
+                        {"position": step.position, "tool": step.tool}, now,
+                    )
+
+            for step_id, old in previous_steps.items():
+                if step_id not in current_steps:
+                    self._append_timeline_event(
+                        db, plan.plan_id, step_id, "step.removed",
+                        old.get("execution_state"), None,
+                        {"position": old.get("position")}, now,
+                    )
+
+    @staticmethod
+    def _append_timeline_event(
+        db: sqlite3.Connection,
+        plan_id: str,
+        step_id: str | None,
+        event_type: str,
+        from_state: str | None,
+        to_state: str | None,
+        payload: dict[str, Any],
+        created_at: str,
+    ) -> None:
+        """Append a local audit event without arguments, file contents, or tool results."""
+        db.execute(
+            """
+            INSERT INTO workflow_plan_events
+            (event_id, plan_id, step_id, event_type, from_state, to_state, payload, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uuid.uuid4().hex, plan_id, step_id, event_type,
+                from_state, to_state,
+                json.dumps(payload, separators=(",", ":")), created_at,
+            ),
+        )
+
+    def list_events(self, plan_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        """Return the newest events for a plan in chronological order."""
+        if not isinstance(plan_id, str) or not plan_id.strip():
+            raise ValueError("plan_id must be a non-empty string")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("workflow event limit must be between 1 and 500")
+        with sqlite3.connect(self.db_path) as db:
+            rows = db.execute(
+                """
+                SELECT sequence, event_id, step_id, event_type, from_state,
+                       to_state, payload, created_at
+                FROM (
+                    SELECT sequence, event_id, step_id, event_type, from_state,
+                           to_state, payload, created_at
+                    FROM workflow_plan_events
+                    WHERE plan_id=?
+                    ORDER BY sequence DESC
+                    LIMIT ?
+                )
+                ORDER BY sequence ASC
+                """,
+                (plan_id, limit),
+            ).fetchall()
+        return [
+            {
+                "sequence": row[0],
+                "event_id": row[1],
+                "step_id": row[2],
+                "event_type": row[3],
+                "from_state": row[4],
+                "to_state": row[5],
+                "payload": json.loads(row[6]),
+                "created_at": row[7],
+            }
+            for row in rows
+        ]
 
     def get_plan(self, plan_id: str) -> WorkflowPlan | None:
         with sqlite3.connect(self.db_path) as db:
@@ -255,11 +415,11 @@ class WorkflowPlanStore:
         return plans
 
     def update_plan_status(self, plan_id: str, status: str) -> None:
-        with sqlite3.connect(self.db_path) as db:
-            db.execute(
-                "UPDATE workflow_plans SET status=?, updated_at=? WHERE plan_id=?",
-                (status, _now(), plan_id),
-            )
+        plan = self.get_plan(plan_id)
+        if plan is None:
+            raise KeyError("plan not found")
+        plan.status = status
+        self.save_plan(plan)
 
     def update_step_state(
         self,
