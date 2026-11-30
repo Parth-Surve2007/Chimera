@@ -514,6 +514,10 @@ For application integrations, prefer a manifest-backed connector with explicit p
 </p>
 
 
+### Safe workspace source editing
+
+`workspace.edit_file` patches one exact, unique text block in an existing UTF-8 source or text file. The caller must provide the file's current SHA-256 and the exact old/new text. Chimera rejects stale hashes, multiple matches, symlink/reparse paths, unsupported file types, and edits above 2 MB. It preflights the patch before showing the approval request, writes through a same-directory temporary file followed by an atomic replace, and returns before/after hashes plus an independent byte check. It never silently overwrites a file or applies a fuzzy patch.
+
 ### Bounded one-shot command execution
 
 `computer.run_command` drains stdout and stderr concurrently instead of collecting unlimited output in memory. It retains at most 24,000 characters per stream, marks truncated output, applies the configured timeout, and attempts to terminate process identities observed below the approved shell if the timeout fires or descendants keep output pipes open. The result reports whether both output streams drained. Use the interactive session tools for servers, watchers, and programs that need ongoing input.

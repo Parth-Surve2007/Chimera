@@ -688,6 +688,7 @@ class AgentRuntime:
             "read_text": {"path": str},
             "create_artifact": {"name": str, "content": str},
             "create_file": {"path": str, "content": str},
+            "edit_file": {"path": str, "expected_sha256": str, "old_text": str, "new_text": str},
             "create_document": {"path": str, "title": str, "content": str},
             "create_pdf": {"path": str, "title": str, "content": str},
             "computer.list_applications": {},
@@ -809,6 +810,20 @@ class AgentRuntime:
         }:
             if not arguments["session_id"].strip():
                 raise ValueError("session_id must be non-empty")
+        if operation == "edit_file":
+            required = {"path", "expected_sha256", "old_text", "new_text"}
+            missing = required - set(arguments)
+            if missing:
+                raise ValueError(f"edit_file is missing required arguments: {sorted(missing)}")
+            digest = arguments["expected_sha256"]
+            if len(digest) != 64 or any(char not in "0123456789abcdefABCDEF" for char in digest):
+                raise ValueError("expected_sha256 must be a 64-character hexadecimal SHA-256")
+            if not arguments["path"].strip() or not arguments["old_text"]:
+                raise ValueError("edit_file requires a non-empty path and old_text anchor")
+            if len(arguments["old_text"].encode("utf-8")) > 2_000_000:
+                raise ValueError("old_text exceeds the 2 MB edit limit")
+            if len(arguments["new_text"].encode("utf-8")) > 2_000_000:
+                raise ValueError("new_text exceeds the 2 MB edit limit")
         if operation in {"computer.run_command", "computer.start_command"}:
             command = arguments["command"]
             if not command.strip() or len(command) > 4000 or chr(0) in command:
@@ -1787,7 +1802,7 @@ class AgentRuntime:
                     continue
                 decision["arguments"]["executable"] = launch_preflight["application"]
 
-            if tool_id in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf"}:
+            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf"}:
                 operation_name = tool_id.removeprefix("workspace.")
                 preflight = tools.run(operation_name, decision["arguments"], approved=False)
                 if preflight.status != "awaiting_approval":
