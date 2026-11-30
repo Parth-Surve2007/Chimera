@@ -40,6 +40,226 @@ class AgenticWorkflowOrchestrator:
         self.verifier = ResultVerifier()
         self.recovery = FailureRecovery(max_retries=2, base_retry_delay=0.5)
 
+    def recover_interrupted_workflows(self, limit: int = 250) -> list[dict[str, Any]]:
+        """Reconcile plans left running by a previous desktop process.
+
+        TaskStore's tool-start event is the side-effect boundary:
+        - completed results are adopted only after result verification;
+        - waiting approvals remain approvals;
+        - requests with no tool-start record are safe to re-queue;
+        - started-but-unfinished actions require operator inspection and are
+          never replayed automatically.
+        """
+        reports: list[dict[str, Any]] = []
+        plans = self.plan_store.list_plans(limit=limit, statuses={"running"})
+        for plan in plans:
+            task = self.task_store.get(plan.task_id)
+            if task is None:
+                for step in plan.steps:
+                    if step.execution_state == StepState.RUNNING:
+                        step.execution_state = StepState.RECOVERY_REQUIRED
+                        step.error = "The durable task record is missing. The action outcome cannot be established; inspect the target before taking another action."
+                plan.status = "recovery_required"
+                self.plan_store.save_plan(plan)
+                reports.append({"plan_id": plan.plan_id, "task_id": plan.task_id, "status": plan.status})
+                continue
+
+            if task.status not in {"completed", "failed", "cancelled"}:
+                self.task_store.resume(plan.task_id)
+
+            task_steps = self.task_store.steps(plan.task_id)
+            steps_by_invocation = {
+                item.get("invocation_id"): item
+                for item in task_steps
+                if item.get("invocation_id")
+            }
+            changed = False
+            for step in plan.steps:
+                if step.execution_state != StepState.RUNNING:
+                    continue
+                changed = True
+                if not step.invocation_id:
+                    step.execution_state = StepState.RECOVERY_REQUIRED
+                    step.error = (
+                        "This workflow step was running before invocation IDs were persisted. "
+                        "Its side-effect outcome cannot be correlated safely; inspect the target "
+                        "and verify the postcondition before deciding what to do next."
+                    )
+                    continue
+
+                task_step = steps_by_invocation.get(step.invocation_id)
+                if task_step is None or task_step.get("status") == "pending":
+                    # tool.call.requested is durable before tool.started. Without a
+                    # started record, the side effect was never dispatched.
+                    if task_step is not None:
+                        self.task_store.step_transition(
+                            task_step["step_id"],
+                            "cancelled",
+                            error="Recovered before tool.started; safe to create a new invocation.",
+                            invocation_id=step.invocation_id,
+                        )
+                    step.execution_state = StepState.PENDING
+                    step.invocation_id = None
+                    step.error = "Recovered before tool.started. This step is safe to re-evaluate."
+                    continue
+
+                state = task_step.get("status")
+                if state == "waiting_approval":
+                    try:
+                        arguments = json.loads(task_step.get("arguments") or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        arguments = {}
+                    step.execution_state = StepState.AWAITING_APPROVAL
+                    step.result_data = {
+                        "tool": task_step.get("tool") or self._tool_id(step),
+                        "arguments": arguments,
+                        "invocation_id": step.invocation_id,
+                    }
+                    step.error = None
+                    continue
+
+                if state == "completed":
+                    try:
+                        data = json.loads(task_step.get("result") or "null")
+                    except (TypeError, json.JSONDecodeError):
+                        data = None
+                    if data is not None:
+                        result = {"status": "completed", "data": data}
+                        verification = self.verifier.verify(
+                            step.capability, step.tool or "", result, step.expected_output
+                        )
+                        if verification.status == "verified":
+                            step.execution_state = StepState.COMPLETED
+                            step.result_data = result
+                            step.verification_status = verification.status
+                            step.completed_at = task_step.get("updated_at") or _now()
+                            step.error = None
+                            continue
+                    step.execution_state = StepState.RECOVERY_REQUIRED
+                    step.error = (
+                        "The tool runtime recorded completion, but its result could not be "
+                        "verified from persisted evidence. Inspect the target and verify the "
+                        "postcondition before taking another action."
+                    )
+                    continue
+
+                if state == "failed":
+                    step.execution_state = StepState.FAILED
+                    step.error = task_step.get("error") or "The tool runtime recorded a failure."
+                    continue
+
+                if state == "blocked":
+                    error = task_step.get("error") or "The tool runtime blocked this action."
+                    if "outcome is unknown" in error.casefold() or "interrupted after the action started" in error.casefold():
+                        step.execution_state = StepState.RECOVERY_REQUIRED
+                        step.error = error
+                    else:
+                        step.execution_state = StepState.BLOCKED
+                        step.error = error
+                    continue
+
+                step.execution_state = StepState.RECOVERY_REQUIRED
+                step.error = (
+                    f"The persisted tool step has unexpected state '{state}'. "
+                    "Inspect the target before deciding whether a new action is safe."
+                )
+
+            states = {item.execution_state for item in plan.steps}
+            if StepState.RECOVERY_REQUIRED in states:
+                plan.status = "recovery_required"
+                self.task_store.transition(plan.task_id, "blocked")
+                session_state = "idle"
+            elif StepState.AWAITING_APPROVAL in states:
+                plan.status = "awaiting_approval"
+                self.task_store.transition(plan.task_id, "waiting_approval")
+                session_state = "awaiting_approval"
+            elif StepState.FAILED in states:
+                plan.status = "failed"
+                self.task_store.transition(plan.task_id, "failed")
+                session_state = "idle"
+            elif StepState.BLOCKED in states:
+                plan.status = "blocked"
+                self.task_store.transition(plan.task_id, "blocked")
+                session_state = "idle"
+            elif states and states.issubset({StepState.COMPLETED}):
+                plan.status = "completed"
+                self.task_store.transition(plan.task_id, "completed")
+                session_state = "idle"
+            else:
+                plan.status = "interrupted"
+                self.task_store.transition(plan.task_id, "paused")
+                session_state = "idle"
+
+            with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+                pending = db.execute(
+                    "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
+                    (task.session_id,),
+                ).fetchone()
+                if pending and plan.status != "awaiting_approval":
+                    # An unrelated approval belongs to the session. Do not
+                    # overwrite that session's state while reconciling this plan.
+                    pass
+                else:
+                    db.execute(
+                        "UPDATE agent_sessions SET state=?,updated_at=? WHERE session_id=?",
+                        (session_state, _now(), task.session_id),
+                    )
+            self.plan_store.save_plan(plan)
+            reports.append({
+                "plan_id": plan.plan_id,
+                "task_id": plan.task_id,
+                "status": plan.status,
+                "recovered_steps": sum(
+                    item.execution_state != StepState.RUNNING for item in plan.steps
+                ),
+                "step_count": len(plan.steps),
+            })
+        return reports
+
+    def resume_interrupted_workflow(self, plan_id: str) -> dict[str, Any]:
+        """Resume only steps proven not to have crossed the tool-start boundary."""
+        plan = self.plan_store.get_plan(plan_id)
+        if plan is None:
+            raise KeyError("workflow plan not found")
+        if plan.status != "interrupted":
+            raise ValueError("only safely interrupted workflows can be resumed")
+        if any(
+            step.execution_state not in {StepState.PENDING, StepState.COMPLETED}
+            for step in plan.steps
+        ):
+            raise ValueError("workflow contains unresolved steps and cannot be resumed automatically")
+        task = self.task_store.get(plan.task_id)
+        if task is None:
+            raise KeyError("workflow task not found")
+        session = self.agent_runtime.store.session(task.session_id)
+        if not session:
+            raise KeyError("workflow agent session not found")
+        if self.agent_runtime.store.pending_tool(task.session_id):
+            raise RuntimeError("this session already has an action awaiting approval")
+        workspace_value = session.get("workspace")
+        workspace = Path(workspace_value).expanduser().resolve() if workspace_value else None
+        if workspace is None or not workspace.is_dir():
+            raise ValueError("workflow requires its original, existing workspace")
+        if self.workspace is not None and self.workspace != workspace:
+            raise ValueError("workflow workspace does not match the persisted session workspace")
+        self.workspace = workspace
+        self.task_store.transition(plan.task_id, "running")
+        self.agent_runtime._tasks[task.session_id] = plan.task_id
+        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+            db.execute(
+                "UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?",
+                (_now(), task.session_id),
+            )
+        status = self._execute_plan_sync(plan, task.session_id)
+        self._finish_task(task.session_id, plan.task_id, status)
+        return {
+            "status": status,
+            "plan_id": plan.plan_id,
+            "task_id": plan.task_id,
+            "steps_executed": sum(item.execution_state == StepState.COMPLETED for item in plan.steps),
+            "steps_total": len(plan.steps),
+        }
+
     def execute_objective(self, session_id: str, objective: str, mode: str | None = None) -> dict[str, Any]:
         session = self.agent_runtime.store.session(session_id)
         if not session:
@@ -104,10 +324,12 @@ class AgenticWorkflowOrchestrator:
             "blocked": "blocked",
             "cancelled": "cancelled",
             "awaiting_approval": "waiting_approval",
+            "recovery_required": "blocked",
+            "interrupted": "paused",
         }.get(status, "blocked")
         self.task_store.transition(task_id, task_state)
         if status != "awaiting_approval":
-            session_state = "idle" if status in {"completed", "blocked"} else status
+            session_state = "idle" if status in {"completed", "blocked", "failed", "cancelled", "recovery_required", "interrupted"} else status
             with sqlite3.connect(self.agent_runtime.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state=?,updated_at=? WHERE session_id=?", (session_state, _now(), session_id))
             self.agent_runtime._tasks.pop(session_id, None)
@@ -132,6 +354,10 @@ class AgenticWorkflowOrchestrator:
                     plan.status = "awaiting_approval"
                     self.plan_store.save_plan(plan)
                     return "awaiting_approval"
+                if StepState.RECOVERY_REQUIRED in states:
+                    plan.status = "recovery_required"
+                    self.plan_store.save_plan(plan)
+                    return "recovery_required"
                 if StepState.FAILED in states:
                     plan.status = "failed"
                     self.plan_store.save_plan(plan)
@@ -156,7 +382,7 @@ class AgenticWorkflowOrchestrator:
                 step.error = "workflow dependency references an unknown step"
                 self.plan_store.save_plan(plan)
                 continue
-            failed = next((dep for dep in dependencies if dep.execution_state in {StepState.FAILED, StepState.BLOCKED, StepState.CANCELLED}), None)
+            failed = next((dep for dep in dependencies if dep.execution_state in {StepState.FAILED, StepState.BLOCKED, StepState.RECOVERY_REQUIRED, StepState.CANCELLED}), None)
             if failed:
                 step.execution_state = StepState.BLOCKED
                 step.error = f"dependency {failed.step_id} did not complete"
@@ -179,12 +405,17 @@ class AgenticWorkflowOrchestrator:
         raise ValueError(f"unsupported workflow capability: {step.capability}")
 
     def _execute_step(self, step: WorkflowStep, plan: WorkflowPlan, session_id: str) -> None:
-        step.execution_state = StepState.RUNNING
-        self.plan_store.save_plan(plan)
         try:
             args = self._resolve_arguments(step, plan)
             tool_id = self._tool_id(step)
             invocation_id = f"wf:{plan.plan_id}:{step.step_id}:{uuid.uuid4().hex}"
+            # Persist the exact invocation before crossing into AgentRuntime.
+            # On restart, TaskStore's tool-start event can then prove whether
+            # this invocation ever reached the external side-effect boundary.
+            step.invocation_id = invocation_id
+            step.execution_state = StepState.RUNNING
+            step.started_at = datetime.now(timezone.utc).isoformat()
+            self.plan_store.save_plan(plan)
             result = self.agent_runtime.execute_workflow_tool(
                 session_id, tool_id, args, plan_id=plan.plan_id,
                 invocation_id=invocation_id, approved=False,
@@ -335,6 +566,7 @@ class AgenticWorkflowOrchestrator:
                 "step_id": step.step_id, "position": step.position,
                 "objective": step.objective, "tool": step.tool,
                 "execution_state": step.execution_state.value,
+                "invocation_id": step.invocation_id,
                 "verification_status": step.verification_status, "error": step.error,
             } for step in plan.steps],
         }
