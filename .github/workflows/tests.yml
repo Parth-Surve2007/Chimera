@@ -62,7 +62,7 @@ jobs:
       - name: Install virtual display
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth
+          sudo apt-get install -y xvfb xauth libsecret-1-0
       - name: Launch the real Flet workbench
         env:
           CHIMERA_DATA_DIR: ${{ runner.temp }}/chimera-ui-smoke
