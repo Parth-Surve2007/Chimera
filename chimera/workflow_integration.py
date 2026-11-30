@@ -73,11 +73,15 @@ class AgenticWorkflowOrchestrator:
                 for item in task_steps
                 if item.get("invocation_id")
             }
-            changed = False
             for step in plan.steps:
+                if step.execution_state == StepState.READY:
+                    # READY is written before _execute_step crosses the durable
+                    # invocation boundary, so no external action has started.
+                    step.execution_state = StepState.PENDING
+                    step.error = "Recovered before invocation creation. This step is safe to re-evaluate."
+                    continue
                 if step.execution_state != StepState.RUNNING:
                     continue
-                changed = True
                 if not step.invocation_id:
                     step.execution_state = StepState.RECOVERY_REQUIRED
                     step.error = (
@@ -209,8 +213,13 @@ class AgenticWorkflowOrchestrator:
                 "plan_id": plan.plan_id,
                 "task_id": plan.task_id,
                 "status": plan.status,
-                "recovered_steps": sum(
-                    item.execution_state != StepState.RUNNING for item in plan.steps
+                "reconciled_steps": sum(
+                    item.execution_state in {
+                        StepState.PENDING, StepState.AWAITING_APPROVAL,
+                        StepState.COMPLETED, StepState.FAILED,
+                        StepState.BLOCKED, StepState.RECOVERY_REQUIRED,
+                    }
+                    for item in plan.steps
                 ),
                 "step_count": len(plan.steps),
             })
