@@ -1126,8 +1126,8 @@ class AgentRuntime:
             or cls._explicit_resume_task_id(text)
         )
 
-    def _paused_tasks_for_workspace(self, session: dict) -> list:
-        """Find paused tasks from other conversations in this exact workspace/mode."""
+    def _paused_tasks_for_workspace(self, session: dict, require_mode: bool = True) -> list:
+        """Find paused tasks from other conversations in this exact workspace."""
         workspace_value = session.get("workspace")
         if not workspace_value:
             return []
@@ -1140,7 +1140,7 @@ class AgentRuntime:
 
         matches = []
         for task in self.task_store.paused_tasks(limit=100):
-            if task.mode != session.get("mode", "plan"):
+            if require_mode and task.mode != session.get("mode", "plan"):
                 continue
             source = self.store.session(task.session_id)
             if not source or source.get("mode") != task.mode or not source.get("workspace"):
@@ -1286,9 +1286,21 @@ class AgentRuntime:
                     resume_task = cross_session[0] if cross_session else None
 
             if resume_task is None:
+                other_modes = self._paused_tasks_for_workspace(session, require_mode=False)
+                if other_modes:
+                    required_modes = sorted({task.mode.upper() for task in other_modes})
+                    return {
+                        "status": "resume_blocked",
+                        "message": (
+                            "Paused work exists in this workspace, but it belongs to "
+                            + " / ".join(required_modes)
+                            + " mode. Switch this conversation to the matching mode and resume again. "
+                            "No new task was started."
+                        ),
+                    }
                 return {
                     "status": "resume_unavailable",
-                    "message": "No paused task is available in this workspace and mode. No new task was started.",
+                    "message": "No paused task is available in this workspace. No new task was started.",
                 }
 
             if resume_task.session_id != session_id:
