@@ -72,9 +72,7 @@ class WorkflowPlanner:
 
         def contains_any(terms: tuple[str, ...]) -> bool:
             for term in terms:
-                pattern = r"(?<![a-z0-9_])" + r"\\s+".join(
-                    re.escape(part) for part in term.split()
-                ) + r"(?![a-z0-9_])"
+                pattern = r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])"
                 if re.search(pattern, objective_lower):
                     return True
             return False
