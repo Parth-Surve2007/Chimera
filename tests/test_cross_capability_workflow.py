@@ -547,3 +547,21 @@ def test_synthetic_binary_analysis_scenario(test_env):
     assert "plan_id" in result
     assert result["steps_executed"] >= 3
     assert test_env["store"].pending_tool(session_id) is None
+
+def test_workflow_planner_uses_specific_intent_and_avoids_substring_false_positives():
+    """Specific security/binary intent outranks generic source language."""
+    planner = WorkflowPlanner(CapabilitySelector())
+
+    assert planner._classify_objective(
+        "Audit the Python source code for SQL injection vulnerabilities"
+    ) == "security_analysis"
+    assert planner._classify_objective(
+        "Review the source code and explain its architecture"
+    ) == "source_inspection"
+    assert planner._classify_objective(
+        "Analyze the binary executable and extract strings"
+    ) == "binary_analysis"
+    assert planner._classify_objective(
+        "Open the project and inspect its source"
+    ) == "source_inspection"
+    assert planner._classify_objective("Analyze the project") == "generic"
