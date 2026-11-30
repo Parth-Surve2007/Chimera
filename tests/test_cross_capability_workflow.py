@@ -600,12 +600,17 @@ def test_workflow_recovery_requires_operator_inspection_after_started_action(tes
     session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
     task_id = task_store.create(session_id, "Inspect workspace", mode="build")
     task_store.transition(task_id, "running")
-    task_step_id = task_store.add_step(
-        task_id, "workspace.list_files", "workspace.list_files",
-        {"relative": ".", "recursive": False},
-    )
     invocation_id = "wf-recovery-uncertain"
-    task_store.step_transition(task_step_id, "running", invocation_id=invocation_id)
+    runtime._record(session_id, "tool.call.requested", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.list_files",
+        "arguments": {"relative": ".", "recursive": False},
+    })
+    runtime._record(session_id, "tool.started", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.list_files",
+        "arguments": {"relative": ".", "recursive": False},
+    })
     orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
     plan = _build_recovery_plan(
         test_env, orchestrator, session_id, task_id, invocation_id
@@ -660,15 +665,24 @@ def test_workflow_recovery_adopts_completed_result_only_after_verification(test_
     session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
     task_id = task_store.create(session_id, "Inspect workspace", mode="build")
     task_store.transition(task_id, "running")
-    task_step_id = task_store.add_step(
-        task_id, "workspace.list_files", "workspace.list_files",
-        {"relative": ".", "recursive": False},
-    )
     invocation_id = "wf-recovery-completed"
-    task_store.step_transition(
-        task_step_id, "completed", result={"files": ["source.py"]},
-        invocation_id=invocation_id,
-    )
+    runtime._record(session_id, "tool.call.requested", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.list_files",
+        "arguments": {"relative": ".", "recursive": False},
+    })
+    runtime._record(session_id, "tool.started", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.list_files",
+        "arguments": {"relative": ".", "recursive": False},
+    })
+    runtime._record(session_id, "tool.completed", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.list_files",
+        "status": "completed",
+        "data": {"files": ["source.py"]},
+        "error": None,
+    })
     orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
     plan = _build_recovery_plan(
         test_env, orchestrator, session_id, task_id, invocation_id
@@ -809,3 +823,41 @@ def test_workflow_resume_executes_only_safe_requeued_steps(test_env):
     assert saved.steps[0].execution_state == StepState.COMPLETED
     assert saved.steps[0].verification_status == "verified"
     assert task_store.get(task_id).status == "completed"
+
+def test_workflow_recovery_uses_agent_start_event_when_task_projection_lags(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Inspect workspace", mode="build")
+    task_store.transition(task_id, "running")
+    invocation_id = "wf-recovery-agent-event-authoritative"
+    runtime._record(session_id, "tool.call.requested", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.list_files",
+        "arguments": {"relative": ".", "recursive": False},
+    })
+    step = next(
+        item for item in task_store.steps(task_id)
+        if item["invocation_id"] == invocation_id
+    )
+    runtime._record(session_id, "tool.started", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.list_files",
+        "arguments": {"relative": ".", "recursive": False},
+    })
+    # Simulate a crash in the narrow window after the agent event is durable
+    # but before its TaskStore projection is durable.
+    task_store.step_transition(
+        step["step_id"], "pending", invocation_id=invocation_id
+    )
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan = _build_recovery_plan(
+        test_env, orchestrator, session_id, task_id, invocation_id
+    )
+
+    reports = orchestrator.recover_interrupted_workflows()
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+
+    assert reports[0]["status"] == "recovery_required"
+    assert recovered.steps[0].execution_state == StepState.RECOVERY_REQUIRED
+    assert "tool.started event exists" in recovered.steps[0].error
