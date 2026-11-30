@@ -73,6 +73,13 @@ class AgenticWorkflowOrchestrator:
                 for item in task_steps
                 if item.get("invocation_id")
             }
+            agent_events = self.agent_runtime.store.events(task.session_id)
+            events_by_invocation: dict[str, list[Any]] = {}
+            for event in agent_events:
+                invocation = event.payload.get("invocation_id")
+                if invocation:
+                    events_by_invocation.setdefault(invocation, []).append(event)
+
             for step in plan.steps:
                 if step.execution_state == StepState.READY:
                     # READY is written before _execute_step crosses the durable
@@ -91,10 +98,132 @@ class AgenticWorkflowOrchestrator:
                     )
                     continue
 
+                invocation_events = sorted(
+                    events_by_invocation.get(step.invocation_id, []),
+                    key=lambda item: item.sequence,
+                )
                 task_step = steps_by_invocation.get(step.invocation_id)
+                pending_tool = self.agent_runtime.store.pending_tool(task.session_id)
+                pending_matches = bool(
+                    pending_tool
+                    and pending_tool.get("invocation_id") == step.invocation_id
+                )
+                permission_event = next(
+                    (item for item in reversed(invocation_events)
+                     if item.event_type == "tool.permission.required"),
+                    None,
+                )
+                start_event = next(
+                    (item for item in reversed(invocation_events)
+                     if item.event_type == "tool.started"),
+                    None,
+                )
+                completed_event = next(
+                    (item for item in reversed(invocation_events)
+                     if item.event_type == "tool.completed"
+                     and item.payload.get("status") == "completed"),
+                    None,
+                )
+                failed_event = next(
+                    (item for item in reversed(invocation_events)
+                     if item.event_type in {"tool.failed", "tool.permission.denied"}),
+                    None,
+                )
+
+                # Approval persistence may have succeeded immediately before a
+                # crash that prevented the task-step projection from updating.
+                if pending_matches or permission_event is not None:
+                    if not pending_matches and permission_event is not None:
+                        payload = permission_event.payload
+                        pending_tool_id = payload.get("tool")
+                        pending_arguments = payload.get("arguments")
+                        if isinstance(pending_tool_id, str) and isinstance(pending_arguments, dict):
+                            self.agent_runtime.store.set_pending_tool(
+                                task.session_id,
+                                str(payload.get("turn_id") or plan.plan_id),
+                                step.invocation_id,
+                                pending_tool_id,
+                                pending_arguments,
+                            )
+                            pending_matches = True
+                    if pending_matches:
+                        pending_tool = self.agent_runtime.store.pending_tool(task.session_id)
+                        step.execution_state = StepState.AWAITING_APPROVAL
+                        step.result_data = {
+                            "tool": pending_tool["tool"],
+                            "arguments": pending_tool["arguments"],
+                            "invocation_id": step.invocation_id,
+                        }
+                        step.error = None
+                        continue
+                    step.execution_state = StepState.RECOVERY_REQUIRED
+                    step.error = (
+                        "An approval-required event exists, but the exact pending approval "
+                        "could not be restored. Inspect the action before continuing."
+                    )
+                    continue
+
+                # The original agent event log is authoritative for the external
+                # start boundary. TaskStore is a projection and may lag a crash.
+                if start_event is not None:
+                    if completed_event is not None and completed_event.sequence > start_event.sequence:
+                        data = completed_event.payload.get("data")
+                        if data is not None:
+                            result = {"status": "completed", "data": data}
+                            verification = self.verifier.verify(
+                                step.capability, step.tool or "", result, step.expected_output
+                            )
+                            if verification.status == "verified":
+                                step.execution_state = StepState.COMPLETED
+                                step.result_data = result
+                                step.verification_status = verification.status
+                                step.completed_at = completed_event.created_at or _now()
+                                step.error = None
+                                continue
+                        step.execution_state = StepState.RECOVERY_REQUIRED
+                        step.error = (
+                            "The durable tool-completed event exists, but its result could not "
+                            "be verified. Inspect the target before taking another action."
+                        )
+                        continue
+
+                    if failed_event is not None and failed_event.sequence > start_event.sequence:
+                        failure_payload = failed_event.payload
+                        failure_status = failure_payload.get("status")
+                        step.execution_state = (
+                            StepState.BLOCKED if failure_status == "blocked" else StepState.FAILED
+                        )
+                        step.error = failure_payload.get("error") or "The tool runtime recorded a failure."
+                        continue
+
+                    step.execution_state = StepState.RECOVERY_REQUIRED
+                    step.error = (
+                        "The durable tool.started event exists, but no verified completion "
+                        "or failure followed it. The side-effect outcome is unknown. Inspect "
+                        "the target and verify the postcondition before taking another action."
+                    )
+                    continue
+
+                # Older TaskStore resume markers remain fail-closed even when
+                # the corresponding agent event is unavailable.
+                task_error = (task_step or {}).get("error") or ""
+                if "outcome is unknown" in task_error.casefold() or "interrupted after the action started" in task_error.casefold():
+                    step.execution_state = StepState.RECOVERY_REQUIRED
+                    step.error = task_error
+                    continue
+
+                if failed_event is not None:
+                    failure_payload = failed_event.payload
+                    failure_status = failure_payload.get("status")
+                    step.execution_state = (
+                        StepState.BLOCKED if failure_status == "blocked" else StepState.FAILED
+                    )
+                    step.error = failure_payload.get("error") or "The tool runtime rejected this action before it started."
+                    continue
+
                 if task_step is None or task_step.get("status") == "pending":
-                    # tool.call.requested is durable before tool.started. Without a
-                    # started record, the side effect was never dispatched.
+                    # A request with no durable tool.started event cannot have
+                    # crossed the external side-effect boundary.
                     if task_step is not None:
                         self.task_store.step_transition(
                             task_step["step_id"],
@@ -107,65 +236,10 @@ class AgenticWorkflowOrchestrator:
                     step.error = "Recovered before tool.started. This step is safe to re-evaluate."
                     continue
 
-                state = task_step.get("status")
-                if state == "waiting_approval":
-                    try:
-                        arguments = json.loads(task_step.get("arguments") or "{}")
-                    except (TypeError, json.JSONDecodeError):
-                        arguments = {}
-                    step.execution_state = StepState.AWAITING_APPROVAL
-                    step.result_data = {
-                        "tool": task_step.get("tool") or self._tool_id(step),
-                        "arguments": arguments,
-                        "invocation_id": step.invocation_id,
-                    }
-                    step.error = None
-                    continue
-
-                if state == "completed":
-                    try:
-                        data = json.loads(task_step.get("result") or "null")
-                    except (TypeError, json.JSONDecodeError):
-                        data = None
-                    if data is not None:
-                        result = {"status": "completed", "data": data}
-                        verification = self.verifier.verify(
-                            step.capability, step.tool or "", result, step.expected_output
-                        )
-                        if verification.status == "verified":
-                            step.execution_state = StepState.COMPLETED
-                            step.result_data = result
-                            step.verification_status = verification.status
-                            step.completed_at = task_step.get("updated_at") or _now()
-                            step.error = None
-                            continue
-                    step.execution_state = StepState.RECOVERY_REQUIRED
-                    step.error = (
-                        "The tool runtime recorded completion, but its result could not be "
-                        "verified from persisted evidence. Inspect the target and verify the "
-                        "postcondition before taking another action."
-                    )
-                    continue
-
-                if state == "failed":
-                    step.execution_state = StepState.FAILED
-                    step.error = task_step.get("error") or "The tool runtime recorded a failure."
-                    continue
-
-                if state == "blocked":
-                    error = task_step.get("error") or "The tool runtime blocked this action."
-                    if "outcome is unknown" in error.casefold() or "interrupted after the action started" in error.casefold():
-                        step.execution_state = StepState.RECOVERY_REQUIRED
-                        step.error = error
-                    else:
-                        step.execution_state = StepState.BLOCKED
-                        step.error = error
-                    continue
-
                 step.execution_state = StepState.RECOVERY_REQUIRED
                 step.error = (
-                    f"The persisted tool step has unexpected state '{state}'. "
-                    "Inspect the target before deciding whether a new action is safe."
+                    f"The task projection is '{task_step.get('status')}', but no matching "
+                    "agent lifecycle event proves the outcome. Inspect the target before continuing."
                 )
 
             states = {item.execution_state for item in plan.steps}
