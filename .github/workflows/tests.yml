@@ -79,6 +79,10 @@ jobs:
             echo "The Flet workbench did not finish constructing its real MainWindow."
             exit 1
           fi
+          if grep -q "Timed out waiting for OpenGL frame" "$RUNNER_TEMP/chimera-ui-smoke.log"; then
+            echo "The Flet client failed to present its first frame."
+            exit 1
+          fi
           if [ "$exit_code" -ne 124 ]; then
             echo "The workbench exited before the 20-second smoke window (exit code $exit_code)."
             exit 1
