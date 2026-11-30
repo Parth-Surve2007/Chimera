@@ -252,7 +252,7 @@ def test_paused_task_can_be_rebound_to_a_new_session_in_same_workspace_and_mode(
     assert [item["status"] for item in store.todos(task_id)] == ["completed", "pending"]
     assert store.steps(task_id)[0]["status"] == "pending"
     assert store.active_for_session(source_session) is None
-    assert store.active_for_session(target_session).task_id == task_id
+    assert store.paused_for_session(target_session).task_id == task_id
 
 
 def test_task_rebind_rejects_a_different_workspace(tmp_path):
