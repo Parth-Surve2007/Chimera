@@ -1106,12 +1106,52 @@ class AgentRuntime:
         ))
 
     @staticmethod
-    def _is_explicit_resume_task(content: str) -> bool:
+    def _explicit_resume_task_id(content: str) -> str | None:
         import re
-        return bool(re.match(
-            r"^\s*(?:resume|continue)\s+(?:the\s+)?(?:previous|paused)\s+task\b",
+        match = re.search(
+            r"^\s*(?:resume|continue)\s+(?:(?:the\s+)?(?:previous|paused)\s+)?task\s+(?:id\s*[:#=]?\s*)?([a-f0-9]{32})\b",
             str(content or "").casefold(),
-        ))
+        )
+        return match.group(1) if match else None
+
+    @classmethod
+    def _is_explicit_resume_task(cls, content: str) -> bool:
+        import re
+        text = str(content or "").casefold()
+        return bool(
+            re.match(
+                r"^\s*(?:resume|continue)\s+(?:the\s+)?(?:previous|paused)\s+task\b",
+                text,
+            )
+            or cls._explicit_resume_task_id(text)
+        )
+
+    def _paused_tasks_for_workspace(self, session: dict) -> list:
+        """Find paused tasks from other conversations in this exact workspace/mode."""
+        workspace_value = session.get("workspace")
+        if not workspace_value:
+            return []
+        try:
+            current_workspace = Path(workspace_value).expanduser().resolve()
+            if not current_workspace.is_dir():
+                return []
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return []
+
+        matches = []
+        for task in self.task_store.paused_tasks(limit=100):
+            if task.mode != session.get("mode", "plan"):
+                continue
+            source = self.store.session(task.session_id)
+            if not source or source.get("mode") != task.mode or not source.get("workspace"):
+                continue
+            try:
+                source_workspace = Path(source["workspace"]).expanduser().resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+            if source_workspace == current_workspace and source_workspace.is_dir():
+                matches.append(task)
+        return matches
 
     def _finish_skill_usage(self, session_id: str, outcome: str) -> None:
         """Close usage records for skills read during this task."""
@@ -1204,20 +1244,82 @@ class AgentRuntime:
             }
 
         self._skills_used.setdefault(session_id, set())
-        message = self.store.add_message(session_id, "user", content)
         cancel_event = threading.Event()
         self._cancel_events[session_id] = cancel_event
         active_task = self.task_store.active_for_session(session_id)
         explicit_new = self._is_explicit_new_task(content)
-        resume_task = (
-            self.task_store.paused_for_session(session_id)
-            if self._is_explicit_resume_task(content) else None
-        )
-        if (explicit_new or (resume_task and active_task and resume_task.task_id != active_task.task_id)) and active_task:
+        explicit_resume = self._is_explicit_resume_task(content)
+        requested_task_id = self._explicit_resume_task_id(content)
+        resume_task = None
+        rebound_from = None
+
+        if explicit_resume:
+            paused_candidates = self._paused_tasks_for_workspace(session)
+            if requested_task_id:
+                resume_task = next(
+                    (task for task in paused_candidates if task.task_id == requested_task_id),
+                    None,
+                )
+                if resume_task is None:
+                    return {
+                        "status": "resume_unavailable",
+                        "message": "That task is not paused in this workspace and mode, or it no longer exists.",
+                    }
+            else:
+                resume_task = self.task_store.paused_for_session(session_id)
+                if resume_task is None:
+                    cross_session = [
+                        task for task in paused_candidates
+                        if task.session_id != session_id
+                    ]
+                    if len(cross_session) > 1:
+                        return {
+                            "status": "task_selection_required",
+                            "message": "More than one paused task matches this workspace and mode. Choose one by its task ID; nothing has been resumed.",
+                            "tasks": [
+                                {
+                                    "task_id": task.task_id,
+                                    "objective": task.objective,
+                                    "mode": task.mode,
+                                    "created_at": task.created_at,
+                                }
+                                for task in cross_session[:20]
+                            ],
+                        }
+                    resume_task = cross_session[0] if cross_session else None
+
+            if resume_task is None:
+                return {
+                    "status": "resume_unavailable",
+                    "message": "No paused task is available in this workspace and mode. No new task was started.",
+                }
+
+            if resume_task.session_id != session_id:
+                if active_task is not None:
+                    return {
+                        "status": "resume_blocked",
+                        "message": "This conversation already has unresolved task work. Finish it or open a clean conversation before attaching another task.",
+                    }
+                rebound_from = resume_task.session_id
+                try:
+                    resume_task = self.task_store.rebind_session(
+                        resume_task.task_id, rebound_from, session_id
+                    )
+                except (KeyError, RuntimeError, ValueError) as exc:
+                    return {
+                        "status": "resume_blocked",
+                        "message": f"The paused task was not attached: {exc}",
+                    }
+
+        if (
+            explicit_new
+            or (resume_task and active_task and resume_task.task_id != active_task.task_id)
+        ) and active_task:
             self.task_store.transition(active_task.task_id, "paused")
             active_task = None
 
         selected_task = resume_task or active_task
+        message = self.store.add_message(session_id, "user", content)
         if selected_task:
             task_id = selected_task.task_id
             self.task_store.resume(task_id)
@@ -1225,7 +1327,8 @@ class AgentRuntime:
                 "task_id": task_id,
                 "objective": selected_task.objective,
                 "continuation_message_id": message.message_id,
-                "explicit_resume": bool(resume_task),
+                "explicit_resume": bool(explicit_resume),
+                "rebound_from_session_id": rebound_from,
             })
         else:
             task_id = self.task_store.create(
