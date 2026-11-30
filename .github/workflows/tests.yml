@@ -44,7 +44,6 @@ jobs:
         run: python -m pytest tests/ --ignore=tests/test_ui.py -q
 
   linux-desktop-smoke:
-    needs: tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
