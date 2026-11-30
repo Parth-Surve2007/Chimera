@@ -5,6 +5,7 @@ with dependency management, capability selection, and risk classification.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
