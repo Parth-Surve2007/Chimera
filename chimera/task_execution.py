@@ -61,6 +61,125 @@ class TaskStore:
             ).fetchone()
         return self.get(row[0]) if row else None
 
+    def paused_tasks(self, limit=100):
+        """Return recent paused tasks so the runtime can find work across conversations."""
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("paused task limit must be between 1 and 500")
+        with sqlite3.connect(self.db_path) as db:
+            rows = db.execute(
+                "SELECT task_id FROM agent_tasks WHERE status='paused' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [task for (task_id,) in rows if (task := self.get(task_id)) is not None]
+
+    def rebind_session(self, task_id, source_session_id, target_session_id):
+        """Attach a paused task to another conversation without moving its history.
+
+        Rebinding is allowed only for the same existing workspace and execution
+        mode. It refuses active target conversations, pending approvals, and
+        unresolved action steps. The task ID and its durable checklist/evidence
+        remain unchanged.
+        """
+        for value, label in (
+            (task_id, "task_id"),
+            (source_session_id, "source_session_id"),
+            (target_session_id, "target_session_id"),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} must be a non-empty string")
+        if source_session_id == target_session_id:
+            raise ValueError("task is already attached to this conversation")
+
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            task_row = db.execute(
+                "SELECT session_id, mode, status FROM agent_tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if task_row is None:
+                raise KeyError("task not found")
+            current_session_id, task_mode, task_status = task_row
+            if current_session_id != source_session_id:
+                raise ValueError("task ownership changed; refresh the paused-task list")
+            if task_status != "paused":
+                raise ValueError("only paused tasks can be attached to another conversation")
+
+            source = db.execute(
+                "SELECT workspace, mode, state FROM agent_sessions WHERE session_id=?",
+                (source_session_id,),
+            ).fetchone()
+            target = db.execute(
+                "SELECT workspace, mode, state FROM agent_sessions WHERE session_id=?",
+                (target_session_id,),
+            ).fetchone()
+            if source is None or target is None:
+                raise KeyError("source or target conversation not found")
+            source_workspace, source_mode, source_state = source
+            target_workspace, target_mode, target_state = target
+            if not source_workspace or not target_workspace:
+                raise ValueError("task continuity requires an explicitly scoped workspace")
+            source_path = Path(source_workspace).expanduser().resolve()
+            target_path = Path(target_workspace).expanduser().resolve()
+            if not source_path.is_dir() or not target_path.is_dir():
+                raise ValueError("the original and current workspaces must both exist")
+            if source_path != target_path:
+                raise ValueError("task can only move between conversations in the same workspace")
+            if task_mode != source_mode or task_mode != target_mode:
+                raise ValueError("switch the new conversation to the task's original mode before resuming")
+            if target_state not in {"idle"}:
+                raise ValueError("target conversation is not idle; finish or close its active turn first")
+
+            active_target = db.execute(
+                "SELECT 1 FROM agent_tasks WHERE session_id=? "
+                "AND status IN ('draft','ready','running','waiting_approval','blocked') LIMIT 1",
+                (target_session_id,),
+            ).fetchone()
+            if active_target:
+                raise ValueError("target conversation already has unresolved task work")
+
+            unsafe_step = db.execute(
+                "SELECT status FROM agent_task_steps WHERE task_id=? "
+                "AND status NOT IN ('pending','completed','cancelled') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if unsafe_step:
+                raise ValueError(
+                    f"task contains an unresolved '{unsafe_step[0]}' action step; inspect it before moving the task"
+                )
+            blocked_todo = db.execute(
+                "SELECT 1 FROM agent_task_todos WHERE task_id=? AND status='blocked' LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if blocked_todo:
+                raise ValueError("task contains a blocked checklist item; resolve it before moving the task")
+
+            pending_source = db.execute(
+                "SELECT 1 FROM agent_pending_tools WHERE session_id=? LIMIT 1",
+                (source_session_id,),
+            ).fetchone()
+            pending_target = db.execute(
+                "SELECT 1 FROM agent_pending_tools WHERE session_id=? LIMIT 1",
+                (target_session_id,),
+            ).fetchone()
+            if pending_source or pending_target:
+                raise ValueError("a conversation has a pending operator approval; resolve it in its original conversation")
+
+            updated = db.execute(
+                "UPDATE agent_tasks SET session_id=? WHERE task_id=? AND session_id=? AND status='paused'",
+                (target_session_id, task_id, source_session_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("task could not be attached because its state changed")
+            self._event(db, task_id, "task.session.rebound", {
+                "source_session_id": source_session_id,
+                "target_session_id": target_session_id,
+                "workspace": str(source_path),
+                "mode": task_mode,
+            })
+
+        return self.get(task_id)
+
     def resume(self, task_id):
         """Resume without replaying steps whose side-effect outcome is uncertain."""
         task = self.get(task_id)
