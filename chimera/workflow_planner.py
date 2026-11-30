@@ -67,32 +67,47 @@ class WorkflowPlanner:
         return plan
 
     def _classify_objective(self, objective: str) -> str:
-        """Classify the objective to determine the appropriate workflow template."""
-        objective_lower = objective.lower()
+        """Classify an objective using specific intent signals, not broad substrings."""
+        objective_lower = " ".join(objective.casefold().split())
 
-        # Binary analysis keywords
-        binary_keywords = [
-            "binary", "executable", "exe", "dll", "analyze", "reverse engineer",
-            "extract strings", "imports", "exports", "sections", "pe", "elf", "macho",
-        ]
-        if any(kw in objective_lower for kw in binary_keywords):
+        def contains_any(terms: tuple[str, ...]) -> bool:
+            for term in terms:
+                pattern = r"(?<![a-z0-9_])" + r"\\s+".join(
+                    re.escape(part) for part in term.split()
+                ) + r"(?![a-z0-9_])"
+                if re.search(pattern, objective_lower):
+                    return True
+            return False
+
+        # Security intent takes precedence over generic source/code language.
+        # "Audit code for SQL injection" is a security task, not a source listing.
+        security_terms = (
+            "security", "vulnerability", "vulnerabilities", "cve", "exploit",
+            "malware", "threat", "penetration test", "pentest", "sql injection",
+            "command injection", "cross-site scripting", "xss", "ssrf",
+            "privilege escalation", "authentication bypass",
+        )
+        if contains_any(security_terms):
+            return "security_analysis"
+
+        # Require artifact-specific language. A generic "analyze" or a substring
+        # such as the "pe" in "open" must not turn an ordinary project task into
+        # binary reverse engineering.
+        binary_terms = (
+            "binary", "executable", "exe", "dll", "shared library", ".so",
+            "dylib", "elf", "macho", "mach-o", "pe", "apk", "dex",
+            "firmware image", "reverse engineer", "reverse engineering",
+            "extract strings", "binary artifact",
+        )
+        if contains_any(binary_terms):
             return "binary_analysis"
 
-        # Source inspection keywords
-        source_keywords = [
+        source_terms = (
             "source", "code", "inspect", "review", "read", "search", "find",
-            "understand", "explain", "document",
-        ]
-        if any(kw in objective_lower for kw in source_keywords):
+            "understand", "explain", "document", "refactor", "debug",
+        )
+        if contains_any(source_terms):
             return "source_inspection"
-
-        # Security analysis keywords
-        security_keywords = [
-            "security", "vulnerability", "scan", "audit", "check", "assess",
-            "cve", "exploit", "malware", "threat",
-        ]
-        if any(kw in objective_lower for kw in security_keywords):
-            return "security_analysis"
 
         return "generic"
 
