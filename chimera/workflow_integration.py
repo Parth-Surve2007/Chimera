@@ -130,9 +130,16 @@ class AgenticWorkflowOrchestrator:
                     None,
                 )
 
+                # A durable start event wins over a stale approval row: the
+                # action was already approved and dispatched before the crash.
+                if start_event is not None and pending_matches:
+                    self.agent_runtime.store.clear_pending_tool(task.session_id)
+                    pending_matches = False
+
                 # Approval persistence may have succeeded immediately before a
                 # crash that prevented the task-step projection from updating.
-                if pending_matches or permission_event is not None:
+                # Restore it only when no tool-start event exists.
+                if start_event is None and (pending_matches or permission_event is not None):
                     if not pending_matches and permission_event is not None:
                         payload = permission_event.payload
                         pending_tool_id = payload.get("tool")
