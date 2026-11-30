@@ -8,6 +8,7 @@ on:
       - "feat/**"
       - "fix/**"
       - "docs/**"
+      - "test/**"
   workflow_dispatch:
 
 permissions:
@@ -42,8 +43,48 @@ jobs:
       - name: Run automated test suite
         run: python -m pytest tests/ --ignore=tests/test_ui.py -q
 
-  windows-package:
+  linux-desktop-smoke:
     needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install application dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Install virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth
+      - name: Launch the real Flet workbench
+        env:
+          CHIMERA_DATA_DIR: ${{ runner.temp }}/chimera-ui-smoke
+          CHIMERA_INTRO: "0"
+        shell: bash
+        run: |
+          set +e
+          timeout --signal=TERM --kill-after=5s 20s xvfb-run -a python scripts/live_ui_smoke.py > "$RUNNER_TEMP/chimera-ui-smoke.log" 2>&1
+          exit_code=$?
+          set -e
+          cat "$RUNNER_TEMP/chimera-ui-smoke.log"
+          if ! grep -q "CHIMERA_GUI_READY" "$RUNNER_TEMP/chimera-ui-smoke.log"; then
+            echo "The Flet workbench did not finish constructing its real MainWindow."
+            exit 1
+          fi
+          if [ "$exit_code" -ne 124 ]; then
+            echo "The workbench exited before the 20-second smoke window (exit code $exit_code)."
+            exit 1
+          fi
+
+  windows-package:
+    needs: [tests, linux-desktop-smoke]
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
