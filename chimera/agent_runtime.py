@@ -1258,9 +1258,22 @@ class AgentRuntime:
                     None,
                 )
                 if resume_task is None:
+                    other_modes = self._paused_tasks_for_workspace(session, require_mode=False)
+                    mismatched = next(
+                        (task for task in other_modes if task.task_id == requested_task_id),
+                        None,
+                    )
+                    if mismatched:
+                        return {
+                            "status": "resume_blocked",
+                            "message": (
+                                f"That paused task requires {mismatched.mode.upper()} mode. "
+                                "Switch this conversation to that mode before resuming."
+                            ),
+                        }
                     return {
                         "status": "resume_unavailable",
-                        "message": "That task is not paused in this workspace and mode, or it no longer exists.",
+                        "message": "That task is not paused in this workspace, or it no longer exists.",
                     }
             else:
                 resume_task = self.task_store.paused_for_session(session_id)
