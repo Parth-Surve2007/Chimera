@@ -1243,9 +1243,6 @@ class AgentRuntime:
                 "message": "This task is paused for the exact approval shown in the workbench.",
             }
 
-        self._skills_used.setdefault(session_id, set())
-        cancel_event = threading.Event()
-        self._cancel_events[session_id] = cancel_event
         active_task = self.task_store.active_for_session(session_id)
         explicit_new = self._is_explicit_new_task(content)
         explicit_resume = self._is_explicit_resume_task(content)
@@ -1319,7 +1316,10 @@ class AgentRuntime:
             active_task = None
 
         selected_task = resume_task or active_task
+        self._skills_used.setdefault(session_id, set())
         message = self.store.add_message(session_id, "user", content)
+        cancel_event = threading.Event()
+        self._cancel_events[session_id] = cancel_event
         if selected_task:
             task_id = selected_task.task_id
             self.task_store.resume(task_id)
