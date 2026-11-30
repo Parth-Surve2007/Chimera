@@ -165,6 +165,15 @@ class MainWindow:
         self.agent_runtime = AgentRuntime(
             self.agent_store, _UnconfiguredAgentProvider(), self.profile_store
         )
+        self.workflow_orchestrator = AgenticWorkflowOrchestrator(
+            self.agent_runtime, self.agent_runtime.task_store, self.workspace_path
+        )
+        try:
+            self.workflow_recovery_summary = self.workflow_orchestrator.recover_interrupted_workflows()
+            self.workflow_recovery_error = None
+        except Exception as exc:
+            self.workflow_recovery_summary = []
+            self.workflow_recovery_error = str(exc)
         self.active_page = "chat"
         self.agent_session_id = self.agent_runtime.create_session(self.workspace_path)
         default_profile_id = self.profile_store.default()
@@ -638,6 +647,53 @@ class MainWindow:
                 bgcolor=ELEVATED, border=ft.Border.all(1, BORDER), border_radius=10,
                 padding=ft.Padding.all(15), width=940,
             ))
+
+        try:
+            plans = self.workflow_orchestrator.plan_store.list_plans(limit=12)
+            plan_error = None
+        except Exception as exc:
+            plans, plan_error = [], str(exc)
+        plan_cards = []
+        for plan in plans:
+            completed = sum(step.execution_state.value == "completed" for step in plan.steps)
+            step_rows = [
+                ft.Text(
+                    f"{step.position + 1}. {step.objective}  /  {step.execution_state.value.replace('_', ' ').upper()}",
+                    color=SECONDARY, size=10,
+                )
+                for step in plan.steps[:8]
+            ]
+            step_errors = [
+                ft.Text(f"Recovery note: {step.error}", color=ACCENT, size=10)
+                for step in plan.steps
+                if step.execution_state.value in {"recovery_required", "blocked"} and step.error
+            ][:4]
+            actions = []
+            if plan.status == "interrupted":
+                actions.append(ft.TextButton(
+                    "RESUME SAFE STEPS",
+                    on_click=lambda e, pid=plan.plan_id: self.page.run_task(
+                        self._resume_interrupted_workflow, pid
+                    ),
+                    style=ft.ButtonStyle(color=TEXT),
+                ))
+            plan_cards.append(ft.Container(
+                ft.Column([
+                    ft.Row([
+                        ft.Text(plan.objective[:120], color=TEXT, size=13, weight=ft.FontWeight.BOLD, expand=True),
+                        ft.Text(plan.status.replace("_", " ").upper(), color=FOCUS if plan.status == "completed" else ACCENT if plan.status == "recovery_required" else SECONDARY, size=9, weight=ft.FontWeight.BOLD),
+                    ]),
+                    ft.Text(
+                        f"Plan {plan.plan_id[:16]}  ·  {completed}/{len(plan.steps)} verified steps  ·  Task {plan.task_id[:12]}",
+                        color=MUTED, size=9,
+                    ),
+                    *step_rows,
+                    *step_errors,
+                    *actions,
+                ], spacing=6),
+                bgcolor=ELEVATED, border=ft.Border.all(1, BORDER), border_radius=10,
+                padding=ft.Padding.all(14), width=940,
+            ))
         self._set([
             self._page_heading("Workflow studio", "Build and run governed, sequential work across Chimera capabilities. No external workflow service is required."),
             self._panel("Chimera workflow engine", "Start from a natural-language outcome in Chat. Chimera validates registered tools, checks dependencies, pauses for approval, and records run evidence.", [
@@ -646,10 +702,18 @@ class MainWindow:
                     ft.Text("Use “Run workflow” in the chat composer to begin.", color=SECONDARY, size=11),
                 ], wrap=True, spacing=12),
             ]),
+            self._page_heading("Persisted execution plans", "Plans survive restarts. Uncertain side effects are marked for inspection; only steps proven not to have started can be resumed.", eyebrow="EXECUTION RECOVERY"),
+            *([ft.Text(f"Startup recovery could not complete: {self.workflow_recovery_error}", color=ACCENT, size=11)] if self.workflow_recovery_error else []),
+            *([ft.Text(plan_error, color=ACCENT, size=11)] if plan_error else []),
+            *(plan_cards or [ft.Container(
+                ft.Text("No persisted multi-step plans.", color=MUTED, size=11),
+                bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=10,
+                padding=ft.Padding.all(16), width=940,
+            )]),
             self._page_heading("Recent workflow runs", "Persisted activity only. No placeholder or fabricated runs are shown.", eyebrow="WORKFLOW HISTORY"),
             *([ft.Text(error, color=ACCENT)] if error else []),
             *(cards or [ft.Container(
-                ft.Text("No workflow runs recorded yet. Your first run will appear here with its real status and timestamps.", color=MUTED, size=12),
+                ft.Text("No capability-review workflow runs recorded yet.", color=MUTED, size=12),
                 bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=10,
                 padding=ft.Padding.all(18), width=940,
             )]),
@@ -2174,6 +2238,32 @@ class MainWindow:
             self.task_busy = False
             self._sync_chat_controls()
             self._refresh_chat_feed()
+
+    async def _resume_interrupted_workflow(self, plan_id):
+        if self.task_busy:
+            return self._toast("A request is already running.")
+        self.task_busy = True
+        try:
+            orchestrator = AgenticWorkflowOrchestrator(
+                self.agent_runtime, self.agent_runtime.task_store, self.workspace_path
+            )
+            result = await asyncio.to_thread(
+                orchestrator.resume_interrupted_workflow, plan_id
+            )
+            self.conversation_messages.append((
+                "assistant",
+                f"Workflow {result.get('status')}: {result.get('steps_executed', 0)}/{result.get('steps_total', 0)} steps. Plan {result.get('plan_id')}",
+            ))
+            self.workflow_orchestrator = orchestrator
+            self._toast(f"Workflow {result.get('status')}.")
+        except Exception as exc:
+            self._toast(f"Workflow resume blocked: {exc}")
+        finally:
+            self.task_busy = False
+            self._sync_chat_controls()
+            self._refresh_chat_feed()
+            if self.current_view == "workflow":
+                self._show_workflow_studio()
 
     def _bind_agent_session(self):
         try:
