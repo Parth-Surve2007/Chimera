@@ -892,3 +892,118 @@ def test_skill_flagged_for_review_is_hidden_until_operator_resolves_it(tmp_path)
     ]
     assert payloads[-1]["result"]["count"] == 1
     assert payloads[-1]["result"]["skills"][0]["skill_id"] == skill.skill_id
+
+def test_explicit_resume_attaches_paused_task_from_another_conversation(tmp_path):
+    class ContinuityProvider:
+        config = SimpleNamespace(model_path="local.gguf")
+
+        def __init__(self):
+            self.seen_messages = []
+
+        def decide(self, messages, catalog, session=None):
+            self.seen_messages = messages
+            return {"type": "message", "content": "I have resumed the saved task context."}
+
+    database = tmp_path / "chimera.db"
+    store = AgentSessionStore(database)
+    provider = ContinuityProvider()
+    runtime = AgentRuntime(store, provider)
+    source_session = runtime.create_session(tmp_path, mode="build")
+    task_id = runtime.task_store.create(
+        source_session, "Prepare the release report", mode="build"
+    )
+    runtime.task_store.write_todos(task_id, [
+        {"content": "Inspect project changes", "status": "completed"},
+        {"content": "Write and verify release notes", "status": "pending"},
+    ])
+    runtime.task_store.transition(task_id, "paused")
+    store.add_message(source_session, "user", "The original conversation stays here.")
+
+    target_session = runtime.create_session(tmp_path, mode="build")
+    result = runtime.send(target_session, "Resume previous task and continue")
+
+    assert result["status"] == "completed"
+    resumed = runtime.task_store.get(task_id)
+    assert resumed.session_id == target_session
+    assert resumed.status == "ready"
+    assert runtime.task_store.active_for_session(target_session).task_id == task_id
+    assert runtime.task_store.active_for_session(source_session) is None
+
+    system_context = "\n".join(
+        item.content for item in provider.seen_messages if item.role == "system"
+    )
+    assert "Active durable task state" in system_context
+    assert task_id in system_context
+    assert "Write and verify release notes" in system_context
+    assert "The original conversation stays here." not in system_context
+    assert [item.content for item in store.messages(source_session) if item.role == "user"] == [
+        "The original conversation stays here."
+    ]
+    assert any(
+        event.event_type == "task.resumed"
+        and event.payload.get("rebound_from_session_id") == source_session
+        for event in store.events(target_session)
+    )
+
+
+def test_cross_session_resume_requires_exact_task_id_when_multiple_match(tmp_path):
+    class ContinuityProvider:
+        config = SimpleNamespace(model_path="local.gguf")
+
+        def decide(self, messages, catalog, session=None):
+            return {"type": "message", "content": "The selected task is now active."}
+
+    store = AgentSessionStore(tmp_path / "chimera.db")
+    runtime = AgentRuntime(store, ContinuityProvider())
+    first_session = runtime.create_session(tmp_path, mode="build")
+    second_session = runtime.create_session(tmp_path, mode="build")
+    first_id = runtime.task_store.create(first_session, "Finish database documentation", mode="build")
+    second_id = runtime.task_store.create(second_session, "Finish desktop automation", mode="build")
+    runtime.task_store.transition(first_id, "paused")
+    runtime.task_store.transition(second_id, "paused")
+    target_session = runtime.create_session(tmp_path, mode="build")
+
+    ambiguous = runtime.send(target_session, "Resume previous task and continue")
+
+    assert ambiguous["status"] == "task_selection_required"
+    assert {item["task_id"] for item in ambiguous["tasks"]} == {first_id, second_id}
+    assert runtime.task_store.get(first_id).session_id == first_session
+    assert runtime.task_store.get(second_id).session_id == second_session
+    assert runtime.task_store.active_for_session(target_session) is None
+
+    selected = runtime.send(target_session, f"Resume task {first_id} and continue")
+    assert selected["status"] == "completed"
+    assert runtime.task_store.get(first_id).session_id == target_session
+    assert runtime.task_store.get(second_id).session_id == second_session
+
+
+def test_cross_session_resume_never_crosses_workspace_or_mode(tmp_path):
+    class ContinuityProvider:
+        config = SimpleNamespace(model_path="local.gguf")
+
+        def decide(self, messages, catalog, session=None):
+            return {"type": "message", "content": "A new task is started only when requested."}
+
+    store = AgentSessionStore(tmp_path / "chimera.db")
+    runtime = AgentRuntime(store, ContinuityProvider())
+    source_workspace = tmp_path / "source"
+    target_workspace = tmp_path / "target"
+    source_workspace.mkdir()
+    target_workspace.mkdir()
+    source_session = runtime.create_session(source_workspace, mode="build")
+    task_id = runtime.task_store.create(source_session, "Continue private source work", mode="build")
+    runtime.task_store.transition(task_id, "paused")
+
+    wrong_workspace = runtime.create_session(target_workspace, mode="build")
+    unavailable = runtime.send(wrong_workspace, "Resume previous task and continue")
+    assert unavailable["status"] == "resume_unavailable"
+    assert runtime.task_store.get(task_id).session_id == source_session
+    assert runtime.task_store.active_for_session(wrong_workspace) is None
+
+    wrong_mode = runtime.create_session(source_workspace, mode="plan")
+    mode_unavailable = runtime.send(wrong_mode, "Resume previous task and continue")
+    assert mode_unavailable["status"] == "resume_blocked"
+    assert "BUILD mode" in mode_unavailable["message"]
+    assert runtime.task_store.get(task_id).session_id == source_session
+    assert runtime.task_store.active_for_session(wrong_mode) is None
+
