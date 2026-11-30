@@ -2227,6 +2227,18 @@ class MainWindow:
             result = await asyncio.to_thread(self.agent_runtime.send, self.agent_session_id, content)
             if result.get("status") == "awaiting_approval":
                 self.pending_agent_approval = result
+            elif result.get("status") == "task_selection_required":
+                candidates = result.get("tasks", [])
+                details = "\n".join(
+                    f"• {item.get('objective', 'Paused task')[:100]}  /  {item.get('task_id')}"
+                    for item in candidates
+                )
+                self.last_turn_notice = (
+                    f"{result.get('message', 'Choose a paused task.')}"
+                    + (f"\n\nResume one explicitly with: Resume task <task-id>\n{details}" if details else "")
+                )
+            elif result.get("status") in {"resume_unavailable", "resume_blocked"}:
+                self.last_turn_notice = result.get("message", "The paused task could not be resumed.")
             elif result.get("status") == "failed":
                 self.last_turn_notice = f"Local agent request failed: {result.get('error', 'unknown error')}"
             elif result.get("status") == "cancelled":
