@@ -655,7 +655,7 @@ class MainWindow:
             plans, plan_error = [], str(exc)
         plan_cards = []
         for plan in plans:
-            completed = sum(step.execution_state.value == "completed" for step in plan.steps)
+            verified = sum(step.verification_status == "verified" for step in plan.steps)
             step_rows = [
                 ft.Text(
                     f"{step.position + 1}. {step.objective}  /  {step.execution_state.value.replace('_', ' ').upper()}",
@@ -684,7 +684,7 @@ class MainWindow:
                         ft.Text(plan.status.replace("_", " ").upper(), color=FOCUS if plan.status == "completed" else ACCENT if plan.status == "recovery_required" else SECONDARY, size=9, weight=ft.FontWeight.BOLD),
                     ]),
                     ft.Text(
-                        f"Plan {plan.plan_id[:16]}  ·  {completed}/{len(plan.steps)} verified steps  ·  Task {plan.task_id[:12]}",
+                        f"Plan {plan.plan_id[:16]}  ·  {verified}/{len(plan.steps)} verified steps  ·  Task {plan.task_id[:12]}",
                         color=MUTED, size=9,
                     ),
                     *step_rows,
@@ -2262,7 +2262,7 @@ class MainWindow:
             self.task_busy = False
             self._sync_chat_controls()
             self._refresh_chat_feed()
-            if self.current_view == "workflow":
+            if self.active_page == "workflow":
                 self._show_workflow_studio()
 
     def _bind_agent_session(self):
