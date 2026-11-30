@@ -1,7 +1,7 @@
 # Chimera Roadmap
 
-> **Last updated:** 2026-11-04
-> **Current version:** Phase 5.3.4 — Scoped Windows App Control & Canvas Interaction
+> **Last updated:** 2026-11-30
+> **Current version:** Phase 5.3.5 — Crash-Safe Workflows & Execution History
 
 Chimera is an open, local-first AI agent platform. This roadmap describes its engineering direction and capability maturity across eight strategic pillars.
 
@@ -87,6 +87,18 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - Require Build Mode and exact operator approval before writing either artifact
 - Verify both output files after Blender exits; automated connector tests mock the Blender process
 - Scope limitation: primitive scene assembly only; general modelling, advanced materials, animation and unrestricted GUI control remain future work
+
+### Phase 5.3.5 — Crash-Safe Workflows & Execution History
+
+- [x] Persist workflow invocation IDs before dispatching actions through AgentRuntime.
+- [x] Reconcile interrupted plans at application startup using the durable agent lifecycle journal.
+- [x] Restore exact pending approvals and adopt completed tool results only after verification.
+- [x] Mark started-but-unfinished side effects for operator inspection; never replay uncertain actions automatically.
+- [x] Resume only plans whose remaining steps are proven not to have started.
+- [x] Show persisted plans, recovery notes, and safe-resume actions in Workflow Studio.
+- [x] Persist plan and step transitions in an append-only SQLite event timeline, atomically with each plan snapshot.
+- [x] Keep timeline events metadata-only and expose bounded chronological history in Workflow Studio.
+- [x] Validate on Linux and Windows CI, with a live Flet startup smoke test and Windows portable-build smoke test.
 
 ### Phase 5.3.4 — Scoped Windows App Control & Canvas Interaction
 
