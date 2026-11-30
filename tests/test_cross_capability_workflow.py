@@ -724,3 +724,88 @@ def test_workflow_resume_refuses_plans_with_uncertain_side_effects(test_env):
 
     with pytest.raises(ValueError, match="only safely interrupted"):
         orchestrator.resume_interrupted_workflow(plan.plan_id)
+
+def test_workflow_recovery_restores_exact_pending_approval(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Create a report", mode="build")
+    task_store.transition(task_id, "running")
+    task_step_id = task_store.add_step(
+        task_id, "workspace.create_artifact", "workspace.create_artifact",
+        {"name": "report.md", "content": "Report"},
+        approval_required=True,
+    )
+    invocation_id = "wf-recovery-approval"
+    task_store.step_transition(task_step_id, "waiting_approval", invocation_id=invocation_id)
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan_step = WorkflowStep(
+        step_id=uuid.uuid4().hex,
+        position=0,
+        objective="Create the requested report",
+        capability="workspace",
+        tool="create_artifact",
+        arguments={"name": "report.md", "content": "Report"},
+        dependencies=[],
+        expected_output="Created report artifact",
+        risk_level=RiskLevel.LOW,
+        required_permissions=["execution.write"],
+        approval_required=True,
+        execution_state=StepState.RUNNING,
+        invocation_id=invocation_id,
+    )
+    plan = WorkflowPlan(
+        plan_id=uuid.uuid4().hex,
+        task_id=task_id,
+        objective="Create a report",
+        steps=[plan_step],
+        created_at="2026-11-30T00:00:00Z",
+        status="running",
+    )
+    orchestrator.plan_store.save_plan(plan)
+    runtime.store.set_pending_tool(
+        session_id,
+        plan.plan_id,
+        invocation_id,
+        "workspace.create_artifact",
+        {"name": "report.md", "content": "Report"},
+    )
+
+    reports = orchestrator.recover_interrupted_workflows()
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+
+    assert reports[0]["status"] == "awaiting_approval"
+    assert recovered.status == "awaiting_approval"
+    assert recovered.steps[0].execution_state == StepState.AWAITING_APPROVAL
+    assert recovered.steps[0].result_data["invocation_id"] == invocation_id
+    pending = runtime.store.pending_tool(session_id)
+    assert pending["invocation_id"] == invocation_id
+    assert task_store.get(task_id).status == "waiting_approval"
+
+
+def test_workflow_resume_executes_only_safe_requeued_steps(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Inspect workspace", mode="build")
+    task_store.transition(task_id, "running")
+    task_step_id = task_store.add_step(
+        task_id, "workspace.list_files", "workspace.list_files",
+        {"relative": ".", "recursive": False},
+    )
+    invocation_id = "wf-resume-before-start"
+    task_store.step_transition(task_step_id, "pending", invocation_id=invocation_id)
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan = _build_recovery_plan(
+        test_env, orchestrator, session_id, task_id, invocation_id
+    )
+
+    orchestrator.recover_interrupted_workflows()
+    resumed = orchestrator.resume_interrupted_workflow(plan.plan_id)
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+
+    assert resumed["status"] == "completed"
+    assert resumed["steps_executed"] == 1
+    assert saved.steps[0].execution_state == StepState.COMPLETED
+    assert saved.steps[0].verification_status == "verified"
+    assert task_store.get(task_id).status == "completed"
