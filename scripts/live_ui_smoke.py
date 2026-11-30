@@ -21,7 +21,12 @@ def main() -> None:
     registry = Registry(data_dir)
 
     def start(page) -> None:
+        # Flet's Linux desktop client initially negotiates a 1280x720
+        # surface. Keep the smoke window at that supported size so the test
+        # validates a presented first frame, not just Python-side construction.
         MainWindow(page, registry)
+        page.window.width = 1280
+        page.window.height = 720
         page.update()
         print("CHIMERA_GUI_READY", flush=True)
 
