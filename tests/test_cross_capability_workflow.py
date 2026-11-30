@@ -565,3 +565,162 @@ def test_workflow_planner_uses_specific_intent_and_avoids_substring_false_positi
         "Open the project and inspect its source"
     ) == "source_inspection"
     assert planner._classify_objective("Analyze the project") == "generic"
+
+def _build_recovery_plan(test_env, orchestrator, session_id, task_id, invocation_id, state=StepState.RUNNING):
+    step = WorkflowStep(
+        step_id=uuid.uuid4().hex,
+        position=0,
+        objective="Inspect workspace files",
+        capability="workspace",
+        tool="list_files",
+        arguments={"relative": ".", "recursive": False},
+        dependencies=[],
+        expected_output="List of files in workspace",
+        risk_level=RiskLevel.SAFE,
+        required_permissions=["workspace.read"],
+        approval_required=False,
+        execution_state=state,
+        invocation_id=invocation_id,
+    )
+    plan = WorkflowPlan(
+        plan_id=uuid.uuid4().hex,
+        task_id=task_id,
+        objective="Inspect the workspace after restart",
+        steps=[step],
+        created_at="2026-11-30T00:00:00Z",
+        status="running",
+    )
+    orchestrator.plan_store.save_plan(plan)
+    return plan
+
+
+def test_workflow_recovery_requires_operator_inspection_after_started_action(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Inspect workspace", mode="build")
+    task_store.transition(task_id, "running")
+    task_step_id = task_store.add_step(
+        task_id, "workspace.list_files", "workspace.list_files",
+        {"relative": ".", "recursive": False},
+    )
+    invocation_id = "wf-recovery-uncertain"
+    task_store.step_transition(task_step_id, "running", invocation_id=invocation_id)
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan = _build_recovery_plan(
+        test_env, orchestrator, session_id, task_id, invocation_id
+    )
+
+    reports = orchestrator.recover_interrupted_workflows()
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+
+    assert reports[0]["status"] == "recovery_required"
+    assert recovered.status == "recovery_required"
+    assert recovered.steps[0].execution_state == StepState.RECOVERY_REQUIRED
+    assert "outcome is unknown" in recovered.steps[0].error
+    assert task_store.get(task_id).status == "blocked"
+    assert orchestrator.recover_interrupted_workflows() == []
+
+
+def test_workflow_recovery_requeues_only_when_tool_never_started(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Inspect workspace", mode="build")
+    task_store.transition(task_id, "running")
+    task_step_id = task_store.add_step(
+        task_id, "workspace.list_files", "workspace.list_files",
+        {"relative": ".", "recursive": False},
+    )
+    invocation_id = "wf-recovery-not-started"
+    task_store.step_transition(task_step_id, "pending", invocation_id=invocation_id)
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan = _build_recovery_plan(
+        test_env, orchestrator, session_id, task_id, invocation_id
+    )
+
+    reports = orchestrator.recover_interrupted_workflows()
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+    old_task_step = next(
+        item for item in task_store.steps(task_id)
+        if item["step_id"] == task_step_id
+    )
+
+    assert reports[0]["status"] == "interrupted"
+    assert recovered.status == "interrupted"
+    assert recovered.steps[0].execution_state == StepState.PENDING
+    assert recovered.steps[0].invocation_id is None
+    assert old_task_step["status"] == "cancelled"
+    assert task_store.get(task_id).status == "paused"
+
+
+def test_workflow_recovery_adopts_completed_result_only_after_verification(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Inspect workspace", mode="build")
+    task_store.transition(task_id, "running")
+    task_step_id = task_store.add_step(
+        task_id, "workspace.list_files", "workspace.list_files",
+        {"relative": ".", "recursive": False},
+    )
+    invocation_id = "wf-recovery-completed"
+    task_store.step_transition(
+        task_step_id, "completed", result={"files": ["source.py"]},
+        invocation_id=invocation_id,
+    )
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan = _build_recovery_plan(
+        test_env, orchestrator, session_id, task_id, invocation_id
+    )
+
+    reports = orchestrator.recover_interrupted_workflows()
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+
+    assert reports[0]["status"] == "completed"
+    assert recovered.status == "completed"
+    assert recovered.steps[0].execution_state == StepState.COMPLETED
+    assert recovered.steps[0].verification_status == "verified"
+    assert recovered.steps[0].result_data == {
+        "status": "completed",
+        "data": {"files": ["source.py"]},
+    }
+
+
+def test_workflow_recovery_fails_closed_for_legacy_running_step_without_invocation_id(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Inspect workspace", mode="build")
+    task_store.transition(task_id, "running")
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan = _build_recovery_plan(
+        test_env, orchestrator, session_id, task_id, invocation_id=None
+    )
+    plan.steps[0].invocation_id = None
+    orchestrator.plan_store.save_plan(plan)
+
+    reports = orchestrator.recover_interrupted_workflows()
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+
+    assert reports[0]["status"] == "recovery_required"
+    assert recovered.steps[0].execution_state == StepState.RECOVERY_REQUIRED
+    assert "before invocation IDs were persisted" in recovered.steps[0].error
+
+
+def test_workflow_resume_refuses_plans_with_uncertain_side_effects(test_env):
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    session_id = runtime.create_session(workspace=test_env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Create report", mode="build")
+    task_store.transition(task_id, "blocked")
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, test_env["workspace"])
+    plan = _build_recovery_plan(
+        test_env, orchestrator, session_id, task_id, "wf-uncertain-resume"
+    )
+    plan.status = "recovery_required"
+    plan.steps[0].execution_state = StepState.RECOVERY_REQUIRED
+    orchestrator.plan_store.save_plan(plan)
+
+    with pytest.raises(ValueError, match="only safely interrupted"):
+        orchestrator.resume_interrupted_workflow(plan.plan_id)
