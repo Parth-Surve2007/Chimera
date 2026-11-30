@@ -1002,7 +1002,8 @@ def test_cross_session_resume_never_crosses_workspace_or_mode(tmp_path):
 
     wrong_mode = runtime.create_session(source_workspace, mode="plan")
     mode_unavailable = runtime.send(wrong_mode, "Resume previous task and continue")
-    assert mode_unavailable["status"] == "resume_unavailable"
+    assert mode_unavailable["status"] == "resume_blocked"
+    assert "BUILD mode" in mode_unavailable["message"]
     assert runtime.task_store.get(task_id).session_id == source_session
     assert runtime.task_store.active_for_session(wrong_mode) is None
 
