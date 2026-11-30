@@ -30,6 +30,7 @@ class StepState(Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     BLOCKED = "blocked"
+    RECOVERY_REQUIRED = "recovery_required"
     CANCELLED = "cancelled"
 
 
@@ -70,6 +71,7 @@ class WorkflowStep:
     started_at: str | None = None
     completed_at: str | None = None
     retry_count: int = 0
+    invocation_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +97,7 @@ class WorkflowStep:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "retry_count": self.retry_count,
+            "invocation_id": self.invocation_id,
         }
 
 
@@ -199,6 +202,7 @@ class WorkflowPlanStore:
                 started_at=s.get("started_at"),
                 completed_at=s.get("completed_at"),
                 retry_count=s.get("retry_count", 0),
+                invocation_id=s.get("invocation_id"),
             )
             for s in data["steps"]
         ]
@@ -210,6 +214,45 @@ class WorkflowPlanStore:
             created_at=data["created_at"],
             status=data["status"],
         )
+
+
+    def list_plans(
+        self,
+        limit: int = 50,
+        statuses: set[str] | None = None,
+        task_id: str | None = None,
+    ) -> list[WorkflowPlan]:
+        """Return persisted plans newest first, optionally filtered by task or status."""
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("workflow plan limit must be between 1 and 500")
+        clauses = []
+        parameters: list[Any] = []
+        if task_id is not None:
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("task_id must be a non-empty string")
+            clauses.append("task_id=?")
+            parameters.append(task_id)
+        if statuses is not None:
+            if not isinstance(statuses, set) or not statuses or any(
+                not isinstance(item, str) or not item.strip() for item in statuses
+            ):
+                raise ValueError("statuses must be a non-empty set of strings")
+            ordered_statuses = sorted(statuses)
+            clauses.append("status IN (" + ",".join("?" for _ in ordered_statuses) + ")")
+            parameters.extend(ordered_statuses)
+        query = "SELECT plan_id FROM workflow_plans"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+        parameters.append(limit)
+        with sqlite3.connect(self.db_path) as db:
+            rows = db.execute(query, parameters).fetchall()
+        plans = []
+        for (plan_id,) in rows:
+            plan = self.get_plan(plan_id)
+            if plan is not None:
+                plans.append(plan)
+        return plans
 
     def update_plan_status(self, plan_id: str, status: str) -> None:
         with sqlite3.connect(self.db_path) as db:
