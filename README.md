@@ -128,6 +128,13 @@ Chimera's default agent path is **open-weight and local**. Hosted API profiles r
 - Repeated identical failed calls are guarded against.
 - Durable task and execution history.
 
+### Project-scoped goal context and hosted-model privacy
+
+- Local inference receives at most three relevant active/paused goal summaries from the exact project named by the selected workspace. Retrieval is deterministic and offline, weighting goal titles, tags, success criteria and descriptions.
+- Hosted models receive **no persistent goal context by default**. The operator can explicitly enable sharing for the active conversation in **Goals & Ambitions**; every new conversation starts with sharing disabled.
+- When enabled, only short summaries matching the current request and workspace project are included. The sharing setting does not expose workspace paths, files, evidence references, task history, tool results or the chat transcript.
+- The current ranker uses local term and phrase relevance, not a downloaded neural embedding model. It requires no embedding service, model acquisition or network access.
+
 ### Windows computer control
 
 - Discover live applications and top-level windows.
