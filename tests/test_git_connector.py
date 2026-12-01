@@ -154,8 +154,8 @@ def test_staging_rejects_directories_to_avoid_recursive_filter_bypass(repository
     root, connector, _executable = repository
     nested = root / "nested"
     nested.mkdir()
-    (nested / ".gitattributes").write_text("*.txt filter=nested-filter\\n", encoding="utf-8")
-    (nested / "payload.txt").write_text("nested payload\\n", encoding="utf-8")
+    (nested / ".gitattributes").write_text("*.txt filter=nested-filter\n", encoding="utf-8")
+    (nested / "payload.txt").write_text("nested payload\n", encoding="utf-8")
 
     result = _run(
         connector, root, "stage_paths",
