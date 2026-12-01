@@ -61,9 +61,11 @@ def get_application_registry() -> ApplicationRegistry:
         from .connectors.blender_connector import BlenderConnector
         from .connectors.browser_connector import BrowserConnector
         from .connectors.git_connector import GitConnector
+        from .connectors.sandbox_connector import ContainerSandboxConnector
         _GLOBAL_APP_REGISTRY.register(GhidraConnector())
         _GLOBAL_APP_REGISTRY.register(ReaConnector())
         _GLOBAL_APP_REGISTRY.register(BlenderConnector())
         _GLOBAL_APP_REGISTRY.register(BrowserConnector())
         _GLOBAL_APP_REGISTRY.register(GitConnector())
+        _GLOBAL_APP_REGISTRY.register(ContainerSandboxConnector())
     return _GLOBAL_APP_REGISTRY
