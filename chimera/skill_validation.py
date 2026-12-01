@@ -92,7 +92,7 @@ class SkillRegressionHarness:
             if expected == "object":
                 return isinstance(observed, dict)
             if expected == "number":
-                return observed in {"number", "integer"}
+                return isinstance(observed, str) and observed in {"number", "integer"}
             return observed == expected
         if isinstance(expected, dict):
             if not isinstance(observed, dict):
