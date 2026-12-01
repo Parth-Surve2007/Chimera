@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+
 import pytest
 
+from chimera.agent_runtime import AgentRuntime, AgentSessionStore
 from chimera.applications.connectors.filewatch_connector import (
     FileWatcherConnector,
     _MAX_EVENTS,
@@ -290,3 +292,56 @@ def test_close_all_stops_background_threads(watch_env):
     connector.close_all()
     assert not record.thread.is_alive()
     assert record.stopped is True
+
+
+
+def test_runtime_receives_durable_metadata_only_change_events(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    connector = FileWatcherConnector()
+    runtime = AgentRuntime(
+        AgentSessionStore(tmp_path / "agent.db"),
+        object(),
+    )
+    session_id = runtime.create_session(workspace=workspace, mode="plan")
+    runtime._bind_filewatch_event_sink(connector, session_id)
+
+    try:
+        with _context(connector, session_id, workspace):
+            started = connector.execute_action("start", {"interval_seconds": 30}, approved=True)
+        watch_id = started["watch_id"]
+        target = workspace / "changed.py"
+        target.write_text("print('changed')\n", encoding="utf-8")
+        record = connector.watcher._records[watch_id]
+        connector.watcher._observe(record, now=200.0)
+        connector.watcher._observe(record, now=201.3)
+
+        events = runtime.store.events(session_id)
+        change_events = [
+            item for item in events
+            if item.event_type == "workspace.watch.change_detected"
+        ]
+        assert len(change_events) == 1
+        payload = change_events[0].payload
+        assert payload["watch_id"] == watch_id
+        assert payload["metadata_only"] is True
+        assert payload["events"][0]["path"] == "changed.py"
+        assert payload["events"][0]["change"] == "created"
+        assert "content" not in payload["events"][0]
+    finally:
+        connector.close_all()
+
+
+def test_filewatch_intent_is_reachable_through_application_routing(watch_env):
+    from chimera.capability_routing import route_tool_catalog
+
+    connector = watch_env["connector"]
+    registry = ApplicationRegistry()
+    registry.register(connector)
+    catalog = {"tools": application_tool_catalog(registry)}
+    routed = route_tool_catalog(catalog, "watch workspace for file changes")
+    ids = {item["id"] for item in routed["tools"]}
+    assert routed["routing"]["mode"] == "focused"
+    assert "application.filewatch.start" in ids
+    assert "application.filewatch.poll" in ids
+    assert "application.filewatch.stop" in ids
