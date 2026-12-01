@@ -40,7 +40,10 @@ def test_active_goals_reach_the_real_local_provider_prompt_ephemerally(tmp_path)
     workspace.mkdir()
     session_id = runtime.create_session(workspace=workspace, mode="plan")
 
-    result = runtime.send(session_id, "Help me inspect the project architecture.")
+    result = runtime.send(
+        session_id,
+        "Help me build a local-first computer agent and inspect the project architecture.",
+    )
 
     assert result["status"] == "completed"
     assert "SYSTEM:" in captured["prompt"]
