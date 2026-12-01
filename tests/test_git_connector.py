@@ -93,6 +93,49 @@ def test_discovery_and_catalog_expose_read_and_approval_gated_actions(repository
     }
 
 
+def test_optional_property_metadata_is_not_leaked_into_provider_schema(repository):
+    _root, connector, _executable = repository
+    registry = ApplicationRegistry()
+    registry.register(connector)
+    catalog = {
+        item["id"]: item for item in application_tool_catalog(registry)
+    }
+
+    diff_tool = openai_tool(catalog["application.git.diff"])
+    recent_tool = openai_tool(catalog["application.git.recent_commits"])
+
+    assert diff_tool["function"]["parameters"]["properties"]["staged"] == {
+        "type": "boolean",
+        "default": False,
+    }
+    assert recent_tool["function"]["parameters"]["properties"]["limit"] == {
+        "type": "integer",
+        "default": 8,
+    }
+
+
+def test_read_action_arguments_have_documented_optional_defaults(repository):
+    root, connector, _executable = repository
+
+    with connector.execution_context("test-session", root):
+        allowed_diff, reason_diff, _ = connector.validate_action_call(
+            "diff", {}, mode="plan"
+        )
+        allowed_log, reason_log, _ = connector.validate_action_call(
+            "recent_commits", {}, mode="plan"
+        )
+        assert allowed_diff is True, reason_diff
+        assert allowed_log is True, reason_log
+
+        diff = connector.execute_action("diff", {})
+        history = connector.execute_action("recent_commits", {})
+
+    assert diff["status"] == "completed"
+    assert diff["staged"] is False
+    assert history["status"] == "completed"
+    assert len(history["commits"]) <= 8
+
+
 def test_read_actions_report_status_diff_history_and_local_branches(repository):
     root, connector, _executable = repository
     (root / "README.md").write_text("modified content\n", encoding="utf-8")
