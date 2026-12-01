@@ -179,6 +179,8 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 
 **Theme: Outcome-Centered Agent Orchestration**
 
+### Phase 5.6.1 — Durable Dependency Plans and Tool Gates
+
 - [x] Add versioned, SQLite-persisted dependency-plan graphs tied to durable tasks (current implementation branch; CI pending).
 - [x] Gate non-planning tool calls against the one active plan step and its exact declared tool allowlist; dependency-ready steps only.
 - [x] Require same-task successful tool-execution IDs and a verification note before a plan step can be completed.
