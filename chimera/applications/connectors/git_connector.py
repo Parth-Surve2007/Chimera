@@ -475,7 +475,7 @@ class GitConnector(BaseApplicationConnector):
                 ["switch", "--no-guess", "-c", name],
                 timeout=20,
                 max_capture=4000,
-                extra_config=(f"core.hooksPath={hooks_dir}",),
+                extra_config=(f"core.hooksPath={Path(hooks_dir).as_posix()}",),
             )
         self._require_success(result, "branch creation")
         return {"status": "completed", "branch_name": name, "switched": True, "verified": True}
@@ -509,7 +509,7 @@ class GitConnector(BaseApplicationConnector):
                 timeout=30,
                 max_capture=8000,
                 extra_config=(
-                    f"core.hooksPath={hooks_dir}",
+                    f"core.hooksPath={Path(hooks_dir).as_posix()}",
                     "commit.gpgsign=false",
                 ),
             )
