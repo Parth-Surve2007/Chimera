@@ -120,7 +120,7 @@ def test_subagent_registration_rejects_build_mode_and_workspace_escape(tmp_path)
     try:
         store.register_subagent(parent, escaped_child, parent_task, "delegation-1", 1)
     except ValueError as exc:
-        assert "same existing parent workspace" in str(exc)
+        assert "match the existing parent workspace" in str(exc)
     else:
         raise AssertionError("cross-workspace child was accepted")
 
