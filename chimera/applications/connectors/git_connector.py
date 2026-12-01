@@ -660,7 +660,7 @@ class GitConnector(BaseApplicationConnector):
                 subject = self._run_git(["show", "-s", "--format=%B", commit], max_capture=4000)
                 if subject["returncode"] != 0 or subject["truncated"]:
                     return VerificationResult("unknown", verifier_id, {"commit": commit}, "Could not inspect the complete committed message.")
-                observed_message = subject["stdout"].rstrip("\\r\\n")
+                observed_message = subject["stdout"].rstrip("\r\n")
                 if observed_message != message.strip():
                     return VerificationResult(
                         "failed", verifier_id, {"commit": commit, "observed_message": observed_message[:1000]},
