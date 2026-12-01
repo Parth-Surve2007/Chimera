@@ -10,6 +10,8 @@ import hashlib
 import ntpath
 import os
 import stat
+import zipfile
+from xml.etree import ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -176,6 +178,12 @@ class ActionVerifier:
                 target = self._safe_location(root, relative)
                 return self._verify_file_operation(operation, arguments, data, target)
 
+            if operation in {"create_document", "create_pdf"}:
+                target = self._safe_location(root, arguments.get("path"))
+                if operation == "create_document":
+                    return self._verify_docx(arguments, data, target)
+                return self._verify_pdf(arguments, data, target)
+
             if operation == "create_artifact":
                 name = arguments.get("name")
                 if not isinstance(name, str) or Path(name).name != name:
@@ -266,6 +274,126 @@ class ActionVerifier:
         if data.get("bytes") not in (None, len(actual)):
             return self._failed(verifier_id, "The action's reported byte count does not match the artifact.", {"path": str(target), "bytes": len(actual)})
         return VerificationResult("verified", verifier_id, {"path": str(target), "sha256": digest, "bytes": len(actual), "comparison": "exact_requested_bytes"})
+
+    def _verify_docx(
+        self,
+        arguments: dict[str, Any],
+        data: dict[str, Any],
+        target: Path,
+    ) -> VerificationResult:
+        verifier_id = "workspace.create_document.postcondition"
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return self._failed(verifier_id, "The Word document is not a regular file.", {"path": str(target)})
+        if info.st_size > MAX_VERIFY_FILE_BYTES:
+            return self._unknown(verifier_id, "The Word document exceeds the independent verification size limit.")
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if data.get("sha256") not in (None, digest) or data.get("bytes") not in (None, info.st_size):
+            return self._failed(verifier_id, "The action's reported document metadata does not match the observed file.", {"path": str(target), "sha256": digest, "bytes": info.st_size})
+
+        namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        try:
+            with zipfile.ZipFile(target, "r") as archive:
+                required = {"[Content_Types].xml", "word/document.xml", "word/styles.xml", "_rels/.rels"}
+                names = set(archive.namelist())
+                missing = sorted(required - names)
+                if missing:
+                    return self._failed(verifier_id, "The OOXML package is missing required parts.", {"missing_parts": missing})
+                if sum(item.file_size for item in archive.infolist()) > MAX_VERIFY_FILE_BYTES * 4:
+                    return self._unknown(verifier_id, "The expanded Word package exceeds the independent inspection limit.")
+                root = ET.fromstring(archive.read("word/document.xml"))
+        except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+            return self._failed(verifier_id, f"The Word document package could not be independently parsed: {str(exc)[:300]}")
+
+        if root.tag != namespace + "document":
+            return self._failed(verifier_id, "The OOXML main document root is invalid.")
+        paragraphs = []
+        for paragraph in root.findall(".//" + namespace + "p"):
+            parts = []
+            for node in paragraph.iter():
+                if node.tag == namespace + "t":
+                    parts.append(node.text or "")
+                elif node.tag == namespace + "br":
+                    parts.append("\\n")
+            paragraphs.append("".join(parts))
+
+        title = arguments.get("title")
+        content = arguments.get("content")
+        if not isinstance(title, str) or not isinstance(content, str):
+            return self._unknown(verifier_id, "The requested title or document content was unavailable.")
+        expected_paragraphs = [title]
+        normalized = content.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+        for block in normalized.split("\\n\\n"):
+            lines = [line.rstrip() for line in block.split("\\n")]
+            text = "\\n".join(line for line in lines if line.strip())
+            if not text:
+                expected_paragraphs.append("")
+                continue
+            first = text.split("\\n", 1)[0]
+            if first.startswith("### "):
+                text = text[4:]
+            elif first.startswith("## "):
+                text = text[3:]
+            elif first.startswith("# "):
+                text = text[2:]
+            elif first.startswith(("- ", "* ")):
+                text = "• " + text[2:]
+            expected_paragraphs.append(text)
+
+        if paragraphs != expected_paragraphs:
+            return self._failed(
+                verifier_id,
+                "Independently extracted Word paragraphs do not match the requested title and content.",
+                {"path": str(target), "paragraph_count": len(paragraphs), "expected_paragraph_count": len(expected_paragraphs), "extracted_preview": paragraphs[:12]},
+            )
+        return VerificationResult(
+            "verified", verifier_id,
+            {"path": str(target), "sha256": digest, "bytes": info.st_size, "paragraph_count": len(paragraphs), "comparison": "fresh_ooxml_readback"},
+        )
+
+    def _verify_pdf(
+        self,
+        arguments: dict[str, Any],
+        data: dict[str, Any],
+        target: Path,
+    ) -> VerificationResult:
+        verifier_id = "workspace.create_pdf.postcondition"
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return self._failed(verifier_id, "The PDF output is not a regular file.", {"path": str(target)})
+        if info.st_size > MAX_VERIFY_FILE_BYTES * 8:
+            return self._unknown(verifier_id, "The PDF exceeds the independent verification size limit.")
+        raw = target.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if not raw.startswith(b"%PDF-"):
+            return self._failed(verifier_id, "The observed file does not have a valid PDF signature.", {"path": str(target)})
+        if data.get("sha256") not in (None, digest) or data.get("bytes") not in (None, len(raw)):
+            return self._failed(verifier_id, "The action's reported PDF metadata does not match the observed file.", {"path": str(target), "sha256": digest, "bytes": len(raw)})
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(str(target), strict=True)
+            if reader.is_encrypted or not reader.pages:
+                return self._failed(verifier_id, "The PDF is encrypted or contains no pages.", {"path": str(target)})
+            extracted = "\\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception as exc:
+            return self._failed(verifier_id, f"The PDF could not be independently parsed: {str(exc)[:400]}")
+        title = arguments.get("title")
+        content = arguments.get("content")
+        if not isinstance(title, str) or not isinstance(content, str):
+            return self._unknown(verifier_id, "The requested PDF title or content was unavailable.")
+        normalize = lambda value: " ".join(str(value or "").split())
+        expected = normalize(title + "\\n" + content)
+        observed = normalize(extracted)
+        if observed != expected:
+            return self._failed(
+                verifier_id,
+                "Independently extracted PDF text does not match the requested title and content.",
+                {"path": str(target), "sha256": digest, "page_count": len(reader.pages), "expected_text_length": len(expected), "observed_text_length": len(observed)},
+            )
+        return VerificationResult(
+            "verified", verifier_id,
+            {"path": str(target), "sha256": digest, "bytes": len(raw), "page_count": len(reader.pages), "extracted_text_length": len(observed), "comparison": "fresh_pdf_text_extraction"},
+        )
 
     def _verify_edit_file(
         self,
