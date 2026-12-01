@@ -30,6 +30,18 @@ from .goals import GoalStore
 from .learning import SkillStore, ExperienceLearningEngine
 
 
+MAX_SUBAGENTS_PER_DELEGATION = 3
+MAX_SUBAGENTS_PER_TASK = 6
+MAX_SUBAGENT_TURNS = 4
+MAX_SUBAGENT_TOOLS = 6
+SUBAGENT_READ_TOOLS = frozenset({
+    "workspace.list_files", "workspace.inspect_file", "workspace.search_files",
+    "workspace.search_text", "workspace.read_text",
+})
+SUBAGENT_INTERNAL_TOOLS = frozenset({"agent.todo_read", "agent.todo_write"})
+SUBAGENT_ALLOWED_TOOLS = SUBAGENT_READ_TOOLS | SUBAGENT_INTERNAL_TOOLS
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -106,6 +118,20 @@ class AgentSessionStore:
                     local_only INTEGER NOT NULL DEFAULT 1,
                     FOREIGN KEY(session_id) REFERENCES agent_sessions(session_id)
                 );
+                CREATE TABLE IF NOT EXISTS agent_subagents (
+                    child_session_id TEXT PRIMARY KEY,
+                    parent_session_id TEXT NOT NULL,
+                    parent_task_id TEXT NOT NULL,
+                    delegation_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    FOREIGN KEY(child_session_id) REFERENCES agent_sessions(session_id),
+                    FOREIGN KEY(parent_session_id) REFERENCES agent_sessions(session_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_subagents_parent_task
+                    ON agent_subagents(parent_task_id, created_at);
                 """
             )
 
@@ -124,11 +150,123 @@ class AgentSessionStore:
             return None
         return dict(zip(("session_id", "workspace", "title", "model", "mode", "state", "created_at", "updated_at"), row))
 
+    def register_subagent(
+        self,
+        parent_session_id: str,
+        child_session_id: str,
+        parent_task_id: str,
+        delegation_id: str,
+        ordinal: int,
+    ) -> None:
+        """Persist a read-only child-session relationship with strict scope checks."""
+        for value, label in (
+            (parent_session_id, "parent_session_id"),
+            (child_session_id, "child_session_id"),
+            (parent_task_id, "parent_task_id"),
+            (delegation_id, "delegation_id"),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} must be a non-empty string")
+        if parent_session_id == child_session_id:
+            raise ValueError("a sub-agent cannot own itself")
+        if type(ordinal) is not int or not 1 <= ordinal <= MAX_SUBAGENTS_PER_DELEGATION:
+            raise ValueError("sub-agent ordinal is outside the supported bound")
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            parent = db.execute(
+                "SELECT workspace FROM agent_sessions WHERE session_id=?",
+                (parent_session_id,),
+            ).fetchone()
+            child = db.execute(
+                "SELECT workspace,mode FROM agent_sessions WHERE session_id=?",
+                (child_session_id,),
+            ).fetchone()
+            task = db.execute(
+                "SELECT session_id FROM agent_tasks WHERE task_id=?",
+                (parent_task_id,),
+            ).fetchone()
+            if parent is None or child is None:
+                raise KeyError("parent or child conversation not found")
+            if task is None or task[0] != parent_session_id:
+                raise ValueError("parent task is not owned by the delegating conversation")
+            if not parent[0] or not child[0]:
+                raise ValueError("delegated work requires an explicitly selected workspace")
+            parent_workspace = Path(parent[0]).expanduser().resolve()
+            child_workspace = Path(child[0]).expanduser().resolve()
+            if not parent_workspace.is_dir() or parent_workspace != child_workspace:
+                raise ValueError("sub-agent workspace must match the existing parent workspace")
+            if child[1] != "plan":
+                raise ValueError("sub-agent conversations must use read-only Plan Mode")
+            if db.execute(
+                "SELECT 1 FROM agent_subagents WHERE child_session_id=?",
+                (child_session_id,),
+            ).fetchone():
+                raise ValueError("child conversation is already registered as a sub-agent")
+            count = db.execute(
+                "SELECT COUNT(*) FROM agent_subagents WHERE parent_task_id=?",
+                (parent_task_id,),
+            ).fetchone()[0]
+            if count >= MAX_SUBAGENTS_PER_TASK:
+                raise ValueError("parent task has reached its delegated sub-agent limit")
+            db.execute(
+                "INSERT INTO agent_subagents VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    child_session_id, parent_session_id, parent_task_id,
+                    delegation_id, ordinal, "running", _now(), None,
+                ),
+            )
+
+    def subagent_for_session(self, child_session_id: str) -> dict | None:
+        with sqlite3.connect(self.db_path) as db:
+            row = db.execute(
+                "SELECT child_session_id,parent_session_id,parent_task_id,delegation_id,ordinal,status,created_at,completed_at "
+                "FROM agent_subagents WHERE child_session_id=?",
+                (child_session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        keys = (
+            "child_session_id", "parent_session_id", "parent_task_id",
+            "delegation_id", "ordinal", "status", "created_at", "completed_at",
+        )
+        return dict(zip(keys, row))
+
+    def is_subagent(self, session_id: str | None) -> bool:
+        if not isinstance(session_id, str) or not session_id:
+            return False
+        with sqlite3.connect(self.db_path) as db:
+            return db.execute(
+                "SELECT 1 FROM agent_subagents WHERE child_session_id=?",
+                (session_id,),
+            ).fetchone() is not None
+
+    def subagent_count_for_task(self, parent_task_id: str) -> int:
+        with sqlite3.connect(self.db_path) as db:
+            return int(db.execute(
+                "SELECT COUNT(*) FROM agent_subagents WHERE parent_task_id=?",
+                (parent_task_id,),
+            ).fetchone()[0])
+
+    def update_subagent_status(self, child_session_id: str, status: str) -> None:
+        if status not in {"running", "completed", "failed", "blocked", "cancelled"}:
+            raise ValueError("unsupported sub-agent status")
+        with sqlite3.connect(self.db_path) as db:
+            cursor = db.execute(
+                "UPDATE agent_subagents SET status=?,completed_at=? WHERE child_session_id=?",
+                (status, _now() if status != "running" else None, child_session_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError("sub-agent conversation not found")
+
     def list_sessions(self, workspace: Path | None = None, limit: int = 50) -> list[dict]:
-        query = "SELECT session_id,workspace,title,model,mode,state,created_at,updated_at FROM agent_sessions"
+        query = (
+            "SELECT session_id,workspace,title,model,mode,state,created_at,updated_at "
+            "FROM agent_sessions WHERE session_id NOT IN "
+            "(SELECT child_session_id FROM agent_subagents)"
+        )
         args: list[object] = []
         if workspace is not None:
-            query += " WHERE workspace=?"; args.append(str(workspace))
+            query += " AND workspace=?"; args.append(str(workspace))
         query += " ORDER BY updated_at DESC LIMIT ?"; args.append(max(1, min(limit, 200)))
         with sqlite3.connect(self.db_path) as db:
             rows = db.execute(query, args).fetchall()
@@ -523,6 +661,8 @@ class AgentRuntime:
         }
 
     def _protocol_catalog(self, session=None):
+        owner_session_id = session.get("session_id") if session else None
+        is_subagent = self.store.is_subagent(owner_session_id)
         aliases = {("workspace." + name if "." not in name else name): name for name in tool_catalog()["operations"]}
         session_workspace = None
         # The catalog is intentionally capability-based: workspace operations
@@ -589,6 +729,22 @@ class AgentRuntime:
                 "permission": "agent.progress",
             },
         ]
+        if (
+            not is_subagent
+            and session_workspace
+            and Path(session_workspace).is_dir()
+        ):
+            catalog_tools.append({
+                "id": "agent.delegate_tasks",
+                "description": (
+                    "Delegate 1-3 independent workspace investigations to isolated sub-agents. "
+                    "Sub-agents run only in the same workspace and read-only Plan Mode; they cannot "
+                    "write files, run commands, control desktop applications, invoke connectors, or delegate again. "
+                    "Provide tasks as an array of objects with one objective string each."
+                ),
+                "arguments": {"tasks": [{"objective": "string"}]},
+                "permission": "agent.progress",
+            })
         active_task = self._tasks.get(session.get("session_id") if session else None)
         if active_task:
             catalog_tools.extend([
@@ -619,7 +775,23 @@ class AgentRuntime:
             catalog_tools.extend(application_tool_catalog(application_registry))
         except Exception:
             pass
-        return {"version": 1, "tools": catalog_tools, "authorized_applications": authorized_applications, "interaction_inventory": self.computer.interaction_inventory()}
+        if is_subagent:
+            # Delegated sessions are confined at both discovery and dispatch:
+            # only workspace reads and local checklist bookkeeping are exposed.
+            catalog_tools = [
+                item for item in catalog_tools
+                if item.get("id") in SUBAGENT_ALLOWED_TOOLS
+            ]
+            authorized_applications = []
+            interaction_inventory = {}
+        else:
+            interaction_inventory = self.computer.interaction_inventory()
+        return {
+            "version": 1,
+            "tools": catalog_tools,
+            "authorized_applications": authorized_applications,
+            "interaction_inventory": interaction_inventory,
+        }
 
     @staticmethod
     def _decision(value):
@@ -638,7 +810,7 @@ class AgentRuntime:
             if not isinstance(value.get("content"), str) or not value["content"].strip(): raise ValueError("message content must be non-empty")
             return value
         tool = value.get("tool")
-        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.skill_list", "agent.skill_read"}
+        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks"}
         if not isinstance(tool, str) or not (
             tool.startswith("workspace.") or tool.startswith("computer.")
             or tool.startswith("application.") or tool in internal_tools
@@ -678,6 +850,26 @@ class AgentRuntime:
                 raise ValueError("agent.skill_read requires one non-empty skill_id")
             if len(arguments["skill_id"]) > 128:
                 raise ValueError("skill_id exceeds the maximum length")
+            return
+        if operation == "agent.delegate_tasks":
+            if set(arguments) != {"tasks"}:
+                raise ValueError("agent.delegate_tasks requires only a tasks array")
+            tasks = arguments.get("tasks")
+            if not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_SUBAGENTS_PER_DELEGATION:
+                raise ValueError(
+                    f"tasks must contain between 1 and {MAX_SUBAGENTS_PER_DELEGATION} sub-agent objectives"
+                )
+            seen = set()
+            for item in tasks:
+                if not isinstance(item, dict) or set(item) != {"objective"}:
+                    raise ValueError("each delegated task must contain only an objective string")
+                objective = item.get("objective")
+                if not isinstance(objective, str) or not 8 <= len(objective.strip()) <= 800:
+                    raise ValueError("each delegated objective must contain between 8 and 800 characters")
+                key = " ".join(objective.casefold().split())
+                if key in seen:
+                    raise ValueError("delegated objectives must be distinct")
+                seen.add(key)
             return
         if operation == "agent.todo_write":
             if set(arguments) != {"todos"}:
@@ -983,6 +1175,10 @@ class AgentRuntime:
     def _messages_with_goal_context(self, session_id: str):
         """Rehydrate durable task state and private goals for local inference."""
         messages = list(self.store.messages(session_id))
+        if self.store.is_subagent(session_id):
+            # A child receives only its delegated objective and its own tool
+            # observations, not the parent's conversation, goals, or checklist.
+            return messages
         provider = self._active_providers.get(session_id, self.provider)
         profile = getattr(provider, "profile", None)
         config = getattr(provider, "config", None)
@@ -1217,6 +1413,167 @@ class AgentRuntime:
         if not self.skill_store.record_validation(skill_id, report):
             raise RuntimeError("skill proposal changed before its validation report could be saved")
         return report
+
+    def _delegate_subtasks(
+        self,
+        parent_session_id: str,
+        tasks: list[dict[str, str]],
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """Run bounded, isolated, read-only sub-agents in the parent's workspace."""
+        parent = self.store.session(parent_session_id)
+        if not parent:
+            return {"status": "blocked", "data": {}, "error": "parent conversation not found"}
+        if self.store.is_subagent(parent_session_id):
+            return {"status": "blocked", "data": {}, "error": "sub-agents cannot delegate nested work"}
+        workspace_value = parent.get("workspace")
+        workspace = Path(workspace_value).expanduser().resolve() if workspace_value else None
+        if workspace is None or not workspace.is_dir():
+            return {
+                "status": "blocked", "data": {},
+                "error": "delegation requires an existing, explicitly selected workspace",
+            }
+        parent_task_id = self._tasks.get(parent_session_id)
+        if not parent_task_id:
+            return {"status": "blocked", "data": {}, "error": "delegation requires an active parent task"}
+        used = self.store.subagent_count_for_task(parent_task_id)
+        if used + len(tasks) > MAX_SUBAGENTS_PER_TASK:
+            return {
+                "status": "blocked", "data": {},
+                "error": f"this task has a limit of {MAX_SUBAGENTS_PER_TASK} delegated sub-agents; {used} already used",
+            }
+
+        delegation_id = uuid.uuid4().hex
+        self._record(parent_session_id, "agent.delegation.started", {
+            "delegation_id": delegation_id,
+            "parent_task_id": parent_task_id,
+            "subtask_count": len(tasks),
+            "execution_mode": "read_only_plan",
+        })
+        outcomes = {"completed": 0, "failed": 0, "blocked": 0, "cancelled": 0}
+        results = []
+        parent_selection = self.store.session_model(parent_session_id)
+        for ordinal, item in enumerate(tasks, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                outcomes["cancelled"] += len(tasks) - ordinal + 1
+                break
+            objective = item["objective"].strip()
+            child_session_id = self.store.create_session(
+                workspace, parent.get("model"), mode="plan",
+                title=f"Sub-agent {ordinal}",
+            )
+            if parent_selection.get("profile_id"):
+                self.store.set_session_model(
+                    child_session_id,
+                    parent_selection["profile_id"],
+                    local_only=parent_selection.get("local_only", True),
+                )
+            self.store.register_subagent(
+                parent_session_id, child_session_id, parent_task_id,
+                delegation_id, ordinal,
+            )
+            self._record(parent_session_id, "agent.subtask.started", {
+                "delegation_id": delegation_id,
+                "child_session_id": child_session_id,
+                "ordinal": ordinal,
+            })
+            child_task_id = None
+            try:
+                child_result = self.send(child_session_id, objective)
+                child_task = self.task_store.latest_for_session(child_session_id)
+                child_task_id = child_task.task_id if child_task else None
+                child_message = child_result.get("message")
+                summary = (
+                    child_message.content if hasattr(child_message, "content")
+                    else str(child_result.get("error") or child_result.get("status") or "No summary returned.")
+                )
+                summary = " ".join(summary.split())[:2400]
+                raw_status = child_result.get("status")
+                status = "completed" if raw_status == "completed" else (
+                    "cancelled" if raw_status == "cancelled" else "failed"
+                )
+                if status == "completed":
+                    outcomes["completed"] += 1
+                elif status == "cancelled":
+                    outcomes["cancelled"] += 1
+                else:
+                    outcomes["failed"] += 1
+                tools_used = []
+                for message in self.store.messages(child_session_id):
+                    if message.role != "tool":
+                        continue
+                    try:
+                        payload = json.loads(message.content)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    tool_name = payload.get("tool")
+                    if isinstance(tool_name, str) and payload.get("status") == "completed":
+                        tools_used.append(tool_name)
+                tools_used = list(dict.fromkeys(tools_used))[:MAX_SUBAGENT_TOOLS]
+                self.store.update_subagent_status(child_session_id, status)
+                self._record(parent_session_id, "agent.subtask.completed", {
+                    "delegation_id": delegation_id,
+                    "child_session_id": child_session_id,
+                    "child_task_id": child_task_id,
+                    "ordinal": ordinal,
+                    "status": status,
+                    "tool_count": len(tools_used),
+                })
+                results.append({
+                    "ordinal": ordinal,
+                    "status": status,
+                    "summary": summary,
+                    "tools_used": tools_used,
+                    "child_session_id": child_session_id,
+                    "child_task_id": child_task_id,
+                })
+            except Exception as exc:
+                outcomes["failed"] += 1
+                try:
+                    self.store.update_subagent_status(child_session_id, "failed")
+                except Exception:
+                    pass
+                self._record(parent_session_id, "agent.subtask.failed", {
+                    "delegation_id": delegation_id,
+                    "child_session_id": child_session_id,
+                    "ordinal": ordinal,
+                    "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                })
+                results.append({
+                    "ordinal": ordinal,
+                    "status": "failed",
+                    "summary": f"{type(exc).__name__}: {str(exc)[:500]}",
+                    "tools_used": [],
+                    "child_session_id": child_session_id,
+                    "child_task_id": child_task_id,
+                })
+
+        status = "completed" if outcomes["completed"] == len(tasks) else (
+            "partial" if outcomes["completed"] else "failed"
+        )
+        self._record(parent_session_id, "agent.delegation.completed", {
+            "delegation_id": delegation_id,
+            "parent_task_id": parent_task_id,
+            "outcomes": outcomes,
+        })
+        return {
+            "status": status,
+            "data": {
+                "delegation_id": delegation_id,
+                "execution_mode": "read_only_plan",
+                "max_subagents_per_call": MAX_SUBAGENTS_PER_DELEGATION,
+                "max_subagents_per_parent_task": MAX_SUBAGENTS_PER_TASK,
+                "outcomes": outcomes,
+                "tasks": results,
+                "notice": (
+                    "Sub-agents used isolated conversations in the same workspace. "
+                    "They had read-only workspace tools only; no file writes, shell commands, "
+                    "desktop control, application connectors, or nested delegation were allowed. "
+                    "Their summaries are model-generated and must be checked against the listed observations."
+                ),
+            },
+            "error": None if status == "completed" else "one or more delegated investigations did not complete",
+        }
 
     def _finish_skill_usage(self, session_id: str, outcome: str) -> None:
         """Close usage records for skills read during this task."""
@@ -1686,6 +2043,10 @@ class AgentRuntime:
 
 
     def _agent_loop(self, session_id, session, message, approved_invocation=None, max_turns=8, max_tools=12, cancel_event=None):
+        is_subagent = self.store.is_subagent(session_id)
+        if is_subagent:
+            max_turns = min(max_turns, MAX_SUBAGENT_TURNS)
+            max_tools = min(max_tools, MAX_SUBAGENT_TOOLS)
         turn_id = uuid.uuid4().hex
         workspace = Path(session["workspace"]) if session.get("workspace") else None
         tools = None
@@ -1705,12 +2066,38 @@ class AgentRuntime:
                 active_task_id = self._tasks.get(session_id)
                 task_complete = bool(active_task_id and self.task_store.can_complete(active_task_id))
                 self._finish_skill_usage(session_id, "completed" if task_complete else "partial")
-                if task_complete:
+                if task_complete and not is_subagent:
                     self._propose_skill_from_completed_task(session_id, active_task_id)
                 return {"status": "completed", "message": assistant, "tools": []}
             if max_tools <= 0: raise RuntimeError("maximum tool-call limit reached")
             tool_id = decision["tool"]
-            is_agent_tool = tool_id in {"agent.todo_read", "agent.todo_write", "agent.skill_list", "agent.skill_read"}
+            if is_subagent and tool_id not in SUBAGENT_ALLOWED_TOOLS:
+                invocation = decision.get("invocation_id") or uuid.uuid4().hex
+                reason = (
+                    "Delegated sub-agents are restricted to read-only workspace tools "
+                    "and their own checklist. This tool was not executed."
+                )
+                payload = {
+                    "invocation_id": invocation, "tool": tool_id,
+                    "arguments": decision["arguments"],
+                    "result": {"status": "blocked", "reason": reason},
+                    "status": "blocked", "error": reason,
+                }
+                self.store.add_message(
+                    session_id, "tool",
+                    json.dumps(payload, separators=(",", ":")),
+                )
+                self._record(session_id, "tool.failed", {
+                    "turn_id": turn_id, "invocation_id": invocation,
+                    "tool": tool_id, "status": "blocked",
+                    "data": payload["result"], "error": reason,
+                })
+                max_tools -= 1
+                continue
+            is_agent_tool = tool_id in {
+                "agent.todo_read", "agent.todo_write", "agent.skill_list",
+                "agent.skill_read", "agent.delegate_tasks",
+            }
             is_app_tool = tool_id.startswith("application.")
             app_connector, app_action = None, None
             if is_agent_tool:
@@ -2195,7 +2582,16 @@ class AgentRuntime:
                     "error": result_error,
                 })()
             elif is_agent_tool:
-                if tool_id == "agent.skill_list":
+                if tool_id == "agent.delegate_tasks":
+                    delegated = self._delegate_subtasks(
+                        session_id, decision["arguments"]["tasks"], cancel_event
+                    )
+                    result = type("ProgressResult", (), {
+                        "data": delegated.get("data", {}),
+                        "status": delegated.get("status", "failed"),
+                        "error": delegated.get("error"),
+                    })()
+                elif tool_id == "agent.skill_list":
                     approved = [
                         item for item in self.skill_store.list()
                         if isinstance(item, dict)
