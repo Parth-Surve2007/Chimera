@@ -175,7 +175,7 @@ Chimera can run selected commands in a Docker-backed Linux container without rep
 - Require a separate Build Mode approval showing the image, command, timeout, workspace and resource limits.
 - Disable container networking, pull behavior, ports and privilege escalation.
 - Mount only the selected workspace, read-only at `/workspace`; the container root filesystem is also read-only.
-- Run as an unprivileged UID with all Linux capabilities dropped, no-new-privileges, a 1 GiB memory limit, 2 CPU limit, 128-process limit and bounded temporary storage.
+- Run as an unprivileged UID with all Linux capabilities dropped, no-new-privileges, 1 GiB memory and swap limits, 2 CPU limit, 128-process limit, bounded temporary/shared memory and a 1 MiB rotating container log.
 - Capture stdout/stderr with bounded buffers and terminate named containers on timeout.
 
 The connector uses a fixed local Docker socket or named pipe and an empty per-call Docker CLI config. It does not use remote Docker contexts, registry credentials, image pulls, host home mounts, devices, or the Docker socket from inside the container. The boundary depends on Docker Engine and the host kernel, so it is not represented as a dedicated virtual machine.
