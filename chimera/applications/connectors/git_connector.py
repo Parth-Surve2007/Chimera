@@ -7,6 +7,7 @@ Remote writes (including push) are intentionally outside this connector.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import os
 import shutil
 import subprocess
