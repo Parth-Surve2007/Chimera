@@ -134,7 +134,10 @@ def test_runtime_delivers_ordered_events_to_subscriber(tmp_path):
     store = AgentSessionStore(tmp_path / "chimera.db"); runtime = AgentRuntime(store, provider); sid = runtime.create_session(tmp_path)
     seen = []; runtime.subscribe(sid, lambda event: seen.append((event.sequence, event.event_type)))
     assert runtime.send(sid, "hello")["status"] == "completed"
-    assert [kind for _, kind in seen] == ["turn.started", "model.request.started", "model.request.completed", "turn.completed"]
+    assert [kind for _, kind in seen] == [
+        "turn.started", "model.request.started", "capability.route.selected",
+        "model.request.completed", "turn.completed",
+    ]
     assert [seq for seq, _ in seen] == sorted(seq for seq, _ in seen)
 
 
