@@ -355,6 +355,8 @@ class ContainerSandboxConnector(BaseApplicationConnector):
         if result["returncode"] != 0:
             detail = result["stderr"].strip()[:800] or "image is not available locally"
             raise ValueError(detail)
+        if result.get("truncated") or result.get("timed_out"):
+            raise RuntimeError("Docker image inspection was incomplete; refusing to run this image")
         fields = result["stdout"].rstrip("\r\n").split("\t", 6)
         if len(fields) != 7:
             raise RuntimeError("Docker returned an invalid image inspection record")
