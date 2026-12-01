@@ -1520,7 +1520,8 @@ class MainWindow:
         )
         self.goal_project_field = ft.TextField(
             label="PROJECT / AREA (OPTIONAL)", color=TEXT, border_color=BORDER,
-            focused_border_color=FOCUS, hint_text="e.g. Chimera",
+            focused_border_color=FOCUS,
+            hint_text="Match the workspace folder name, e.g. Chimera",
         )
         self.goal_priority_field = ft.TextField(
             label="PRIORITY", value="normal", color=TEXT, border_color=BORDER,
@@ -1537,6 +1538,36 @@ class MainWindow:
             self._goal_stat("COMPLETED", stats.get("completed", 0)),
             self._goal_stat("ARCHIVED", stats.get("archived", 0)),
         ], wrap=True, spacing=10)
+
+        active_session_id = getattr(self, "agent_session_id", None)
+        sharing_enabled = bool(
+            active_session_id
+            and self.goal_store.hosted_context_sharing_enabled(active_session_id)
+        )
+        sharing_panel = self._panel(
+            "HOSTED MODEL GOAL SHARING",
+            "A separate, per-conversation privacy setting. New conversations start with sharing disabled.",
+            [
+                ft.Text(
+                    "Local models can use relevant goals from the current workspace. Hosted models receive no persistent goal data unless you enable sharing here. When enabled, Chimera sends at most three short active/paused goal summaries that match this conversation's current request and exact workspace project. It does not share workspace paths, files, evidence references, task history, tool results, or the chat transcript through this setting.",
+                    color=SECONDARY, size=10,
+                ),
+                ft.Row([
+                    ft.Text(
+                        "ENABLED FOR THIS CONVERSATION" if sharing_enabled
+                        else "OFF · GOALS STAY LOCAL",
+                        color=FOCUS if sharing_enabled else MUTED,
+                        size=9, weight=ft.FontWeight.BOLD,
+                    ),
+                    self._button(
+                        "DISABLE HOSTED SHARING" if sharing_enabled
+                        else "ENABLE HOSTED SHARING",
+                        self._toggle_hosted_goal_context_sharing,
+                    ),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
+            ],
+            width=820,
+        )
 
         form = ft.Container(
             ft.Column([
@@ -1572,10 +1603,28 @@ class MainWindow:
                 ft.Text(f"{stats.get('total', 0)} RECORDED", size=10, color=ACCENT),
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
             summary,
+            sharing_panel,
             form,
             ft.Text("YOUR GOALS", color=SECONDARY, size=11, weight=ft.FontWeight.BOLD),
             *cards,
         ])
+
+    def _toggle_hosted_goal_context_sharing(self, e=None):
+        session_id = getattr(self, "agent_session_id", None)
+        if not session_id:
+            self._toast("Open a conversation before changing its sharing settings.")
+            return
+        try:
+            enabled = not self.goal_store.hosted_context_sharing_enabled(session_id)
+            self.agent_runtime.set_goal_context_sharing(session_id, enabled)
+            self._toast(
+                "Relevant project goal summaries may now be shared with the selected hosted model."
+                if enabled
+                else "Hosted goal sharing is disabled for this conversation."
+            )
+            self._show_goals()
+        except Exception as exc:
+            self._toast(f"Goal sharing setting could not be changed: {exc}")
 
     def _goal_stat(self, label, value):
         return ft.Container(
