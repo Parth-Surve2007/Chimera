@@ -27,6 +27,7 @@ from .computer_runtime import ComputerSessionManager
 from .model_hub import ModelProfileStore
 from .task_execution import TaskStore, TaskPolicy
 from .goals import GoalStore
+from .goal_embeddings import OllamaGoalEmbeddingReranker
 from .learning import SkillStore, ExperienceLearningEngine
 
 
@@ -363,6 +364,7 @@ class AgentRuntime:
         self._active_providers = {}
         self.task_store = TaskStore(store.db_path)
         self.goal_store = GoalStore(store.db_path)
+        self.goal_embedding_reranker = OllamaGoalEmbeddingReranker()
         self.skill_store = SkillStore(store.db_path.parent / "skills.json")
         self.learning_engine = ExperienceLearningEngine(self.skill_store)
         self._skills_used: dict[str, set[str]] = {}
@@ -1233,11 +1235,34 @@ class AgentRuntime:
             (item.content for item in reversed(messages) if item.role == "user"),
             "",
         )
-        selected = self.goal_store.search_relevant(
-            latest_request,
-            project=project_scope,
-            limit=3,
-        )
+        embedding_model = self.goal_store.embedding_model()
+        try:
+            selected = self.goal_store.search_relevant(
+                latest_request,
+                project=project_scope,
+                limit=3,
+                embedding_model=embedding_model,
+                reranker=self.goal_embedding_reranker if embedding_model else None,
+            )
+            if embedding_model and selected:
+                self._record(session_id, "goal.retrieval.embedding.reranked", {
+                    "model": embedding_model,
+                    "candidate_count": min(12, max(3, len(selected) * 4)),
+                    "returned_count": len(selected),
+                })
+        except Exception as exc:
+            # A missing local runtime/model, timeout, or malformed vector must
+            # never block conversation reasoning. Keep lexical project ranking.
+            selected = self.goal_store.search_relevant(
+                latest_request,
+                project=project_scope,
+                limit=3,
+            )
+            self._record(session_id, "goal.retrieval.embedding.fallback", {
+                "model": embedding_model,
+                "reason_code": type(exc).__name__,
+                "fallback": "offline_lexical",
+            })
         context_blocks = []
 
         if not hosted:
