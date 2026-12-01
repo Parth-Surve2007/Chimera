@@ -502,7 +502,7 @@ class MainWindow:
                     ft.Text("No raw arguments or document contents are copied into a skill.", color=MUTED, size=10),
                 ], wrap=True, spacing=14),
             ]),
-            self._page_heading("Proposals waiting for you", "Review the reusable steps and permission scope. Approve only procedures you recognize.", eyebrow="OPERATOR REVIEW"),
+            self._page_heading("Proposals waiting for you", "Run the non-executing regression checks, inspect the results and permission scope, then promote only procedures you recognize.", eyebrow="OPERATOR REVIEW"),
             *proposal_cards,
             self._page_heading("Approved procedural memory", "Loaded only when relevant. Repeated failures are flagged here for human review.", eyebrow="AVAILABLE TO CHIMERA"),
             *approved_cards,
