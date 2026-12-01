@@ -115,3 +115,32 @@ def test_chat_workbench_uses_left_navigation_and_centered_chat_without_duplicate
 
     assert isinstance(window.body.content, ui.ft.Row)
     assert len(window.body.content.controls) == 2
+
+def test_context_budget_estimate_is_shown_in_live_status():
+    window = object.__new__(MainWindow)
+    window.live_events = [
+        ("context.budget.estimated", {
+            "estimated_prompt_tokens": 1200,
+            "available_input_tokens": 3584,
+            "status": "warning",
+        })
+    ]
+
+    assert MainWindow._live_status_label(window) == (
+        "Context estimate: ~1200 / 3584 input tokens · warning"
+    )
+
+
+def test_context_budget_live_status_reports_when_window_is_unknown():
+    window = object.__new__(MainWindow)
+    window.live_events = [
+        ("context.budget.estimated", {
+            "estimated_prompt_tokens": 800,
+            "available_input_tokens": None,
+            "status": "unknown",
+        })
+    ]
+
+    assert MainWindow._live_status_label(window) == (
+        "Context estimate: ~800 prompt tokens · window not configured"
+    )
