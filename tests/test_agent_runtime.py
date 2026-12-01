@@ -625,15 +625,19 @@ def test_approved_skills_are_discovered_and_loaded_on_demand(tmp_path):
         description="Read a Notepad document and create a verified PDF.",
         version="1.0.0",
         source_session_id="prior-session",
-        required_permissions=["computer.observe", "workspace.write"],
-        parameters_schema={"desktop_relative_path": "string"},
+        required_permissions=["execution.write"],
+        parameters_schema={"path": "string", "title": "string", "content": "string"},
         reusable_steps=[
             {
+                "position": 1,
                 "action": "workspace.create_document",
-                "sanitized_arguments": {"path": "Desktop/Report.pdf", "content": "<source_text>"},
+                "sanitized_arguments": {"path": "string", "title": "string", "content": "string"},
+                "expected_result_fields": ["bytes", "path"],
+                "requires_fresh_observation": False,
+                "revalidate_permissions": True,
             }
         ],
-        expected_outputs=["valid PDF", "extracted text matches source"],
+        expected_outputs=["bytes", "path"],
         status="proposed",
     )
     proposed = ProposedSkill(
@@ -650,6 +654,8 @@ def test_approved_skills_are_discovered_and_loaded_on_demand(tmp_path):
     )
     runtime.skill_store.save(approved)
     runtime.skill_store.save(proposed)
+    validation = runtime.validate_skill(approved.skill_id)
+    assert validation["status"] == "passed"
     assert runtime.skill_store.approve(approved.skill_id)
 
     session_id = runtime.create_session(tmp_path, mode="build")
@@ -831,6 +837,8 @@ def test_completed_multi_tool_task_creates_pending_skill_but_never_auto_approves
     ][-1]
     assert first_listing_result["count"] == 0
 
+    validation = runtime.validate_skill(proposal["skill_id"])
+    assert validation["status"] == "passed"
     assert runtime.skill_store.approve(proposal["skill_id"]) is True
     second_listing = runtime.send(session_id, "List my approved reusable skills again.")
     assert second_listing["status"] == "completed"
@@ -866,10 +874,19 @@ def test_skill_flagged_for_review_is_hidden_until_operator_resolves_it(tmp_path)
         source_session_id="prior-session",
         required_permissions=["workspace.read"],
         parameters_schema={},
-        reusable_steps=[{"action": "workspace.list_files"}],
+        reusable_steps=[{
+            "position": 1,
+            "action": "workspace.list_files",
+            "sanitized_arguments": {"relative": "string", "recursive": "boolean"},
+            "expected_result_fields": ["files", "truncated"],
+            "requires_fresh_observation": False,
+            "revalidate_permissions": True,
+        }],
         expected_outputs=["files"],
     )
     runtime.skill_store.save(skill)
+    validation = runtime.validate_skill(skill.skill_id)
+    assert validation["status"] == "passed"
     assert runtime.skill_store.approve(skill.skill_id)
     assert runtime.skill_store.record_use(skill.skill_id, "failed")
     assert runtime.skill_store.record_use(skill.skill_id, "failed")
