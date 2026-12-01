@@ -1,7 +1,10 @@
 # Chimera Roadmap
 
-> **Last updated:** 2026-11-30
-> **Current version:** Phase 5.3.5 — Crash-Safe Workflows & Execution History
+> **Last updated:** 2026-12-01
+> **Current integrated phase:** Phase 5.5.0 — Development Workflow Integration
+> **Next milestone under review:** Phase 5.6.1 — Dependency-Aware Outcome Plans
+>
+> See [docs/CHIMERA_NORTH_STAR.md](docs/CHIMERA_NORTH_STAR.md) for the current-vs-target capability gap analysis.
 
 Chimera is an open, local-first AI agent platform. This roadmap describes its engineering direction and capability maturity across eight strategic pillars.
 
@@ -59,7 +62,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - Protected artifact writes pause for explicit operator approval and resume
 - Result verification and truthful completed, failed and blocked states
 - Synthetic workflow-executor success removed; no automatic approval
-- Model-driven planning, general-purpose replanning and parallel execution remain planned
+- The AgentRuntime still uses a sequential one-tool-at-a-time loop. Durable dependency plans and tool gating are introduced in Phase 5.6; general-purpose replanning and safe parallel execution remain future work
 
 ### Phase 5.3.1 — First-Run Agent Workspace & Local Runtime Verification
 - Persistent chat workspace with conversation history, resumable sessions, and first-run prompt suggestions
@@ -128,7 +131,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Add project-scoped offline goal relevance retrieval and operator-controlled hosted context sharing (per conversation, disabled by default; only bounded matching summaries are shared)
 - [x] Dependency-aware plan visualization in UI (task graph, prerequisites, approvals, and evidence)
 - [x] Dynamic capability routing that exposes only the smallest relevant tool set to compact local models
-- [x] Parallel task execution with safety barriers
+- [x] Bounded read-only sub-agent investigations with exact workspace/mode scope; child investigations are dispatched sequentially and cannot use write tools or specialist connectors
 - [x] Agent-generated sub-task delegation (spawn governed sub-agents)
 - [x] Token-budget awareness: estimate and report context costs before long tasks
 - [x] Skill lifecycle: versioned proposals, isolated regression tests, explicit promotion and rollback before reusable execution
@@ -174,12 +177,28 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 
 ## Medium-Term (Phase 5.6)
 
-**Theme: Application Ecosystem Expansion**
+**Theme: Outcome-Centered Agent Orchestration**
+
+- [x] Add versioned, SQLite-persisted dependency-plan graphs tied to durable tasks (current implementation branch; CI pending).
+- [x] Gate non-planning tool calls against the one active plan step and its exact declared tool allowlist; dependency-ready steps only.
+- [x] Require same-task successful tool-execution IDs and a verification note before a plan step can be completed.
+- [x] Preserve unchanged completed/skipped steps across append-only replans; refuse edits or removal of settled steps.
+- [ ] Add action-family verification contracts for files, documents, browser downloads, Git mutations and desktop application state.
+- [ ] Reconcile interrupted plan steps and approvals after restart without replaying uncertain side effects.
+- [ ] Add bounded parallel scheduling for independent dependency-ready steps, with resource/file-conflict barriers, cancellation and per-node approval.
+
+**Execution boundary:** the current plan executor intentionally allows one active step at a time. It is not yet a parallel DAG scheduler, and tool completion evidence is not a substitute for independent postcondition verification.
+
+---
+
+## Medium-Term (Phase 5.7)
+
+**Theme: Certified Application Ecosystem**
 
 Priority connectors (each requires: discover → inspect → modify → approval chain):
 
 - [ ] VS Code connector (extension API or LSP)
-- [ ] Browser connector (headless Chrome via CDP)
+- [x] Browser connector foundation: isolated Chromium/Playwright sessions and governed page interaction; app-specific site workflows and wider certification remain planned
 - [ ] Obsidian connector (vault file operations, note linking)
 - [x] Blender connector foundation: bounded primitive-scene generation and PNG render preview; broader Blender API coverage remains planned
 - [ ] OBS Studio connector (scene switching, source management)
@@ -234,7 +253,9 @@ These constraints are non-negotiable at every phase:
 | Ghidra static analysis | ✅ | ✅ | ✅ | 🟡 (needs Ghidra installed) |
 | Experience learning | ✅ | 🟡 | ✅ | 🟡 (proposals, not executable replay) |
 | Cross-capability sequential workflows | ✅ | ✅ | ✅ | 🟡 |
-| Parallel task execution | 🔴 | 🔴 | 🟡 | 🔴 |
+| Dependency-aware outcome plans | ✅ | 🟡 (CI pending) | ✅ | 🟡 (single active step; live workflow acceptance pending) |
+| Read-only delegated investigations | ✅ | ✅ | ✅ | 🟡 (sequential dispatcher; no writes or specialist connectors) |
+| Cross-capability parallel execution | 🔴 | 🔴 | 🟡 | 🔴 |
 | Git connector | ✅ | ✅ | ✅ | 🟡 (workspace-local operations; no remote actions) |
 | Container sandbox | ✅ | ✅ | ✅ | 🟡 (requires local Docker Engine and pre-installed images) |
 | Python/Node REPL | ✅ | ✅ | ✅ | 🟡 (requires local Docker, pre-installed language image; read-only workspace and ephemeral sessions) |
