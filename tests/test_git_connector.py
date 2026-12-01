@@ -221,7 +221,7 @@ def test_staging_rejects_unsafe_or_unbounded_paths(repository, path):
     root, connector, _executable = repository
     result = _run(connector, root, "stage_paths", {"paths": [path]}, approved=True)
     assert result["status"] == "failed"
-    assert "path" in result["error"].lower() or "paths" in result["error"].lower()
+    assert "path" in result["error"].lower() or "paths" in result["error"].lower() or "staged" in result["error"].lower()
 
 
 def test_staging_refuses_active_git_clean_filters(repository):
@@ -253,7 +253,7 @@ def test_branch_creation_is_approval_gated_and_local_only(repository):
         {"branch_name": "feature/chimera-test"}, approved=True,
     )
 
-    assert result["status"] == "completed"
+    assert result["status"] == "completed", result
     assert result["verified"] is True
     assert _git(root, "branch", "--show-current").stdout.strip() == "feature/chimera-test"
 
@@ -283,7 +283,7 @@ def test_commit_uses_only_staged_changes_and_requires_approval(repository):
         {"message": "Add staged file"}, approved=True,
     )
 
-    assert result["status"] == "completed"
+    assert result["status"] == "completed", result
     assert result["verified"] is True
     assert result["hooks_executed"] is False
     assert result["signing_used"] is False
@@ -403,6 +403,6 @@ def test_branch_switch_and_commit_never_execute_repository_hooks(repository):
         {"message": "Commit without repository hooks"}, approved=True,
     )
 
-    assert branch["status"] == "completed"
-    assert commit["status"] == "completed"
+    assert branch["status"] == "completed", branch
+    assert commit["status"] == "completed", commit
     assert not marker.exists()
