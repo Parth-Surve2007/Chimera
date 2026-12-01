@@ -21,11 +21,16 @@ _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}\Z")
 class OllamaEmbeddingClient:
     """Small stdlib-only client for the local Ollama /api/embed endpoint."""
 
-    def __init__(self, base_url: str = DEFAULT_OLLAMA_BASE_URL):
+    def __init__(self, base_url: str = DEFAULT_OLLAMA_BASE_URL, opener=None):
         normalized = str(base_url or "").rstrip("/")
         if normalized != DEFAULT_OLLAMA_BASE_URL:
             raise ValueError("goal embeddings are restricted to local Ollama at 127.0.0.1:11434")
         self.base_url = normalized
+        # Bypass user-configured HTTP proxies so this local-only path cannot
+        # route embedding inputs through a remote proxy.
+        self._open = opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler({})
+        ).open
 
     @staticmethod
     def _model_name(value: str) -> str:
@@ -51,7 +56,7 @@ class OllamaEmbeddingClient:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(request, timeout=5.0) as response:
+            with self._open(request, timeout=5.0) as response:
                 payload = self._decode_response(response)
         except (OSError, urllib.error.URLError) as exc:
             raise RuntimeError("Local Ollama is not reachable; lexical goal retrieval remains available.") from exc
@@ -104,7 +109,7 @@ class OllamaEmbeddingClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=25.0) as response:
+            with self._open(request, timeout=25.0) as response:
                 payload = self._decode_response(response)
         except urllib.error.HTTPError as exc:
             detail = ""
