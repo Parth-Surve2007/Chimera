@@ -543,6 +543,142 @@ class GitConnector(BaseApplicationConnector):
             "signing_used": False,
         }
 
+    def verify_action(
+        self,
+        action_id: str,
+        arguments: dict[str, Any],
+        execution: dict[str, Any],
+    ):
+        """Re-inspect Git state after an action instead of trusting its return flag."""
+        from ...action_verification import VerificationResult
+
+        verifier_id = f"application.git.{action_id}.postcondition"
+        data = execution.get("data") if isinstance(execution, dict) else None
+        if not isinstance(data, dict):
+            data = {}
+        if execution.get("status") != "completed":
+            return VerificationResult(
+                "unknown", verifier_id, {"execution_status": execution.get("status")},
+                "The action did not return a completed execution result.",
+            )
+        try:
+            self._repository_root()
+            if action_id == "stage_paths":
+                paths = self._relative_paths(arguments.get("paths"), self._workspace_root())
+                result = self._run_git(
+                    ["diff", "--cached", "--name-only", "-z", "--no-renames"],
+                    max_capture=256_000,
+                )
+                if result["returncode"] != 0 or result["truncated"]:
+                    return VerificationResult(
+                        "unknown", verifier_id, {"returncode": result["returncode"], "truncated": result["truncated"]},
+                        "Could not inspect the complete Git index after staging.",
+                    )
+                observed = {item for item in result["stdout"].split("\\0") if item}
+                missing = sorted(set(paths) - observed)
+                if missing:
+                    return VerificationResult(
+                        "failed", verifier_id, {"expected_paths": paths, "observed_staged_paths": sorted(observed)[:64], "missing_paths": missing},
+                        "One or more requested paths are not present in the Git index.",
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {"staged_paths": paths, "observed_staged_paths": sorted(observed)[:64], "comparison": "fresh_git_index_inspection"},
+                )
+
+            if action_id == "create_branch":
+                name = arguments.get("branch_name")
+                if not isinstance(name, str) or not name.strip():
+                    return VerificationResult("unknown", verifier_id, {}, "The requested branch name was unavailable.")
+                name = name.strip()
+                ref = self._run_git(
+                    ["show-ref", "--verify", "--quiet", f"refs/heads/{name}"],
+                    max_capture=1024,
+                )
+                if ref["returncode"] not in {0, 1}:
+                    return VerificationResult("unknown", verifier_id, {"returncode": ref["returncode"]}, "Could not inspect the requested branch ref.")
+                active = self._run_git(["symbolic-ref", "--short", "HEAD"], max_capture=1024)
+                if active["returncode"] != 0:
+                    return VerificationResult("unknown", verifier_id, {"returncode": active["returncode"]}, "Could not inspect the active branch.")
+                current = active["stdout"].strip()
+                if ref["returncode"] != 0 or current != name:
+                    return VerificationResult(
+                        "failed", verifier_id, {"requested_branch": name, "branch_exists": ref["returncode"] == 0, "active_branch": current},
+                        "The requested branch is not both present and checked out.",
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {"branch": name, "active_branch": current, "comparison": "fresh_ref_and_HEAD_inspection"},
+                )
+
+            if action_id == "commit":
+                commit = data.get("commit")
+                message = arguments.get("message")
+                if (
+                    not isinstance(commit, str)
+                    or len(commit) not in {40, 64}
+                    or any(char not in "0123456789abcdef" for char in commit.lower())
+                    or not isinstance(message, str)
+                    or not message.strip()
+                ):
+                    return VerificationResult("unknown", verifier_id, {}, "The commit identifier or requested message was unavailable.")
+                exists = self._run_git(["cat-file", "-e", f"{commit}^{{commit}}"], max_capture=1024)
+                if exists["returncode"] != 0:
+                    return VerificationResult(
+                        "failed", verifier_id, {"commit": commit},
+                        "The reported commit object cannot be found in the repository.",
+                    )
+                subject = self._run_git(["show", "-s", "--format=%B", commit], max_capture=4000)
+                if subject["returncode"] != 0 or subject["truncated"]:
+                    return VerificationResult("unknown", verifier_id, {"commit": commit}, "Could not inspect the complete committed message.")
+                observed_message = subject["stdout"].rstrip("\\r\\n")
+                if observed_message != message.strip():
+                    return VerificationResult(
+                        "failed", verifier_id, {"commit": commit, "observed_message": observed_message[:1000]},
+                        "The commit exists, but its stored message does not match the approved message.",
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {"commit": commit, "message": observed_message[:1000], "comparison": "fresh_git_object_inspection"},
+                )
+
+            if action_id in {"status", "diff", "recent_commits", "list_branches"}:
+                fresh = {
+                    "status": lambda: self._status(),
+                    "diff": lambda: self._diff(arguments.get("staged", False)),
+                    "recent_commits": lambda: self._recent_commits(arguments.get("limit", 8)),
+                    "list_branches": lambda: self._list_branches(),
+                }[action_id]()
+                if fresh.get("status") != "completed":
+                    return VerificationResult("unknown", verifier_id, {}, "The fresh read-only Git inspection did not complete.")
+                compare_keys = {
+                    "status": ("branch", "changed_paths", "entry_count", "truncated"),
+                    "diff": ("staged", "diff", "bytes_returned", "truncated"),
+                    "recent_commits": ("commits", "truncated"),
+                    "list_branches": ("branches", "branch_count", "truncated"),
+                }[action_id]
+                changed = [key for key in compare_keys if fresh.get(key) != data.get(key)]
+                if changed:
+                    return VerificationResult(
+                        "unknown", verifier_id,
+                        {"changed_fields": changed, "observed": {key: fresh.get(key) for key in compare_keys}},
+                        "Git state changed or differed between the action and its independent read-back.",
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {"compared_fields": list(compare_keys), "comparison": "fresh_read_only_Git_inspection"},
+                )
+
+            return VerificationResult(
+                "unknown", verifier_id, {"action": action_id},
+                "No independent postcondition contract exists for this Git action.",
+            )
+        except Exception as exc:
+            return VerificationResult(
+                "unknown", verifier_id, {},
+                f"Independent Git inspection failed: {str(exc)[:500]}",
+            )
+
     def execute_action(
         self,
         action_id: str,
