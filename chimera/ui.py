@@ -2124,42 +2124,106 @@ class MainWindow:
         )
 
     def _task_progress_card(self):
-        """Render persisted checklist state for the latest task in this conversation."""
+        """Render the durable checklist and dependency plan for the latest task."""
         try:
             task = self.agent_runtime.task_store.latest_for_session(self.agent_session_id)
             if not task:
                 return None
             todos = self.agent_runtime.task_store.todos(task.task_id)
+            plan_context = self.agent_runtime.task_store.read_plan(task.task_id)
+            plan = plan_context.get("plan")
         except Exception:
             return None
-        if not todos:
-            return None
-        active = [item for item in todos if item["status"] != "cancelled"]
-        completed = sum(item["status"] == "completed" for item in active)
-        blocked = sum(item["status"] == "blocked" for item in active)
-        rows = []
-        for item in active:
-            marker = {"completed": "✓", "in_progress": "●", "pending": "○", "blocked": "!"}.get(item["status"], "○")
-            rows.append(ft.Row([
-                ft.Text(marker, color=FOCUS if item["status"] == "completed" else SECONDARY, size=12, width=18),
-                ft.Text(item["content"], color=TEXT, size=11, expand=True),
-                ft.Text(item["status"].replace("_", " ").upper(), color=MUTED, size=8),
-            ], spacing=8))
-        summary = f"{completed}/{len(active)} completed"
-        if blocked:
-            summary += f" · {blocked} blocked"
-        return ft.Container(
-            ft.Column([
-                ft.Row([
-                    ft.Text("TASK CHECKLIST", color=FOCUS, size=8, weight=ft.FontWeight.BOLD),
-                    ft.Container(expand=True),
-                    ft.Text(summary, color=MUTED, size=9),
+
+        cards = []
+        if plan:
+            plan_steps = plan.get("steps", [])
+            completed = sum(item.get("status") in {"completed", "skipped"} for item in plan_steps)
+            blocked = sum(item.get("status") == "blocked" for item in plan_steps)
+            active = sum(item.get("status") == "in_progress" for item in plan_steps)
+            summary = f"{completed}/{len(plan_steps)} settled"
+            if active:
+                summary += f" · {active} active"
+            if blocked:
+                summary += f" · {blocked} blocked"
+            plan_rows = []
+            markers = {
+                "completed": "✓",
+                "skipped": "↷",
+                "in_progress": "●",
+                "pending": "○",
+                "blocked": "!",
+            }
+            for item in plan_steps:
+                status = str(item.get("status") or "pending")
+                dependencies = item.get("depends_on") or []
+                dependency_text = (
+                    "Depends on " + ", ".join(str(value) for value in dependencies[:5])
+                    if dependencies else "No prerequisites"
+                )
+                evidence = item.get("evidence_step_ids") or []
+                plan_rows.append(ft.Row([
+                    ft.Text(
+                        markers.get(status, "○"),
+                        color=FOCUS if status == "completed" else SECONDARY,
+                        size=12,
+                        width=18,
+                    ),
+                    ft.Column([
+                        ft.Row([
+                            ft.Text(str(item.get("step_key") or "step"), color=ACCENT, size=9, weight=ft.FontWeight.BOLD),
+                            ft.Text(str(item.get("description") or "")[:220], color=TEXT, size=10, expand=True),
+                        ], spacing=7),
+                        ft.Text(
+                            dependency_text + (f" · {len(evidence)} evidence item(s)" if evidence else ""),
+                            color=MUTED, size=8,
+                        ),
+                    ], spacing=3, expand=True),
+                    ft.Text(status.replace("_", " ").upper(), color=MUTED, size=8),
+                ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.START))
+            cards.append(ft.Container(
+                ft.Column([
+                    ft.Row([
+                        ft.Text(f"OUTCOME PLAN · V{plan.get('version', 1)}", color=FOCUS, size=8, weight=ft.FontWeight.BOLD),
+                        ft.Container(expand=True),
+                        ft.Text(summary, color=MUTED, size=9),
+                    ], spacing=8),
+                    *plan_rows,
+                ], spacing=9),
+                bgcolor=ELEVATED, border=ft.Border.all(1, BORDER),
+                border_radius=9, padding=ft.Padding.all(13), width=720,
+            ))
+
+        active_todos = [item for item in todos if item["status"] != "cancelled"]
+        if active_todos:
+            completed = sum(item["status"] == "completed" for item in active_todos)
+            blocked = sum(item["status"] == "blocked" for item in active_todos)
+            rows = []
+            for item in active_todos:
+                marker = {"completed": "✓", "in_progress": "●", "pending": "○", "blocked": "!"}.get(item["status"], "○")
+                rows.append(ft.Row([
+                    ft.Text(marker, color=FOCUS if item["status"] == "completed" else SECONDARY, size=12, width=18),
+                    ft.Text(item["content"], color=TEXT, size=11, expand=True),
+                    ft.Text(item["status"].replace("_", " ").upper(), color=MUTED, size=8),
+                ], spacing=8))
+            summary = f"{completed}/{len(active_todos)} completed"
+            if blocked:
+                summary += f" · {blocked} blocked"
+            cards.append(ft.Container(
+                ft.Column([
+                    ft.Row([
+                        ft.Text("TASK CHECKLIST", color=FOCUS, size=8, weight=ft.FontWeight.BOLD),
+                        ft.Container(expand=True),
+                        ft.Text(summary, color=MUTED, size=9),
+                    ], spacing=8),
+                    *rows,
                 ], spacing=8),
-                *rows,
-            ], spacing=8),
-            bgcolor=ELEVATED, border=ft.Border.all(1, BORDER),
-            border_radius=9, padding=ft.Padding.all(13), width=720,
-        )
+                bgcolor=ELEVATED, border=ft.Border.all(1, BORDER),
+                border_radius=9, padding=ft.Padding.all(13), width=720,
+            ))
+        if not cards:
+            return None
+        return ft.Column(cards, spacing=8)
 
     def _conversation_content(self):
         self.live_status_text = None
