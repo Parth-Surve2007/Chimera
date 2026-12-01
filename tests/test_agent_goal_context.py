@@ -35,7 +35,10 @@ def test_active_goals_reach_the_real_local_provider_prompt_ephemerally(tmp_path)
         project="Chimera",
         success_criteria=["Local inference is verified", "Application work produces real artifacts"],
     )
-    session_id = runtime.create_session(workspace=tmp_path, mode="plan")
+    # Goal retrieval is intentionally scoped to the selected project folder.
+    workspace = tmp_path / "Chimera"
+    workspace.mkdir()
+    session_id = runtime.create_session(workspace=workspace, mode="plan")
 
     result = runtime.send(session_id, "Help me inspect the project architecture.")
 
