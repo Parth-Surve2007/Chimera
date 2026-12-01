@@ -107,11 +107,19 @@ def estimate_context_budget(messages, catalog: dict[str, Any], provider: Any) ->
             status = "ok"
 
     profile = getattr(provider, "profile", None)
+    provider_config = getattr(provider, "config", None)
+    local_config = getattr(getattr(provider, "local_provider", None), "config", None)
     model_id = (
         getattr(profile, "model_id", None)
-        or getattr(getattr(provider, "config", None), "default_model", None)
-        or getattr(getattr(provider, "config", None), "model_path", None)
+        or getattr(provider_config, "default_model", None)
     )
+    # Never copy a local filesystem path into persisted telemetry. A generic
+    # family label is enough when no model identifier was configured.
+    if not model_id and (
+        getattr(provider_config, "model_path", None)
+        or getattr(local_config, "model_path", None)
+    ):
+        model_id = "Local GGUF"
     return {
         "estimator": _ESTIMATOR,
         "confidence": "rough_estimate",
