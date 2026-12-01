@@ -12,6 +12,7 @@ from .registry import ApplicationRegistry, get_application_registry
 from .connectors.ghidra_connector import GhidraConnector
 from .connectors.rea_connector import ReaConnector
 from .connectors.git_connector import GitConnector
+from .connectors.sandbox_connector import ContainerSandboxConnector
 
 __all__ = [
     "IntegrationSurface",
@@ -24,4 +25,5 @@ __all__ = [
     "GhidraConnector",
     "ReaConnector",
     "GitConnector",
+    "ContainerSandboxConnector",
 ]
