@@ -208,6 +208,34 @@ def test_inspect_image_requires_full_local_sha256_id(sandbox_env, monkeypatch):
     assert valid["architecture"] == "amd64"
 
 
+def test_inspect_refuses_images_with_implicit_writable_volumes(sandbox_env, monkeypatch):
+    connector = sandbox_env["connector"]
+
+    def fake(arguments, **kwargs):
+        if arguments[0] == "info":
+            return {
+                "returncode": 0, "stdout": "linux\n", "stderr": "",
+                "truncated": False, "timed_out": False,
+            }
+        if arguments[:2] == ["image", "inspect"]:
+            volume_line = (
+                IMAGE_ID
+                + "\tlinux\tamd64\t\t[]\t[]\t{""/var/lib/data"": {}}\n"
+            )
+            return {
+                "returncode": 0, "stdout": volume_line, "stderr": "",
+                "truncated": False, "timed_out": False,
+            }
+        raise AssertionError(arguments)
+
+    monkeypatch.setattr(connector, "_run_cli", fake)
+    with _with_workspace(connector, sandbox_env["root"]):
+        result = connector.execute_action("inspect_image", {"image_id": IMAGE_ID})
+
+    assert result["status"] == "failed"
+    assert "writable anonymous mounts" in result["error"]
+
+
 def test_run_requires_explicit_approval_before_container_creation(sandbox_env, monkeypatch):
     connector = sandbox_env["connector"]
     calls = []
@@ -250,6 +278,7 @@ def test_run_uses_locked_down_container_flags_and_explicit_argv(sandbox_env, mon
     assert "--pull=never" in run_args
     assert "--network=none" in run_args
     assert "--read-only" in run_args
+    assert "--no-healthcheck" in run_args
     assert "--cap-drop=ALL" in run_args
     assert "--security-opt=no-new-privileges=true" in run_args
     assert run_args[run_args.index("--pids-limit") + 1] == "128"
