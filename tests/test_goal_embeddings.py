@@ -69,10 +69,10 @@ class SemanticFakeClient:
                 continue
             payload = json.loads(value)
             title = payload["title"]
-            if title == "Lantern troubleshooting":
-                vectors.append([0.0, 1.0])  # lexical hit, poor semantic match
-            else:
+            if title == "Portable camping light":
                 vectors.append([1.0, 0.0])  # semantically related despite no shared term
+            else:
+                vectors.append([0.0, 1.0])  # unrelated or only lexical match
         return vectors
 
 
