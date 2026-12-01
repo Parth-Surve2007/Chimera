@@ -579,12 +579,31 @@ class GitConnector(BaseApplicationConnector):
                 missing = sorted(set(paths) - observed)
                 if missing:
                     return VerificationResult(
-                        "failed", verifier_id, {"expected_paths": paths, "observed_staged_paths": sorted(observed)[:64], "missing_paths": missing},
+                        "failed", verifier_id, {"expected_paths": paths, "observed_staged_paths": sorted(observed)[:32], "missing_paths": missing},
                         "One or more requested paths are not present in the Git index.",
                     )
+                worktree_matches = []
+                for path in paths:
+                    comparison = self._run_git(
+                        ["diff", "--quiet", "--", f":(literal){path}"],
+                        max_capture=1024,
+                    )
+                    if comparison["returncode"] == 1:
+                        return VerificationResult(
+                            "failed", verifier_id,
+                            {"path": path, "comparison": "worktree_differs_from_index"},
+                            "The requested path is staged, but its current worktree contents differ from the staged index.",
+                        )
+                    if comparison["returncode"] != 0:
+                        return VerificationResult(
+                            "unknown", verifier_id,
+                            {"path": path, "returncode": comparison["returncode"]},
+                            "Could not confirm that the staged index matches current worktree contents.",
+                        )
+                    worktree_matches.append(path)
                 return VerificationResult(
                     "verified", verifier_id,
-                    {"staged_paths": paths, "observed_staged_paths": sorted(observed)[:64], "comparison": "fresh_git_index_inspection"},
+                    {"staged_paths": paths, "observed_staged_paths": sorted(observed)[:32], "worktree_matches_index": worktree_matches, "comparison": "fresh_git_index_and_worktree_inspection"},
                 )
 
             if action_id == "create_branch":
@@ -628,6 +647,15 @@ class GitConnector(BaseApplicationConnector):
                     return VerificationResult(
                         "failed", verifier_id, {"commit": commit},
                         "The reported commit object cannot be found in the repository.",
+                    )
+                head = self._run_git(["rev-parse", "HEAD"], max_capture=1024)
+                if head["returncode"] != 0:
+                    return VerificationResult("unknown", verifier_id, {"commit": commit}, "Could not inspect the repository's current HEAD.")
+                current_head = head["stdout"].strip()
+                if current_head.lower() != commit.lower():
+                    return VerificationResult(
+                        "failed", verifier_id, {"reported_commit": commit, "current_head": current_head},
+                        "The reported commit exists, but it is no longer the current branch HEAD.",
                     )
                 subject = self._run_git(["show", "-s", "--format=%B", commit], max_capture=4000)
                 if subject["returncode"] != 0 or subject["truncated"]:
