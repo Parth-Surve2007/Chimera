@@ -39,7 +39,7 @@ def _normalize_spec(spec: Any) -> dict[str, Any]:
             # "required" is Chimera's property-level contract metadata, not a
             # JSON Schema keyword for an individual property.
             explicit_required = spec.get("required")
-            normalized = {key: value for key, value in spec.items() if key != "required"}
+            normalized = {key: value for key, value in spec.items() if key != "optional"}
             type_value = normalized.get("type")
             if isinstance(type_value, str):
                 normalized["type"] = _TYPE_ALIASES.get(type_value.casefold(), type_value)
@@ -57,7 +57,7 @@ def _normalize_spec(spec: Any) -> dict[str, Any]:
                     required = [
                         str(key)
                         for key, value in raw_properties.items()
-                        if not (isinstance(value, dict) and value.get("required") is False)
+                        if not (isinstance(value, dict) and value.get("optional") is True)
                     ]
                     if required:
                         normalized["required"] = required
@@ -93,7 +93,7 @@ def argument_schema(arguments: Any) -> dict[str, Any]:
         "required": [
             str(name)
             for name, spec in arguments.items()
-            if not (isinstance(spec, dict) and spec.get("required") is False)
+            if not (isinstance(spec, dict) and spec.get("optional") is True)
         ],
         "additionalProperties": False,
     }
