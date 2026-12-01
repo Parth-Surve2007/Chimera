@@ -2192,7 +2192,6 @@ class AgentRuntime:
         try:
             if connector is not None:
                 self._bind_filewatch_event_sink(connector, session_id)
-                self._bind_filewatch_event_sink(connector, session_id)
                 context_factory = getattr(connector, "execution_context", None)
                 execution_context = (
                     context_factory(session_id, workspace)
@@ -3027,6 +3026,7 @@ class AgentRuntime:
             with sqlite3.connect(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             try:
+                self._bind_filewatch_event_sink(connector, session_id)
                 context_factory = getattr(connector, "execution_context", None)
                 execution_context = (
                     context_factory(session_id, workspace)
