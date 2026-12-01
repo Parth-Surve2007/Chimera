@@ -405,6 +405,33 @@ def test_run_does_not_execute_host_shell_and_uses_explicit_local_endpoint(sandbo
     assert captured["kwargs"]["env"]["DOCKER_HOST"] == connector._endpoint
 
 
+def test_docker_cli_output_capture_is_bounded(monkeypatch, sandbox_env):
+    connector = sandbox_env["connector"]
+    captured = {}
+
+    class NoisyProcess:
+        def __init__(self, command, **kwargs):
+            captured["kwargs"] = kwargs
+            self.stdout = io.BytesIO(b"x" * 4096)
+            self.stderr = io.BytesIO(b"y" * 4096)
+        def wait(self, timeout=None):
+            return 0
+        def kill(self):
+            raise AssertionError("successful fake process should not be killed")
+
+    monkeypatch.setattr(
+        "chimera.applications.connectors.sandbox_connector.subprocess.Popen",
+        NoisyProcess,
+    )
+    result = connector._run_cli(["version"], max_capture=128)
+
+    assert result["returncode"] == 0
+    assert result["truncated"] is True
+    assert len(result["stdout"]) == 128
+    assert len(result["stderr"]) == 128
+    assert captured["kwargs"]["shell"] is False
+
+
 class SandboxProvider:
     def __init__(self):
         self.calls = 0
