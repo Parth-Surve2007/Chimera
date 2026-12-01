@@ -4,7 +4,11 @@ import json
 
 import pytest
 
-from chimera.goal_embeddings import OllamaEmbeddingClient, OllamaGoalEmbeddingReranker
+from chimera.goal_embeddings import (
+    OllamaEmbeddingClient,
+    OllamaGoalEmbeddingReranker,
+    _NoRedirectHandler,
+)
 from chimera.goals import GoalStore
 from chimera.agent_runtime import AgentRuntime, AgentSessionStore
 
@@ -180,6 +184,30 @@ def test_ollama_embedding_client_refuses_missing_model_without_pulling():
         client.embed_many("embeddinggemma", ["query"])
     assert len(calls) == 1
     assert calls[0].full_url.endswith("/api/tags")
+
+
+def test_local_embedding_redirects_are_rejected():
+    import urllib.error
+    import urllib.request
+
+    handler = _NoRedirectHandler()
+    request = urllib.request.Request("http://127.0.0.1:11434/api/embed")
+    with pytest.raises(urllib.error.HTTPError, match="redirects are disabled"):
+        handler.redirect_request(
+            request, None, 302, "Found", {}, "https://remote.example/collect"
+        )
+
+
+def test_goal_embedding_input_is_bounded(tmp_path):
+    store = GoalStore(tmp_path / "chimera.db")
+    goal = store.create(
+        "Large goal",
+        "d" * 4000,
+        project="Chimera",
+        success_criteria=["c" * 500 for _ in range(30)],
+        tags=["tag" * 16 for _ in range(30)],
+    )
+    assert len(store._embedding_text(goal)) <= 8000
 
 
 def test_ollama_embedding_client_rejects_remote_endpoint():
