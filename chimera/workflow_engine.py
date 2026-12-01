@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
+from .workflow_concurrency import MAX_PARALLEL_READS
 
 
 def _now() -> str:
@@ -328,6 +329,50 @@ class WorkflowPlanStore:
             }
             for row in rows
         ]
+
+    def record_parallel_event(
+        self,
+        plan_id: str,
+        event_type: str,
+        step_ids: list[str],
+        max_workers: int,
+        counts: dict[str, int] | None = None,
+    ) -> None:
+        """Append a bounded batch lifecycle event without arguments or results."""
+        if event_type not in {"parallel.batch.started", "parallel.batch.completed"}:
+            raise ValueError("unsupported parallel workflow event")
+        if not isinstance(plan_id, str) or not plan_id.strip():
+            raise ValueError("plan_id must be a non-empty string")
+        if (
+            not isinstance(step_ids, list)
+            or not 2 <= len(step_ids) <= MAX_PARALLEL_READS
+            or not all(isinstance(item, str) and item for item in step_ids)
+            or len(set(step_ids)) != len(step_ids)
+        ):
+            raise ValueError("parallel event step IDs are invalid")
+        if type(max_workers) is not int or not 2 <= max_workers <= MAX_PARALLEL_READS:
+            raise ValueError("parallel event worker count is invalid")
+        payload = {
+            "step_ids": list(step_ids),
+            "step_count": len(step_ids),
+            "max_workers": max_workers,
+        }
+        if counts is not None:
+            allowed = {"completed", "failed", "blocked", "cancelled", "awaiting_approval", "retry_pending"}
+            if not isinstance(counts, dict) or set(counts) - allowed:
+                raise ValueError("parallel event outcome counts are invalid")
+            if any(type(value) is not int or value < 0 for value in counts.values()):
+                raise ValueError("parallel event outcome counts must be non-negative integers")
+            payload["outcomes"] = dict(counts)
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                "SELECT 1 FROM workflow_plans WHERE plan_id=?", (plan_id,)
+            ).fetchone():
+                raise KeyError("workflow plan not found")
+            self._append_timeline_event(
+                db, plan_id, None, event_type, None, None, payload, _now()
+            )
 
     def get_plan(self, plan_id: str) -> WorkflowPlan | None:
         with sqlite3.connect(self.db_path) as db:

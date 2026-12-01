@@ -12,11 +12,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .agent_runtime import AgentRuntime, _now
 from .task_execution import TaskStore
 from .workflow_engine import WorkflowPlan, WorkflowPlanStore, CapabilitySelector, WorkflowStep, StepState
 from .workflow_planner import WorkflowPlanner
+from .workflow_concurrency import MAX_PARALLEL_READS, select_parallel_safe_batch
 from .result_verification import ResultVerifier
 from .failure_recovery import FailureRecovery
 
@@ -433,33 +435,215 @@ class AgenticWorkflowOrchestrator:
                 plan.status = "cancelled"
                 self.plan_store.save_plan(plan)
                 return "cancelled"
-            step = self._find_next_ready_step(plan)
-            if step is None:
-                states = {item.execution_state for item in plan.steps}
-                if states and states.issubset({StepState.COMPLETED}):
-                    plan.status = "completed"
-                    self.plan_store.save_plan(plan)
-                    return "completed"
-                if StepState.AWAITING_APPROVAL in states:
-                    plan.status = "awaiting_approval"
-                    self.plan_store.save_plan(plan)
-                    return "awaiting_approval"
-                if StepState.RECOVERY_REQUIRED in states:
-                    plan.status = "recovery_required"
-                    self.plan_store.save_plan(plan)
-                    return "recovery_required"
-                if StepState.FAILED in states:
-                    plan.status = "failed"
-                    self.plan_store.save_plan(plan)
-                    return "failed"
-                if StepState.CANCELLED in states:
-                    plan.status = "cancelled"
-                    self.plan_store.save_plan(plan)
-                    return "cancelled"
-                plan.status = "blocked"
+            if any(step.execution_state == StepState.AWAITING_APPROVAL for step in plan.steps):
+                plan.status = "awaiting_approval"
                 self.plan_store.save_plan(plan)
-                return "blocked"
-            self._execute_step(step, plan, session_id)
+                return "awaiting_approval"
+
+            ready_steps = self._find_ready_steps(plan)
+            if ready_steps:
+                batch = select_parallel_safe_batch(ready_steps)
+                if len(batch) >= 2:
+                    self._execute_parallel_read_batch(batch, plan, session_id)
+                else:
+                    self._execute_step(ready_steps[0], plan, session_id)
+                continue
+
+            states = {item.execution_state for item in plan.steps}
+            if states and states.issubset({StepState.COMPLETED}):
+                plan.status = "completed"
+                self.plan_store.save_plan(plan)
+                return "completed"
+            if StepState.AWAITING_APPROVAL in states:
+                plan.status = "awaiting_approval"
+                self.plan_store.save_plan(plan)
+                return "awaiting_approval"
+            if StepState.RECOVERY_REQUIRED in states:
+                plan.status = "recovery_required"
+                self.plan_store.save_plan(plan)
+                return "recovery_required"
+            if StepState.FAILED in states:
+                plan.status = "failed"
+                self.plan_store.save_plan(plan)
+                return "failed"
+            if StepState.CANCELLED in states:
+                plan.status = "cancelled"
+                self.plan_store.save_plan(plan)
+                return "cancelled"
+            plan.status = "blocked"
+            self.plan_store.save_plan(plan)
+            return "blocked"
+
+    def _find_ready_steps(self, plan: WorkflowPlan) -> list[WorkflowStep]:
+        """Mark every currently runnable step READY, preserving dependency barriers."""
+        by_id = {step.step_id: step for step in plan.steps}
+        ready: list[WorkflowStep] = []
+        changed = False
+        for step in plan.steps:
+            if step.execution_state == StepState.READY:
+                ready.append(step)
+                continue
+            if step.execution_state != StepState.PENDING:
+                continue
+            dependencies = [by_id.get(dep.step_id) for dep in step.dependencies]
+            if any(dep is None for dep in dependencies):
+                step.execution_state = StepState.BLOCKED
+                step.error = "workflow dependency references an unknown step"
+                changed = True
+                continue
+            failed = next(
+                (
+                    dep for dep in dependencies
+                    if dep.execution_state in {
+                        StepState.FAILED, StepState.BLOCKED,
+                        StepState.RECOVERY_REQUIRED, StepState.CANCELLED,
+                    }
+                ),
+                None,
+            )
+            if failed:
+                step.execution_state = StepState.BLOCKED
+                step.error = f"dependency {failed.step_id} did not complete"
+                changed = True
+                continue
+            if all(dep.execution_state == StepState.COMPLETED for dep in dependencies):
+                step.execution_state = StepState.READY
+                ready.append(step)
+                changed = True
+        if changed:
+            self.plan_store.save_plan(plan)
+        return sorted(ready, key=lambda step: step.position)
+
+    def _execute_parallel_read_batch(
+        self,
+        batch: list[WorkflowStep],
+        plan: WorkflowPlan,
+        session_id: str,
+    ) -> None:
+        """Run only independent, allowlisted workspace reads in a bounded pool."""
+        if len(batch) < 2 or len(batch) > MAX_PARALLEL_READS:
+            raise ValueError("parallel workflow batch size is outside the supported bound")
+        # Recheck policy at the dispatch boundary. The selector is not an
+        # authorization mechanism and callers cannot bypass this validation.
+        if batch != select_parallel_safe_batch(batch):
+            raise ValueError("parallel workflow batch failed the read-only safety policy")
+
+        prepared = []
+        for step in batch:
+            arguments = self._resolve_arguments(step, plan)
+            tool_id = self._tool_id(step)
+            invocation_id = f"wf:{plan.plan_id}:{step.step_id}:{uuid.uuid4().hex}"
+            prepared.append({
+                "step": step,
+                "arguments": arguments,
+                "tool_id": tool_id,
+                "invocation_id": invocation_id,
+            })
+
+        # Persist every invocation boundary before submitting any worker. If the
+        # process dies mid-batch, existing recovery reconciliation will inspect
+        # each invocation independently and never replay an uncertain action.
+        for item in prepared:
+            step = item["step"]
+            step.invocation_id = item["invocation_id"]
+            step.execution_state = StepState.RUNNING
+            step.started_at = datetime.now(timezone.utc).isoformat()
+        self.plan_store.save_plan(plan)
+        max_workers = min(MAX_PARALLEL_READS, len(prepared))
+        step_ids = [item["step"].step_id for item in prepared]
+        self.plan_store.record_parallel_event(
+            plan.plan_id, "parallel.batch.started", step_ids, max_workers
+        )
+
+        outcomes = {
+            "completed": 0,
+            "failed": 0,
+            "blocked": 0,
+            "cancelled": 0,
+            "awaiting_approval": 0,
+            "retry_pending": 0,
+        }
+
+        def invoke(item: dict[str, Any]) -> dict[str, Any]:
+            return self.agent_runtime.execute_workflow_tool(
+                session_id,
+                item["tool_id"],
+                item["arguments"],
+                plan_id=plan.plan_id,
+                invocation_id=item["invocation_id"],
+                approved=False,
+            )
+
+        with ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="chimera-workflow-read",
+        ) as executor:
+            futures = {executor.submit(invoke, item): item for item in prepared}
+            for future in as_completed(futures):
+                item = futures[future]
+                step = item["step"]
+                try:
+                    result = future.result()
+                    result_status = result.get("status") if isinstance(result, dict) else None
+                    if result_status == "awaiting_approval":
+                        step.execution_state = StepState.AWAITING_APPROVAL
+                        step.result_data = {
+                            "tool": item["tool_id"],
+                            "arguments": item["arguments"],
+                            "invocation_id": item["invocation_id"],
+                        }
+                        outcomes["awaiting_approval"] += 1
+                        continue
+                    if result_status == "blocked":
+                        step.execution_state = StepState.BLOCKED
+                        step.error = (
+                            result.get("error") if isinstance(result, dict) else None
+                        ) or "read-only workflow operation was blocked by policy"
+                        outcomes["blocked"] += 1
+                        continue
+                    if result_status != "completed":
+                        raise RuntimeError(
+                            (result.get("error") if isinstance(result, dict) else None)
+                            or f"tool returned {result_status}"
+                        )
+                    verification = self.verifier.verify(
+                        step.capability, step.tool or "", result, step.expected_output
+                    )
+                    if verification.status == "failed":
+                        raise RuntimeError(
+                            verification.reason or "result verification failed"
+                        )
+                    step.execution_state = StepState.COMPLETED
+                    step.result_data = result
+                    step.verification_status = verification.status
+                    step.completed_at = datetime.now(timezone.utc).isoformat()
+                    outcomes["completed"] += 1
+                except InterruptedError as exc:
+                    step.execution_state = StepState.CANCELLED
+                    step.error = str(exc)
+                    outcomes["cancelled"] += 1
+                except Exception as exc:
+                    failure = self.recovery.analyze_failure(
+                        step.capability, step.tool or "", str(exc), step.retry_count
+                    )
+                    if failure.can_retry and step.retry_count < failure.max_retries:
+                        step.retry_count += 1
+                        step.execution_state = StepState.PENDING
+                        step.error = str(exc)
+                        outcomes["retry_pending"] += 1
+                    else:
+                        step.execution_state = StepState.FAILED
+                        step.error = str(exc)
+                        outcomes["failed"] += 1
+
+        self.plan_store.save_plan(plan)
+        self.plan_store.record_parallel_event(
+            plan.plan_id,
+            "parallel.batch.completed",
+            step_ids,
+            max_workers,
+            counts=outcomes,
+        )
 
     def _find_next_ready_step(self, plan: WorkflowPlan) -> WorkflowStep | None:
         by_id = {step.step_id: step for step in plan.steps}
