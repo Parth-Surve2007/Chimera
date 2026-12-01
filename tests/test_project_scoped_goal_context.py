@@ -125,7 +125,7 @@ def test_local_model_gets_only_relevant_goals_from_its_workspace(tmp_path):
     )
 
     context = _system_context(runtime._messages_with_goal_context(session_id))
-    assert "Relevant private local goal context" in context
+    assert "Relevant private local read-only context" in context
     assert relevant.title in context
     assert "Prepare a different project" not in context
     assert "Redesign the Chimera icon" not in context
