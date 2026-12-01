@@ -23,7 +23,7 @@ from chimera.providers.tool_schemas import openai_tool
 IMAGE_ID = "sha256:" + "a" * 64
 IMAGE_LINE = (
     IMAGE_ID
-    + "\tlinux\tamd64\t65532:65532\t[\"python\"]\t[\"-V\"]\n"
+    + "\tlinux\tamd64\t65532:65532\t[\"python\"]\t[\"-V\"]\tnull\n"
 )
 
 
@@ -220,7 +220,7 @@ def test_inspect_refuses_images_with_implicit_writable_volumes(sandbox_env, monk
         if arguments[:2] == ["image", "inspect"]:
             volume_line = (
                 IMAGE_ID
-                + "\tlinux\tamd64\t\t[]\t[]\t{""/var/lib/data"": {}}\n"
+                + '\tlinux\tamd64\t\t[]\t[]\t{"/var/lib/data": {}}\n'
             )
             return {
                 "returncode": 0, "stdout": volume_line, "stderr": "",
