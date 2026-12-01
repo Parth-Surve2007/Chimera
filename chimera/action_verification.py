@@ -321,6 +321,7 @@ class ActionVerifier:
         content = arguments.get("content")
         if not isinstance(title, str) or not isinstance(content, str):
             return self._unknown(verifier_id, "The requested title or document content was unavailable.")
+        title = title.strip()
         expected_paragraphs = [title]
         normalized = content.replace("\r\n", "\n").replace("\r", "\n")
         for block in normalized.split("\n\n"):
@@ -382,7 +383,7 @@ class ActionVerifier:
         if not isinstance(title, str) or not isinstance(content, str):
             return self._unknown(verifier_id, "The requested PDF title or content was unavailable.")
         normalize = lambda value: " ".join(str(value or "").split())
-        expected = normalize(title + "\n" + content)
+        expected = normalize(title.strip() + "\n" + content)
         observed = normalize(extracted)
         if observed != expected:
             return self._failed(
