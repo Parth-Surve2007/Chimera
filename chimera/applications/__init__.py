@@ -11,6 +11,7 @@ from .base import BaseApplicationConnector
 from .registry import ApplicationRegistry, get_application_registry
 from .connectors.ghidra_connector import GhidraConnector
 from .connectors.rea_connector import ReaConnector
+from .connectors.git_connector import GitConnector
 
 __all__ = [
     "IntegrationSurface",
@@ -22,4 +23,5 @@ __all__ = [
     "get_application_registry",
     "GhidraConnector",
     "ReaConnector",
+    "GitConnector",
 ]

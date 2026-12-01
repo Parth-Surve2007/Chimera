@@ -60,8 +60,10 @@ def get_application_registry() -> ApplicationRegistry:
         from .connectors.rea_connector import ReaConnector
         from .connectors.blender_connector import BlenderConnector
         from .connectors.browser_connector import BrowserConnector
+        from .connectors.git_connector import GitConnector
         _GLOBAL_APP_REGISTRY.register(GhidraConnector())
         _GLOBAL_APP_REGISTRY.register(ReaConnector())
         _GLOBAL_APP_REGISTRY.register(BlenderConnector())
         _GLOBAL_APP_REGISTRY.register(BrowserConnector())
+        _GLOBAL_APP_REGISTRY.register(GitConnector())
     return _GLOBAL_APP_REGISTRY

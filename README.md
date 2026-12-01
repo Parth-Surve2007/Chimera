@@ -152,6 +152,20 @@ Chimera's default agent path is **open-weight and local**. Hosted API profiles r
 
 A visible or installed application is not automatically authorized. Desktop control remains tied to a verified process and the operator's decision.
 
+### Local Git workspace integration
+
+Chimera includes a dedicated Git connector for the repository at the exact selected workspace root:
+
+- Inspect branch/status, working-tree changes, staged and unstaged diffs, recent local commits and local branches.
+- Stage up to 32 existing, explicitly named workspace-relative files per approval; directories and deletions are refused.
+- Create and switch to a local branch, or commit only changes that are already staged.
+- Keep every mutation behind a separate Build Mode operator approval.
+- Use fixed Git argument vectors with no shell command construction; repository-root mismatches, path escapes and active clean filters are refused.
+- Disable repository hooks and signing for connector-created commits and local branch switches.
+- Expose no push, publish, remote credential, fetch or pull operation.
+
+The connector does not replace the general terminal. It provides a narrower, auditable surface for common version-control work and is scoped to the selected workspace repository root.
+
 ### Browser automation
 
 The browser connector uses an isolated Chromium session through Playwright rather than reusing the operator's everyday browser profile.
