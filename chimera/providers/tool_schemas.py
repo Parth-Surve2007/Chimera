@@ -36,7 +36,9 @@ def _normalize_spec(spec: Any) -> dict[str, Any]:
         return {"type": "array", "items": _normalize_spec(item_spec)}
     if isinstance(spec, dict):
         if "type" in spec:
-            normalized = dict(spec)
+            # "required" is Chimera's property-level contract metadata, not a
+            # JSON Schema keyword for an individual property.
+            normalized = {key: value for key, value in spec.items() if key != "required"}
             type_value = normalized.get("type")
             if isinstance(type_value, str):
                 normalized["type"] = _TYPE_ALIASES.get(type_value.casefold(), type_value)
