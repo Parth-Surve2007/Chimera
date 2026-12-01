@@ -54,8 +54,9 @@ def test_context_budget_thresholds_warning_critical_and_exceeds():
     assert report_for("x" * 4000)["status"] == "exceeds"
 
 
-def test_context_budget_unknown_limit_does_not_invent_a_window():
-    provider = SimpleNamespace(config=SimpleNamespace(model_path="local.gguf"))
+def test_context_budget_unknown_limit_does_not_invent_a_window_or_log_model_path():
+    private_path = r"C:\Users\Private\Models\fixture.gguf"
+    provider = SimpleNamespace(config=SimpleNamespace(model_path=private_path))
     report = estimate_context_budget(
         [AgentMessage("m", "s", "user", "Hello", "now")],
         {"tools": []},
@@ -67,6 +68,8 @@ def test_context_budget_unknown_limit_does_not_invent_a_window():
     assert report["available_input_tokens"] is None
     assert report["utilization_percent"] is None
     assert report["estimated_prompt_tokens"] > 0
+    assert report["model"] == "Local GGUF"
+    assert private_path not in str(report)
 
 
 def test_context_budget_reads_legacy_local_model_settings():
