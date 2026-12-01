@@ -99,15 +99,6 @@ def test_dependencies_and_evidence_gate_plan_completion(tmp_path):
     assert store.can_complete(task_id) is False
 
     store.update_plan_step(task_id, "summarize", "in_progress")
-    with pytest.raises(ValueError, match="not a successful completed tool execution"):
-        store.update_plan_step(
-            task_id,
-            "summarize",
-            "completed",
-            evidence_step_ids=[evidence_id],
-            note="The final report was created and independently inspected successfully.",
-        )
-
     report_evidence = _completed_evidence(store, task_id, "workspace.create_artifact")
     store.update_plan_step(
         task_id,
@@ -170,7 +161,12 @@ def test_completed_plan_steps_are_immutable_and_preserved_across_replanning(tmp_
     with pytest.raises(ValueError, match="cannot change settled step inspect"):
         store.write_plan(task_id, changed)
 
-    removed = [_steps()[1]]
+    removed = [{
+        "key": "replacement",
+        "description": "Replace the remaining unfinished work",
+        "allowed_tools": ["workspace.list_files"],
+        "depends_on": [],
+    }]
     with pytest.raises(ValueError, match="cannot discard settled step inspect"):
         store.write_plan(task_id, removed)
 
@@ -325,7 +321,9 @@ def test_agent_runtime_uses_plan_gate_and_requires_evidence_before_final_message
         event.event_type == "tool.plan.blocked"
         for event in store.events(session_id)
     )
-    task_id = runtime._tasks[session_id]
+    task = runtime.task_store.latest_for_session(session_id)
+    assert task is not None
+    task_id = task.task_id
     plan = runtime.task_store.read_plan(task_id)["plan"]
     assert plan["steps"][0]["status"] == "completed"
     assert plan["steps"][0]["evidence_step_ids"]
@@ -442,3 +440,30 @@ def test_approval_revalidates_plan_before_protected_action_execution(tmp_path):
         event.event_type == "tool.plan.approval_blocked"
         for event in store.events(session_id)
     )
+
+
+def test_plan_completion_rejects_pending_tool_evidence(tmp_path):
+    store = OutcomeTaskStore(tmp_path / "tasks.db")
+    task_id = _create_task(store, tmp_path)
+    store.write_plan(task_id, [{
+        "key": "create",
+        "description": "Create the requested report",
+        "allowed_tools": ["workspace.create_artifact"],
+        "depends_on": [],
+    }])
+    store.update_plan_step(task_id, "create", "in_progress")
+    pending_id = store.add_step(
+        task_id,
+        "Prepare report artifact",
+        "workspace.create_artifact",
+        {"name": "report.md"},
+    )
+
+    with pytest.raises(ValueError, match="not a successful completed tool execution"):
+        store.update_plan_step(
+            task_id,
+            "create",
+            "completed",
+            evidence_step_ids=[pending_id],
+            note="The report artifact was created and independently inspected.",
+        )
