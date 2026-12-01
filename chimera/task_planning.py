@@ -59,6 +59,18 @@ class OutcomeTaskStore(TaskStore):
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_task_plan_steps_plan
                     ON agent_task_plan_steps(plan_id, position);
+                CREATE TABLE IF NOT EXISTS agent_task_verifications (
+                    verification_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    execution_step_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    verifier_id TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    reason TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_task_verifications_step
+                    ON agent_task_verifications(task_id, execution_step_id, created_at);
                 """
             )
 
@@ -281,15 +293,16 @@ class OutcomeTaskStore(TaskStore):
             if item["status"] in {"pending", "blocked"}
             and all(by_key[dep]["status"] in {"completed", "skipped"} for dep in item["depends_on"])
         ]
-        evidence = [
-            {
+        evidence = []
+        for item in self.steps(task_id)[-30:]:
+            verification = self.verification_for_step(task_id, item["step_id"])
+            evidence.append({
                 "step_id": item["step_id"],
                 "tool": item["tool"],
                 "status": item["status"],
                 "description": item["description"],
-            }
-            for item in self.steps(task_id)[-30:]
-        ]
+                "verification": verification,
+            })
         return {
             "task_id": task_id,
             "plan": {
@@ -412,6 +425,18 @@ class OutcomeTaskStore(TaskStore):
                         raise ValueError(
                             f"evidence tool {evidence['tool']} is not allowed for plan step {step_key}"
                         )
+                    verification = db.execute(
+                        "SELECT status,verifier_id FROM agent_task_verifications "
+                        "WHERE task_id=? AND execution_step_id=? "
+                        "ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                        (task_id, evidence_id),
+                    ).fetchone()
+                    verification_status = verification[0] if verification else "missing"
+                    if verification_status != "verified":
+                        raise ValueError(
+                            f"evidence step {evidence_id} lacks independent verification "
+                            f"(latest status: {verification_status})"
+                        )
             now = _now()
             db.execute(
                 "UPDATE agent_task_plan_steps SET status=?,evidence_step_ids=?,note=?,updated_at=? "
@@ -433,6 +458,89 @@ class OutcomeTaskStore(TaskStore):
                 "note": note.strip()[:800],
             })
         return self.read_plan(task_id)
+
+    def record_verification(
+        self,
+        task_id: str,
+        execution_step_id: str,
+        verification: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Append a verifier outcome bound to one completed execution from this task."""
+        if not isinstance(execution_step_id, str) or not execution_step_id.strip():
+            raise ValueError("execution_step_id must be a non-empty string")
+        if not isinstance(verification, dict):
+            raise ValueError("verification must be an object")
+        status = verification.get("status")
+        verifier_id = verification.get("verifier_id")
+        evidence = verification.get("evidence", {})
+        reason = verification.get("reason")
+        if status not in {"verified", "failed", "unknown"}:
+            raise ValueError("verification status must be verified, failed, or unknown")
+        if not isinstance(verifier_id, str) or not verifier_id.strip() or len(verifier_id) > 180:
+            raise ValueError("verification verifier_id must be non-empty text of at most 180 characters")
+        if not isinstance(evidence, dict):
+            raise ValueError("verification evidence must be an object")
+        encoded_evidence = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded_evidence) > 16000:
+            raise ValueError("verification evidence exceeds the 16 KB limit")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 1000):
+            raise ValueError("verification reason must be text of at most 1000 characters")
+        if self.get(task_id) is None:
+            raise KeyError("task not found")
+
+        verification_id = uuid.uuid4().hex
+        created_at = _now()
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            step = db.execute(
+                "SELECT tool,status FROM agent_task_steps WHERE task_id=? AND step_id=?",
+                (task_id, execution_step_id),
+            ).fetchone()
+            if step is None:
+                raise ValueError("verification step does not belong to this task")
+            if step[1] != "completed":
+                raise ValueError("verification can only be attached to a completed tool execution")
+            if str(step[0] or "").startswith("agent."):
+                raise ValueError("internal agent bookkeeping is not an action-verification target")
+            db.execute(
+                "INSERT INTO agent_task_verifications VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    verification_id, task_id, execution_step_id, status, verifier_id,
+                    encoded_evidence, reason, created_at,
+                ),
+            )
+            self._event(db, task_id, "task.step.verification", {
+                "verification_id": verification_id,
+                "execution_step_id": execution_step_id,
+                "status": status,
+                "verifier_id": verifier_id,
+                "reason": (reason or "")[:1000],
+            })
+        return self.verification_for_step(task_id, execution_step_id) or {}
+
+    def verification_for_step(self, task_id: str, execution_step_id: str) -> dict[str, Any] | None:
+        """Return the latest append-only verification result for one task step."""
+        with sqlite3.connect(self.db_path) as db:
+            row = db.execute(
+                "SELECT verification_id,status,verifier_id,evidence,reason,created_at "
+                "FROM agent_task_verifications WHERE task_id=? AND execution_step_id=? "
+                "ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                (task_id, execution_step_id),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            evidence = json.loads(row[3])
+        except (TypeError, json.JSONDecodeError):
+            evidence = {}
+        return {
+            "verification_id": row[0],
+            "status": row[1],
+            "verifier_id": row[2],
+            "evidence": evidence if isinstance(evidence, dict) else {},
+            "reason": row[4],
+            "created_at": row[5],
+        }
 
     def plan_blockers(self, task_id: str) -> list[dict[str, Any]]:
         context = self.read_plan(task_id)
@@ -480,4 +588,21 @@ class OutcomeTaskStore(TaskStore):
                     (runtime_event_id, task_id),
                 )
             return
-        return super().apply_runtime_event(task_id, runtime_event_id, event_type, payload)
+        with sqlite3.connect(self.db_path) as db:
+            if db.execute(
+                "SELECT 1 FROM agent_task_processed_events WHERE runtime_event_id=?",
+                (runtime_event_id,),
+            ).fetchone():
+                return
+        super().apply_runtime_event(task_id, runtime_event_id, event_type, payload)
+        verification = payload.get("verification")
+        invocation_id = payload.get("invocation_id")
+        if event_type == "tool.completed" and isinstance(verification, dict) and invocation_id:
+            with sqlite3.connect(self.db_path) as db:
+                row = db.execute(
+                    "SELECT step_id,status,tool FROM agent_task_steps "
+                    "WHERE task_id=? AND invocation_id=? ORDER BY position DESC LIMIT 1",
+                    (task_id, invocation_id),
+                ).fetchone()
+            if row and row[1] == "completed" and row[2] == payload.get("tool"):
+                self.record_verification(task_id, row[0], verification)
