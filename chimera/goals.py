@@ -472,7 +472,12 @@ class GoalStore:
     @staticmethod
     def _validate_embedding_model(model_name: str) -> str:
         value = _required_text(model_name, "embedding_model", 160)
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", value):
+        if (
+            "://" in value
+            or value.startswith("/")
+            or value.endswith("/")
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", value)
+        ):
             raise ValueError("embedding model must be a valid local Ollama model name")
         return value
 
