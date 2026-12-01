@@ -125,7 +125,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Operator-owned goal and ambition ledger: local SQLite storage, active/paused/completed/archived states, priorities, success criteria and evidence references
 - [x] Distinguish long-term goals, project milestones and individual task runs; completion requires operator-supplied evidence and is never inferred from an assistant message or task state
 - [x] Attach bounded active/paused goal summaries to local model reasoning as ephemeral read-only context; do not send persistent goals to hosted providers by default
-- [ ] Add semantic, project-scoped goal retrieval and operator-controlled context sharing for hosted models
+- [x] Add project-scoped offline goal relevance retrieval and operator-controlled hosted context sharing (per conversation, disabled by default; only bounded matching summaries are shared)
 - [x] Dependency-aware plan visualization in UI (task graph, prerequisites, approvals, and evidence)
 - [x] Dynamic capability routing that exposes only the smallest relevant tool set to compact local models
 - [x] Parallel task execution with safety barriers
@@ -134,6 +134,17 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Skill lifecycle: versioned proposals, isolated regression tests, explicit promotion and rollback before reusable execution
 
 ---
+
+### Phase 5.4.2 — Project-Scoped Goal Context and Hosted Privacy
+
+- [x] Rank active and paused goals against the current request using explainable, offline weighted term and phrase relevance across titles, tags, success criteria and descriptions.
+- [x] Restrict retrieval to the selected workspace's exact project label; unscoped conversations retrieve only explicitly global goals.
+- [x] Keep hosted-model goal sharing disabled by default and persist an explicit opt-in per conversation.
+- [x] Share only up to three bounded goal summaries after opt-in; never attach workspace paths, files, evidence references, task state, tool history or transcript through this setting.
+- [x] Record sharing changes as metadata-only runtime events.
+- [ ] Optional local embedding reranker when an operator-configured local embedding model is available; no automatic model downloads or hosted embedding calls.
+
+**Retrieval boundary:** the current ranker is deterministic and fully offline. It is an explainable relevance foundation, not a claim of neural-embedding semantic search.
 
 ### Phase 5.4.1 — Small-Model Agent Harness
 
