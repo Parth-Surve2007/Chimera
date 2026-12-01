@@ -417,3 +417,191 @@ class WorkspaceFileWatcher:
 
 
 __all__ = ["WorkspaceFileWatcher"]
+
+
+import atexit
+
+from ..base import BaseApplicationConnector
+from ..manifest import (
+    ActionRiskLevel,
+    ApplicationAction,
+    ApplicationManifest,
+    IntegrationSurface,
+)
+
+
+class FileWatcherConnector(BaseApplicationConnector):
+    """Expose workspace watch lifecycle and queued changes as governed app tools."""
+
+    def __init__(self):
+        self.watcher = WorkspaceFileWatcher()
+        actions = [
+            ApplicationAction(
+                action_id="start",
+                display_name="Watch Workspace Files",
+                description=(
+                    "Start a background, metadata-only polling watcher for the exact selected workspace. "
+                    "It reports debounced created, modified and deleted paths without reading file contents. "
+                    "Requires Build Mode operator approval."
+                ),
+                risk_level=ActionRiskLevel.LEVEL_3_PROTECTED,
+                permission="filewatch.manage",
+                arguments_schema={
+                    "interval_seconds": {
+                        "type": "integer",
+                        "minimum": _MIN_INTERVAL_SECONDS,
+                        "maximum": _MAX_INTERVAL_SECONDS,
+                        "optional": True,
+                        "default": _DEFAULT_INTERVAL_SECONDS,
+                    }
+                },
+                expected_side_effects=["Starts a bounded background metadata watcher for the selected workspace"],
+                reversibility="reversible",
+                requires_approval=True,
+            ),
+            ApplicationAction(
+                action_id="poll",
+                display_name="Read Workspace Change Events",
+                description=(
+                    "Read queued metadata-only workspace changes for an owned watch. "
+                    "Use returned relative paths with workspace.read_text or workspace.inspect_file for analysis."
+                ),
+                risk_level=ActionRiskLevel.LEVEL_0_OBSERVE,
+                permission="filewatch.read",
+                arguments_schema={
+                    "watch_id": "string",
+                    "after_sequence": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "optional": True,
+                        "default": 0,
+                    },
+                    "max_events": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_POLL_EVENTS,
+                        "optional": True,
+                        "default": _MAX_POLL_EVENTS,
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": _MAX_WAIT_SECONDS,
+                        "optional": True,
+                        "default": _DEFAULT_WAIT_SECONDS,
+                    },
+                },
+            ),
+            ApplicationAction(
+                action_id="status",
+                display_name="Workspace Watch Status",
+                description="Inspect an owned workspace watch without changing its state.",
+                risk_level=ActionRiskLevel.LEVEL_0_OBSERVE,
+                permission="filewatch.read",
+                arguments_schema={"watch_id": "string"},
+            ),
+            ApplicationAction(
+                action_id="stop",
+                display_name="Stop Workspace Watch",
+                description="Stop a background metadata-only watch owned by the active conversation. Requires approval.",
+                risk_level=ActionRiskLevel.LEVEL_3_PROTECTED,
+                permission="filewatch.manage",
+                arguments_schema={"watch_id": "string"},
+                expected_side_effects=["Stops the background watcher thread"],
+                reversibility="reversible",
+                requires_approval=True,
+            ),
+        ]
+        manifest = ApplicationManifest(
+            application_id="filewatch",
+            display_name="Workspace File Watcher",
+            vendor="Chimera",
+            connector_version="1.0.0",
+            supported_surfaces=[IntegrationSurface.LOCAL_SERVICE],
+            actions=actions,
+            known_limitations=[
+                "Polling uses metadata snapshots and may not observe changes that occur and disappear between scans.",
+                "Only the exact selected workspace is watched; symlinks and Windows reparse points are not traversed.",
+                "Common dependency, VCS, cache and build directories are excluded.",
+                "No file contents are read by the watcher; the agent must use separately governed workspace read tools for analysis.",
+                "Change notifications are queued for the agent to inspect; the watcher does not autonomously invoke a model.",
+                "The event queue and active watches are in-memory and are cleared when Chimera exits.",
+            ],
+            preconditions=[
+                "A valid workspace must be selected",
+                "Build Mode and explicit approval are required to start or stop a watcher",
+            ],
+        )
+        super().__init__(manifest)
+        self.manifest.is_installed = True
+        atexit.register(self.close_all)
+
+    @contextmanager
+    def execution_context(self, session_id: str, workspace: Path | None) -> Iterator[None]:
+        with self.watcher.execution_context(session_id, workspace):
+            yield
+
+    def discover(self) -> ApplicationManifest:
+        self.manifest.is_installed = True
+        self.manifest.metadata["watcher_backend"] = "stdlib_polling"
+        self.manifest.metadata["content_access"] = "metadata_only"
+        self.manifest.metadata["active_watches"] = sum(
+            1 for item in self.watcher._records.values() if not item.stopped
+        )
+        return self.manifest
+
+    def execute_action(
+        self,
+        action_id: str,
+        arguments: dict[str, Any],
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            return {"status": "failed", "error": "file watcher arguments must be an object"}
+        try:
+            if action_id == "start":
+                interval = arguments.get("interval_seconds", _DEFAULT_INTERVAL_SECONDS)
+                if type(interval) is not int or not _MIN_INTERVAL_SECONDS <= interval <= _MAX_INTERVAL_SECONDS:
+                    raise ValueError(
+                        f"interval_seconds must be an integer from {_MIN_INTERVAL_SECONDS} to {_MAX_INTERVAL_SECONDS}"
+                    )
+                owner, root = self.watcher._scope()
+                if not approved:
+                    return {
+                        "status": "awaiting_approval",
+                        "permission": "filewatch.manage",
+                        "workspace": str(root),
+                        "interval_seconds": interval,
+                        "event_content": "metadata only",
+                        "automatic_model_calls": False,
+                    }
+                return self.watcher.start(interval)
+            if action_id == "poll":
+                return self.watcher.poll(
+                    arguments.get("watch_id"),
+                    after_sequence=arguments.get("after_sequence", 0),
+                    max_events=arguments.get("max_events", _MAX_POLL_EVENTS),
+                    wait_seconds=arguments.get("wait_seconds", _DEFAULT_WAIT_SECONDS),
+                )
+            if action_id == "status":
+                return self.watcher.status(arguments.get("watch_id"))
+            if action_id == "stop":
+                owner, root = self.watcher._scope()
+                record = self.watcher._owned(arguments.get("watch_id"), owner, root)
+                if not approved:
+                    return {
+                        "status": "awaiting_approval",
+                        "permission": "filewatch.manage",
+                        "watch_id": record.watch_id,
+                        "workspace": str(root),
+                    }
+                return self.watcher.stop(record.watch_id)
+            return {"status": "failed", "error": f"unknown file watcher action: {action_id}"}
+        except Exception as exc:
+            return {"status": "failed", "error": str(exc)}
+
+    def close_all(self) -> None:
+        self.watcher.close_all()
+
+
+__all__.append("FileWatcherConnector")
