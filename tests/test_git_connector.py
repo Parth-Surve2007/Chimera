@@ -91,6 +91,9 @@ def test_discovery_and_catalog_expose_read_and_approval_gated_actions(repository
         "minItems": 1,
         "maxItems": 32,
     }
+    assert provider_tool["function"]["parameters"]["required"] == ["paths"]
+    assert "staged" not in openai_tool(catalog["application.git.diff"])["function"]["parameters"]["required"]
+    assert "limit" not in openai_tool(catalog["application.git.recent_commits"])["function"]["parameters"]["required"]
 
 
 def test_optional_property_metadata_is_not_leaked_into_provider_schema(repository):
