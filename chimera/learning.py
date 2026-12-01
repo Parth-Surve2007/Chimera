@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from .skill_validation import skill_content_sha256
 
 
 def _now() -> str:
@@ -55,6 +56,9 @@ class ProposedSkill:
     locked: bool = False
     pinned: bool = False
     updated_at: str = field(default_factory=_now)
+    validation_status: str = "not_run"
+    validation_report: dict[str, Any] = field(default_factory=dict)
+    validated_content_hash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -155,7 +159,7 @@ class SkillStore:
         return records[-limit:]
 
     def save(self, skill: ProposedSkill) -> None:
-        """Create a proposal or revise an existing skill while preserving governance."""
+        """Create a proposal or revise a skill while invalidating stale checks."""
         data = skill.to_dict()
         with self._lock:
             skills = self._read_unlocked()
@@ -183,6 +187,16 @@ class SkillStore:
                 ):
                     if key in previous:
                         data[key] = previous[key]
+                previous_hash = skill_content_sha256(previous)
+                updated_hash = skill_content_sha256(data)
+                if previous_hash == updated_hash:
+                    for key in ("validation_status", "validation_report", "validated_content_hash"):
+                        if key in previous:
+                            data[key] = previous[key]
+                else:
+                    data["validation_status"] = "not_run"
+                    data["validation_report"] = {}
+                    data["validated_content_hash"] = None
             data["updated_at"] = _now()
             updated = [item for item in skills if item.get("skill_id") != skill.skill_id]
             updated.append(data)
@@ -208,8 +222,62 @@ class SkillStore:
             self._history("evidence", skill_id, before, target)
             return True
 
+    def record_validation(self, skill_id: str, report: dict[str, Any]) -> bool:
+        """Persist a static validation report bound to the current skill content."""
+        if not isinstance(report, dict) or report.get("status") not in {"passed", "failed"}:
+            raise ValueError("validation report must have passed or failed status")
+        with self._lock:
+            skills = self._read_unlocked()
+            target = next((item for item in skills if item.get("skill_id") == skill_id), None)
+            if target is None or target.get("status") != "proposed":
+                return False
+            before = dict(target)
+            current_hash = skill_content_sha256(target)
+            if report.get("content_sha256") != current_hash:
+                raise ValueError("validation report does not match the current skill content")
+            # Store only the bounded regression report, not tool inputs or trace data.
+            safe_report = {
+                "schema_version": report.get("schema_version", 1),
+                "status": report["status"],
+                "checked_at": str(report.get("checked_at") or _now())[:64],
+                "content_sha256": current_hash,
+                "checks": [
+                    {
+                        "id": str(item.get("id") or "")[:100],
+                        "status": str(item.get("status") or "")[:16],
+                        "message": str(item.get("message") or "")[:240],
+                    }
+                    for item in report.get("checks", [])[:100]
+                    if isinstance(item, dict)
+                ],
+                "passed_checks": int(report.get("passed_checks", 0)),
+                "failed_checks": int(report.get("failed_checks", 0)),
+                "step_count": int(report.get("step_count", 0)),
+                "registered_tool_count": int(report.get("registered_tool_count", 0)),
+                "execution_performed": False,
+                "tool_invocations": 0,
+            }
+            target["validation_status"] = report["status"]
+            target["validation_report"] = safe_report
+            target["validated_content_hash"] = current_hash if report["status"] == "passed" else None
+            target["revision"] = int(target.get("revision", 1)) + 1
+            target["updated_at"] = _now()
+            self._write_unlocked(skills)
+            self._history("validation:" + report["status"], skill_id, before, target)
+            return True
+
     def approve(self, skill_id: str) -> bool:
-        return self._set_status(skill_id, "approved", expected="proposed")
+        """Promote only a proposal whose exact content passed regression checks."""
+        with self._lock:
+            skills = self._read_unlocked()
+            target = next((item for item in skills if item.get("skill_id") == skill_id), None)
+            if not target or target.get("status") != "proposed":
+                return False
+            if target.get("validation_status") != "passed":
+                raise PermissionError("skill must pass regression checks before promotion")
+            if target.get("validated_content_hash") != skill_content_sha256(target):
+                raise PermissionError("skill content changed after validation; rerun regression checks")
+            return self._set_status(skill_id, "approved", expected="proposed")
 
     def reject(self, skill_id: str) -> bool:
         return self._set_status(skill_id, "rejected", expected="proposed")
@@ -320,6 +388,9 @@ class SkillStore:
             ):
                 if key in snapshot:
                     current[key] = snapshot[key]
+            current["validation_status"] = "not_run"
+            current["validation_report"] = {}
+            current["validated_content_hash"] = None
             current["revision"] = int(before.get("revision", 1)) + 1
             current["updated_at"] = _now()
             self._write_unlocked(skills)
