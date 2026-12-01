@@ -108,7 +108,7 @@ for _line in _protocol_in:
         "stderr": _clip(_stderr.getvalue(), 8000),
         "error": _clip(_error, 8000) if _error else None,
     }
-    _protocol_out.write(json.dumps(_response, ensure_ascii=False) + "\n")
+    _protocol_out.write(json.dumps(_response, ensure_ascii=True) + "\n")
     _protocol_out.flush()
 '''
 
@@ -661,7 +661,12 @@ class PythonNodeReplConnector(BaseApplicationConnector):
             record.last_used_at = time.monotonic()
             try:
                 payload = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
-                record.process.stdin.write(payload)
+                pending = memoryview(payload)
+                while pending:
+                    written = record.process.stdin.write(pending)
+                    if not written:
+                        raise BrokenPipeError("REPL stdin closed before the complete cell was delivered")
+                    pending = pending[written:]
                 record.process.stdin.flush()
             except (OSError, ValueError, BrokenPipeError) as exc:
                 self._terminate_record(record)
