@@ -14,6 +14,7 @@ from .connectors.rea_connector import ReaConnector
 from .connectors.git_connector import GitConnector
 from .connectors.sandbox_connector import ContainerSandboxConnector
 from .connectors.repl_connector import PythonNodeReplConnector
+from .connectors.filewatch_connector import FileWatcherConnector
 
 __all__ = [
     "IntegrationSurface",
@@ -28,4 +29,5 @@ __all__ = [
     "GitConnector",
     "ContainerSandboxConnector",
     "PythonNodeReplConnector",
+    "FileWatcherConnector",
 ]

@@ -58,6 +58,7 @@ _APPLICATION_HINTS: dict[str, tuple[str, ...]] = {
     "blender": ("blender", "3d scene", "3d model", "mesh", "render a scene"),
     "git": ("git", "commit", "stage", "staging", "branch", "branches", "working tree", "repository status", "git diff"),
     "sandbox": ("container sandbox", "docker image", "container image", "sandboxed command", "isolated command", "run in a container", "run in sandbox"),
+    "filewatch": ("file watcher", "watch workspace", "watch files", "monitor workspace", "monitor file changes", "watch for changes", "changed files", "file change events"),
     "repl": ("python repl", "node repl", "javascript repl", "python interpreter", "node interpreter", "run python", "execute python", "run javascript", "execute javascript", "evaluate python", "repl session"),
     "ghidra": (
         "ghidra", "reverse engineer", "reverse engineering", "disassemble",

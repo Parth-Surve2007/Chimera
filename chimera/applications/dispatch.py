@@ -36,6 +36,7 @@ APPLICATION_READ_PERMISSIONS = {
     "git.read",
     "sandbox.read",
     "repl.read",
+    "filewatch.read",
 }
 
 

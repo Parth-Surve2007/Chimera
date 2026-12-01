@@ -193,6 +193,19 @@ Chimera also provides persistent, conversation-owned Python and Node.js REPL ses
 
 The REPL does not execute Python or Node.js on the host. It is an ephemeral analysis and execution surface, not a file-writing build environment; use a separately approved workspace operation for changes.
 
+### Workspace file watcher
+
+Chimera can monitor an explicitly selected workspace and publish debounced file-change events:
+
+- Polls workspace metadata at a bounded 1–30 second interval (3 seconds by default) and debounces bursts before publishing events.
+- Reports created, modified and deleted relative paths with timestamps and sizes; it never reads changed file contents or hashes.
+- Skips common VCS, dependency, cache and build directories, and refuses to traverse symlinks or Windows reparse points.
+- Binds every watch to the exact resolved workspace and conversation. Limits active watches to eight globally and two per conversation.
+- Requires Build Mode operator approval to start and stop a watch. Polling queued events and inspecting status are read-only.
+- Publishes change batches into the owning conversation's durable runtime event stream and retains a bounded in-memory queue for the agent to inspect. The agent can then use existing workspace read tools for analysis.
+
+This first watcher release does **not** autonomously invoke a model when a change arrives. It sends a runtime notification and exposes a read-only event feed; analysis remains an explicit agent/user action. Watches are in-memory and end when Chimera exits. No new Python dependency is required.
+
 ### Browser automation
 
 The browser connector uses an isolated Chromium session through Playwright rather than reusing the operator's everyday browser profile.

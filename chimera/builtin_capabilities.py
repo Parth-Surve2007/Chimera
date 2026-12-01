@@ -123,6 +123,19 @@ BUILTIN_CAPABILITIES = (
         "companion": "docker",
     },
     {
+        "capability_id": "development.filewatch",
+        "name": "Workspace file watcher",
+        "domain": "development",
+        "description": "Watch only the selected workspace using bounded metadata polling, debounce created/modified/deleted paths and expose owner-scoped read-only change events for agent analysis.",
+        "actions": (
+            "application.filewatch.start",
+            "application.filewatch.poll",
+            "application.filewatch.status",
+            "application.filewatch.stop",
+        ),
+        "companion": None,
+    },
+    {
         "capability_id": "workflow.sequential",
         "name": "Multi-step workflows",
         "domain": "automation",

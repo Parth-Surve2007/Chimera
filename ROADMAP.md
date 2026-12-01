@@ -166,7 +166,8 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Git connector: exact workspace-root scoping, status/diff/log/local branches, explicit-path staging, local branch creation and staged-only commits; all mutations require approval, with no remote operations
 - [x] Local container sandbox: explicit argv in pre-installed local Docker images, no network or image pulls, read-only workspace/root filesystem, non-root identity, resource bounds and approval-gated execution
 - [x] Python/Node REPL connector: persistent per-conversation interpreters inside the local Docker sandbox, per-cell approval, read-only workspace, no network, bounded resources/output, owner/workspace isolation and idle cleanup
-- [ ] File-watcher integration: trigger agent analysis on file change events
+- [x] Workspace file watcher foundation: debounced metadata-only create/modify/delete events, exact workspace/conversation ownership, bounded queues, and durable runtime notifications
+- [ ] Opt-in automatic change analysis: explicit per-watch consent, serialized Plan Mode inference, and local-model-only execution
 - [ ] Dependency vulnerability scanning (pip-audit / npm audit wrappers)
 
 ---
@@ -237,6 +238,7 @@ These constraints are non-negotiable at every phase:
 | Git connector | ✅ | ✅ | ✅ | 🟡 (workspace-local operations; no remote actions) |
 | Container sandbox | ✅ | ✅ | ✅ | 🟡 (requires local Docker Engine and pre-installed images) |
 | Python/Node REPL | ✅ | ✅ | ✅ | 🟡 (requires local Docker, pre-installed language image; read-only workspace and ephemeral sessions) |
+| Workspace file watcher | ✅ | ✅ | ✅ | 🟡 (metadata-only notifications; autonomous analysis is a separate opt-in item) |
 | Browser connector | ✅ | ✅ | ✅ | 🟡 (requires local browser/runtime) |
 | Skill library versioning and approved replay | 🔴 | 🔴 | 🟡 | 🔴 |
 

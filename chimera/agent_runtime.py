@@ -12,6 +12,7 @@ import hashlib
 import sqlite3
 import uuid
 import threading
+import weakref
 import inspect
 import math
 from contextlib import nullcontext
@@ -408,6 +409,43 @@ class AgentRuntime:
     def unsubscribe(self, session_id: str, callback):
         with self._listener_lock:
             self._listeners[session_id] = [item for item in self._listeners.get(session_id, []) if item is not callback]
+
+    def _bind_filewatch_event_sink(self, connector, session_id: str) -> None:
+        """Forward metadata-only file watcher events into the owning conversation event stream."""
+        if getattr(getattr(connector, "manifest", None), "application_id", None) != "filewatch":
+            return
+        register = getattr(connector, "set_event_callback", None)
+        if not callable(register):
+            return
+        runtime_ref = weakref.ref(self)
+
+        def on_events(watch_id, events):
+            runtime = runtime_ref()
+            if runtime is None or runtime.store.session(session_id) is None:
+                return
+            bounded = []
+            for item in list(events)[:100]:
+                if not isinstance(item, dict):
+                    continue
+                bounded.append({
+                    "sequence": item.get("sequence"),
+                    "path": str(item.get("path") or "")[:512],
+                    "change": item.get("change"),
+                    "observed_at": item.get("observed_at"),
+                    "size_bytes": item.get("size_bytes"),
+                    "modified_at_ns": item.get("modified_at_ns"),
+                })
+            if not bounded:
+                return
+            runtime._record(session_id, "workspace.watch.change_detected", {
+                "watch_id": str(watch_id),
+                "count": len(bounded),
+                "events": bounded,
+                "metadata_only": True,
+                "analysis_guidance": "Use separately governed workspace read tools to inspect changed files; no file content was read by the watcher.",
+            })
+
+        register(session_id, on_events)
 
     def cancel(self, session_id: str) -> bool:
         if not self.store.session(session_id):
@@ -2153,6 +2191,7 @@ class AgentRuntime:
         })
         try:
             if connector is not None:
+                self._bind_filewatch_event_sink(connector, session_id)
                 context_factory = getattr(connector, "execution_context", None)
                 execution_context = (
                     context_factory(session_id, workspace)
@@ -2583,6 +2622,7 @@ class AgentRuntime:
                 return {"status": "cancelled"}
             if is_app_tool:
                 try:
+                    self._bind_filewatch_event_sink(app_connector, session_id)
                     context_factory = getattr(app_connector, "execution_context", None)
                     execution_context = (
                         context_factory(session_id, workspace)
@@ -2986,6 +3026,7 @@ class AgentRuntime:
             with sqlite3.connect(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             try:
+                self._bind_filewatch_event_sink(connector, session_id)
                 context_factory = getattr(connector, "execution_context", None)
                 execution_context = (
                     context_factory(session_id, workspace)

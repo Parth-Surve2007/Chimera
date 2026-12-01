@@ -63,6 +63,7 @@ def get_application_registry() -> ApplicationRegistry:
         from .connectors.git_connector import GitConnector
         from .connectors.sandbox_connector import ContainerSandboxConnector
         from .connectors.repl_connector import PythonNodeReplConnector
+        from .connectors.filewatch_connector import FileWatcherConnector
         _GLOBAL_APP_REGISTRY.register(GhidraConnector())
         _GLOBAL_APP_REGISTRY.register(ReaConnector())
         _GLOBAL_APP_REGISTRY.register(BlenderConnector())
@@ -70,4 +71,5 @@ def get_application_registry() -> ApplicationRegistry:
         _GLOBAL_APP_REGISTRY.register(GitConnector())
         _GLOBAL_APP_REGISTRY.register(ContainerSandboxConnector())
         _GLOBAL_APP_REGISTRY.register(PythonNodeReplConnector())
+        _GLOBAL_APP_REGISTRY.register(FileWatcherConnector())
     return _GLOBAL_APP_REGISTRY
