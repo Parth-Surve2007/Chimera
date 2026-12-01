@@ -136,7 +136,7 @@ def test_runtime_delivers_ordered_events_to_subscriber(tmp_path):
     assert runtime.send(sid, "hello")["status"] == "completed"
     assert [kind for _, kind in seen] == [
         "turn.started", "model.request.started", "capability.route.selected",
-        "model.request.completed", "turn.completed",
+        "context.budget.estimated", "model.request.completed", "turn.completed",
     ]
     assert [seq for seq, _ in seen] == sorted(seq for seq, _ in seen)
 
