@@ -3173,6 +3173,54 @@ class AgentRuntime:
                 self._tasks.pop(session_id, None)
                 return {"status": "blocked", "error": reason, "invocation_id": pending["invocation_id"]}
 
+        # Revalidate the active dependency-plan step at the final execution
+        # boundary. A pending approval is not a durable grant to bypass a
+        # plan that has since been revised or blocked.
+        if approve and task and not str(pending.get("tool") or "").startswith("agent."):
+            plan_allowed, plan_reason = self.task_store.plan_tool_allowed(
+                task.task_id, pending["tool"]
+            )
+            if not plan_allowed:
+                self.store.clear_pending_tool(session_id)
+                result_data = {
+                    "status": "blocked_by_plan",
+                    "reason": plan_reason,
+                    "invocation_id": pending["invocation_id"],
+                }
+                self.store.add_message(session_id, "tool", json.dumps({
+                    "invocation_id": pending["invocation_id"],
+                    "tool": pending["tool"],
+                    "arguments": pending["arguments"],
+                    "result": result_data,
+                    "status": "blocked",
+                    "error": plan_reason,
+                }, separators=(",", ":")))
+                with sqlite3.connect(self.store.db_path) as db:
+                    db.execute(
+                        "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                        (_now(), session_id),
+                    )
+                self._record(session_id, "tool.plan.approval_blocked", {
+                    "invocation_id": pending["invocation_id"],
+                    "tool": pending["tool"],
+                    "status": "blocked",
+                    "reason": plan_reason,
+                })
+                self._record(session_id, "tool.failed", {
+                    "invocation_id": pending["invocation_id"],
+                    "tool": pending["tool"],
+                    "status": "blocked",
+                    "data": result_data,
+                    "error": plan_reason,
+                })
+                self.task_store.transition(task.task_id, "blocked")
+                self._tasks.pop(session_id, None)
+                return {
+                    "status": "blocked",
+                    "error": plan_reason,
+                    "invocation_id": pending["invocation_id"],
+                }
+
         if not approve:
             self.store.clear_pending_tool(session_id)
             self.store.add_message(session_id, "tool", json.dumps({"invocation_id": pending["invocation_id"], "status": "denied", "error": "user denied approval"}))
