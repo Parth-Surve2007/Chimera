@@ -110,6 +110,19 @@ BUILTIN_CAPABILITIES = (
         "companion": "docker",
     },
     {
+        "capability_id": "development.repl",
+        "name": "Python and Node REPL",
+        "domain": "development",
+        "description": "Run persistent Python or Node.js code cells inside local, network-disabled Docker containers with read-only workspace mounts, bounded resources, conversation ownership and per-cell operator approval.",
+        "actions": (
+            "application.repl.start",
+            "application.repl.execute",
+            "application.repl.status",
+            "application.repl.stop",
+        ),
+        "companion": "docker",
+    },
+    {
         "capability_id": "workflow.sequential",
         "name": "Multi-step workflows",
         "domain": "automation",

@@ -35,6 +35,7 @@ APPLICATION_READ_PERMISSIONS = {
     "browser.read",
     "git.read",
     "sandbox.read",
+    "repl.read",
 }
 
 
