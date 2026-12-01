@@ -526,6 +526,22 @@ class MainWindow:
                 f"• {str(lesson.get('rule') or lesson.get('failure_category') or 'Review this failure')}"
                 for lesson in lessons[:4] if isinstance(lesson, dict)
             )
+        if proposed and validation_status in {"failed", "passed"}:
+            checks = validation_report.get("checks") if isinstance(validation_report.get("checks"), list) else []
+            failed_checks = [
+                check for check in checks
+                if isinstance(check, dict) and check.get("status") == "failed"
+            ]
+            if failed_checks:
+                detail += "\n\nREGRESSION CHECKS\n" + "\n".join(
+                    f"• {str(check.get('message') or check.get('id') or 'Check failed')}"
+                    for check in failed_checks[:5]
+                )
+            elif validation_status == "passed":
+                detail += (
+                    f"\n\nREGRESSION CHECKS PASSED "
+                    f"({int(validation_report.get('passed_checks', 0))} checks; no tool execution)"
+                )
         usage = (
             f"USE {int(item.get('usage_count', 0))}  ·  "
             f"SUCCESS {int(item.get('success_count', 0))}  ·  "
@@ -542,10 +558,26 @@ class MainWindow:
             tags.append("PINNED")
         if item.get("review_required"):
             tags.append("REVIEW REQUIRED")
-
         if proposed:
+            tags.append("VALIDATION " + validation_status.upper())
+
+        validation_status = str(item.get("validation_status") or "not_run")
+        validation_report = item.get("validation_report") if isinstance(item.get("validation_report"), dict) else {}
+        if proposed:
+            if validation_status == "passed":
+                validation_button = ft.TextButton(
+                    "PROMOTE",
+                    on_click=lambda e, sid=skill_id: self._approve_learned_skill(sid),
+                    style=ft.ButtonStyle(color=FOCUS),
+                )
+            else:
+                validation_button = ft.TextButton(
+                    "RUN REGRESSION CHECKS",
+                    on_click=lambda e, sid=skill_id: self._validate_learned_skill(sid),
+                    style=ft.ButtonStyle(color=FOCUS),
+                )
             actions = ft.Row([
-                ft.TextButton("APPROVE", on_click=lambda e, sid=skill_id: self._approve_learned_skill(sid), style=ft.ButtonStyle(color=FOCUS)),
+                validation_button,
                 ft.TextButton("REJECT", on_click=lambda e, sid=skill_id: self._reject_learned_skill(sid), style=ft.ButtonStyle(color=SECONDARY)),
             ], wrap=True, spacing=5)
         else:
@@ -586,6 +618,21 @@ class MainWindow:
             border=ft.Border.all(1, BORDER), border_radius=9,
             padding=ft.Padding.all(15), width=940,
         )
+
+    def _validate_learned_skill(self, skill_id):
+        try:
+            report = self.agent_runtime.validate_skill(skill_id)
+            if report.get("status") == "passed":
+                self._toast(
+                    f"Regression checks passed ({report.get('passed_checks', 0)} checks). "
+                    "Review the report, then choose PROMOTE."
+                )
+            else:
+                failures = report.get("failed_checks", 0)
+                self._toast(f"Promotion blocked: {failures} regression check(s) failed. Review the proposal.")
+            self._show_learning()
+        except Exception as exc:
+            self._toast(f"Skill validation failed: {exc}")
 
     def _approve_learned_skill(self, skill_id):
         try:
