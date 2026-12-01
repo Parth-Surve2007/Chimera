@@ -133,7 +133,9 @@ Chimera's default agent path is **open-weight and local**. Hosted API profiles r
 - Local inference receives at most three relevant active/paused goal summaries from the exact project named by the selected workspace. Retrieval is deterministic and offline, weighting goal titles, tags, success criteria and descriptions.
 - Hosted models receive **no persistent goal context by default**. The operator can explicitly enable sharing for the active conversation in **Goals & Ambitions**; every new conversation starts with sharing disabled.
 - When enabled, only short summaries matching the current request and workspace project are included. The sharing setting does not expose workspace paths, files, evidence references, task history, tool results or the chat transcript.
-- The current ranker uses local term and phrase relevance, not a downloaded neural embedding model. It requires no embedding service, model acquisition or network access.
+- The current ranker uses local term and phrase relevance by default. An optional reranker can use an operator-selected **already-installed Ollama embedding model** through the loopback-only `/api/embed` endpoint. Chimera does not start Ollama, pull models or contact a remote embedding service for this feature.
+- Local goal vectors are cached in SQLite by model name and a SHA-256 hash of the indexed goal text; changing a goal causes only its cached vector to be recomputed. If Ollama is unavailable, the model is missing, or an embedding response is invalid, the runtime falls back to the existing offline lexical ranking.
+- Configure the model under **Goals & Ambitions → Optional Local Embedding Reranker**. Hosted goal sharing remains a separate per-conversation opt-in.
 
 ### Windows computer control
 

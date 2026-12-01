@@ -1544,6 +1544,41 @@ class MainWindow:
             active_session_id
             and self.goal_store.hosted_context_sharing_enabled(active_session_id)
         )
+        configured_embedding_model = self.goal_store.embedding_model()
+        self.goal_embedding_model_field = ft.TextField(
+            label="LOCAL OLLAMA EMBEDDING MODEL",
+            value=configured_embedding_model or "",
+            hint_text="e.g. embeddinggemma or nomic-embed-text",
+            color=TEXT, border_color=BORDER, focused_border_color=FOCUS,
+            expand=True,
+        )
+        embedding_panel = self._panel(
+            "OPTIONAL LOCAL EMBEDDING RERANKER",
+            "Improve relevance when wording differs. This setting is global to Chimera.",
+            [
+                ft.Text(
+                    "Enter an embedding model already installed in your local Ollama runtime. "
+                    "Ollama must already be running when a conversation uses it. Chimera checks "
+                    "the loopback model inventory, never starts a download, and falls back to "
+                    "offline keyword ranking if the model or service is unavailable. "
+                    "Cached vectors are refreshed when a goal's indexed text changes.",
+                    color=SECONDARY, size=10,
+                ),
+                ft.Row([
+                    self.goal_embedding_model_field,
+                    self._button("SAVE MODEL", self._save_goal_embedding_model),
+                    self._button("DISABLE", self._disable_goal_embedding_model),
+                ], wrap=True, spacing=8),
+                ft.Text(
+                    f"CONFIGURED  ·  {configured_embedding_model}" if configured_embedding_model
+                    else "OFF  ·  OFFLINE KEYWORD RANKING",
+                    color=FOCUS if configured_embedding_model else MUTED,
+                    size=9, weight=ft.FontWeight.BOLD,
+                ),
+            ],
+            width=820,
+        )
+
         sharing_panel = self._panel(
             "HOSTED MODEL GOAL SHARING",
             "A separate, per-conversation privacy setting. New conversations start with sharing disabled.",
@@ -1603,11 +1638,33 @@ class MainWindow:
                 ft.Text(f"{stats.get('total', 0)} RECORDED", size=10, color=ACCENT),
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
             summary,
+            embedding_panel,
             sharing_panel,
             form,
             ft.Text("YOUR GOALS", color=SECONDARY, size=11, weight=ft.FontWeight.BOLD),
             *cards,
         ])
+
+    def _save_goal_embedding_model(self, e=None):
+        try:
+            model_name = (self.goal_embedding_model_field.value or "").strip()
+            self.goal_store.set_embedding_model(model_name or None)
+            self._toast(
+                f"Local goal embedding reranker configured: {model_name}"
+                if model_name
+                else "Local goal embeddings disabled. Offline keyword ranking remains active."
+            )
+            self._show_goals()
+        except Exception as exc:
+            self._toast(f"Embedding model setting could not be saved: {exc}")
+
+    def _disable_goal_embedding_model(self, e=None):
+        try:
+            self.goal_store.set_embedding_model(None)
+            self._toast("Local goal embeddings disabled. Offline keyword ranking remains active.")
+            self._show_goals()
+        except Exception as exc:
+            self._toast(f"Embedding model setting could not be disabled: {exc}")
 
     def _toggle_hosted_goal_context_sharing(self, e=None):
         session_id = getattr(self, "agent_session_id", None)

@@ -7,7 +7,9 @@ marks a goal completed.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 import sqlite3
 import uuid
@@ -132,6 +134,21 @@ class GoalStore:
                     hosted_sharing_enabled INTEGER NOT NULL DEFAULT 0
                         CHECK(hosted_sharing_enabled IN (0,1)),
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chimera_goal_embedding_settings (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    model_name TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chimera_goal_embedding_cache (
+                    goal_id TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    source_hash TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(goal_id, model_name),
+                    FOREIGN KEY(goal_id) REFERENCES chimera_goals(goal_id) ON DELETE CASCADE
                 );
                 """
             )
@@ -436,27 +453,134 @@ class GoalStore:
                 normalized.append(token)
         return normalized
 
+    @staticmethod
+    def _embedding_text(goal: Goal) -> str:
+        """Stable, bounded text used only for local relevance embeddings."""
+        payload = {
+            "title": goal.title,
+            "description": goal.description[:1000],
+            "project": goal.project,
+            "success_criteria": [item[:200] for item in goal.success_criteria[:6]],
+            "tags": goal.tags[:8],
+        }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    @classmethod
+    def embedding_source_hash(cls, goal: Goal) -> str:
+        return hashlib.sha256(cls._embedding_text(goal).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _validate_embedding_model(model_name: str) -> str:
+        value = _required_text(model_name, "embedding_model", 160)
+        if (
+            "://" in value
+            or value.startswith("/")
+            or value.endswith("/")
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", value)
+        ):
+            raise ValueError("embedding model must be a valid local Ollama model name")
+        return value
+
+    def embedding_model(self) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT model_name FROM chimera_goal_embedding_settings WHERE singleton=1"
+            ).fetchone()
+        return row["model_name"] if row is not None else None
+
+    def set_embedding_model(self, model_name: str | None) -> None:
+        """Configure an already-installed local embedding model; blank disables it."""
+        if model_name is None or (isinstance(model_name, str) and not model_name.strip()):
+            with self._connect() as db:
+                db.execute("DELETE FROM chimera_goal_embedding_settings WHERE singleton=1")
+            return
+        if not isinstance(model_name, str):
+            raise ValueError("embedding model must be text")
+        normalized = self._validate_embedding_model(model_name.strip())
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO chimera_goal_embedding_settings(singleton,model_name,updated_at)
+                   VALUES(1,?,?)
+                   ON CONFLICT(singleton) DO UPDATE SET
+                       model_name=excluded.model_name, updated_at=excluded.updated_at""",
+                (normalized, _now()),
+            )
+
+    def cached_goal_embedding(self, goal: Goal, model_name: str) -> list[float] | None:
+        model_name = self._validate_embedding_model(model_name)
+        source_hash = self.embedding_source_hash(goal)
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT source_hash,embedding_json,dimensions
+                   FROM chimera_goal_embedding_cache
+                   WHERE goal_id=? AND model_name=?""",
+                (goal.goal_id, model_name),
+            ).fetchone()
+        if row is None or row["source_hash"] != source_hash:
+            return None
+        try:
+            vector = json.loads(row["embedding_json"])
+            if (
+                not isinstance(vector, list)
+                or len(vector) != row["dimensions"]
+                or len(vector) < 2
+                or not all(type(value) in (int, float) and math.isfinite(value) for value in vector)
+            ):
+                return None
+            return [float(value) for value in vector]
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    def cache_goal_embedding(self, goal: Goal, model_name: str, vector: list[float]) -> None:
+        model_name = self._validate_embedding_model(model_name)
+        if (
+            not isinstance(vector, list)
+            or not 2 <= len(vector) <= 8192
+            or not all(type(value) in (int, float) and math.isfinite(value) for value in vector)
+        ):
+            raise ValueError("embedding vector must contain 2 to 8192 finite numbers")
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO chimera_goal_embedding_cache
+                   (goal_id,model_name,source_hash,embedding_json,dimensions,updated_at)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(goal_id,model_name) DO UPDATE SET
+                       source_hash=excluded.source_hash,
+                       embedding_json=excluded.embedding_json,
+                       dimensions=excluded.dimensions,
+                       updated_at=excluded.updated_at""",
+                (
+                    goal.goal_id, model_name, self.embedding_source_hash(goal),
+                    json.dumps([float(value) for value in vector], separators=(",", ":")),
+                    len(vector), _now(),
+                ),
+            )
+
     def search_relevant(
         self,
         query: str,
         *,
         project: str = "",
         limit: int = 3,
+        embedding_model: str | None = None,
+        reranker=None,
     ) -> list[Goal]:
-        """Return active/paused goals ranked against a query inside one project.
+        """Return project-scoped active/paused goals ranked locally.
 
-        Ranking is fully local and deterministic: title, tags, success criteria,
-        and description receive weighted term/phrase scores. It deliberately
-        does not call a hosted embedding API or download an embedding model.
-        An empty project selects only explicitly global goals.
+        Weighted term/phrase matching is always available. An explicitly
+        configured local reranker may reorder a bounded candidate pool using
+        cached embeddings. No remote embeddings or model downloads are used.
         """
         if not isinstance(query, str):
             raise ValueError("query must be text")
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 10:
             raise ValueError("limit must be an integer between 1 and 10")
         project = _optional_text(project, "project", 160)
+        if embedding_model is not None:
+            embedding_model = self._validate_embedding_model(embedding_model)
+        use_embeddings = bool(embedding_model and reranker is not None)
         query_tokens = self._retrieval_tokens(query[:4000])
-        if not query_tokens:
+        if not query_tokens and not use_embeddings:
             return []
 
         with self._connect() as db:
@@ -499,19 +623,20 @@ class GoalStore:
                         matched.add(token)
                         frequency = self._retrieval_tokens(fields[field_name]).count(token)
                         score += field_weights[field_name] * min(1.0 + 0.15 * max(0, frequency - 1), 1.6)
-            if not matched:
+            if not matched and not use_embeddings:
                 continue
-            coverage = len(matched) / max(1, len(unique_query))
-            normalized_query = " ".join(query_tokens)
-            normalized_title = " ".join(self._retrieval_tokens(goal.title))
-            normalized_text = " ".join(
-                self._retrieval_tokens(" ".join(fields.values()))
-            )
-            if normalized_query and normalized_query in normalized_title:
-                score += 5.0
-            elif normalized_query and normalized_query in normalized_text:
-                score += 2.0
-            score *= 0.55 + 0.45 * coverage
+            if matched:
+                coverage = len(matched) / max(1, len(unique_query))
+                normalized_query = " ".join(query_tokens)
+                normalized_title = " ".join(self._retrieval_tokens(goal.title))
+                normalized_text = " ".join(
+                    self._retrieval_tokens(" ".join(fields.values()))
+                )
+                if normalized_query and normalized_query in normalized_title:
+                    score += 5.0
+                elif normalized_query and normalized_query in normalized_text:
+                    score += 2.0
+                score *= 0.55 + 0.45 * coverage
             score += priority_bonus.get(goal.priority, 0.0)
             if goal.status == "active":
                 score += 0.2
@@ -519,7 +644,17 @@ class GoalStore:
             ranked.append((score, priority_rank, goal.updated_at, goal))
 
         ranked.sort(key=lambda item: (item[0], -item[1], item[2]), reverse=True)
-        return [item[3] for item in ranked[:limit]]
+        pool_size = min(12, max(limit * 4, limit))
+        pool = [item[3] for item in ranked[:pool_size]]
+        if use_embeddings and pool:
+            # Embedding failures are surfaced to AgentRuntime, which records a
+            # metadata-only fallback event and preserves this lexical order.
+            pool = reranker.rerank(query[:4000], pool, self, embedding_model)
+            if not isinstance(pool, list) or any(
+                not isinstance(goal, Goal) for goal in pool
+            ):
+                raise ValueError("local goal reranker returned an invalid result")
+        return pool[:limit]
 
     def hosted_context_sharing_enabled(self, session_id: str) -> bool:
         session_id = _required_text(session_id, "session_id", 128)
