@@ -83,6 +83,7 @@ def test_validation_report_cannot_be_replayed_against_changed_content(tmp_path):
     assert report["status"] == "passed"
 
     changed = _skill(name="Changed after checks")
+    store.save(changed)
     with pytest.raises(ValueError, match="does not match"):
         store.record_validation("skill-promotion", report)
 
@@ -105,10 +106,9 @@ def test_rollback_requires_fresh_validation_after_content_restore(tmp_path):
 def test_failed_validation_is_persisted_but_never_promoted(tmp_path):
     store = SkillStore(tmp_path / "skills.json")
     skill = _skill()
+    skill.reusable_steps[0]["action"] = "workspace.unknown_operation"
     store.save(skill)
-    invalid = skill.to_dict()
-    invalid["reusable_steps"][0]["action"] = "workspace.unknown_operation"
-    report = SkillRegressionHarness(_tool_catalog()).validate(invalid)
+    report = SkillRegressionHarness(_tool_catalog()).validate(skill)
 
     assert report["status"] == "failed"
     assert store.record_validation(skill.skill_id, report) is True
