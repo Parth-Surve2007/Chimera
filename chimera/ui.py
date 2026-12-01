@@ -13,6 +13,7 @@ from .tools import CAPABILITY
 from .agent_runtime import AgentRuntime, AgentSessionStore
 from .goals import GoalStore
 from .workflow_integration import AgenticWorkflowOrchestrator
+from .workflow_graph import build_workflow_graph
 from .builtin_capabilities import BUILTIN_CAPABILITIES
 from .providers.ollama_manager import OllamaModelManager, DEFAULT_MODEL as DEFAULT_OLLAMA_MODEL
 try: import flet as ft
@@ -668,6 +669,92 @@ class MainWindow:
                 for step in plan.steps
                 if step.execution_state.value in {"recovery_required", "blocked"} and step.error
             ][:4]
+
+            graph = build_workflow_graph(plan)
+            graph_steps = {step.step_id: step for step in plan.steps}
+            graph_layers = []
+            for layer_index, step_ids in enumerate(graph.layers, 1):
+                node_cards = []
+                for step_id in step_ids:
+                    step = graph_steps[step_id]
+                    prerequisites = [
+                        (
+                            graph_steps[edge["from_step_id"]].objective[:42]
+                            if edge["from_step_id"] in graph_steps
+                            else f"Missing {str(edge['from_step_id'])[:12]}"
+                        )
+                        + f" [{str(edge['dependency_type']).upper()}]"
+                        for edge in graph.edges
+                        if edge["to_step_id"] == step_id
+                    ]
+                    state = step.execution_state.value.replace("_", " ").upper()
+                    verify = str(step.verification_status or "unknown").replace("_", " ").upper()
+                    node_cards.append(ft.Container(
+                        ft.Column([
+                            ft.Text(f"{step.position + 1}. {step.objective[:90]}", color=TEXT, size=11, weight=ft.FontWeight.BOLD),
+                            ft.Text(f"{step.capability.upper()}  ·  {state}", color=SECONDARY, size=9),
+                            ft.Text(
+                                f"VERIFY  {verify}  ·  {'APPROVAL REQUIRED' if step.approval_required else 'NO APPROVAL GATE'}",
+                                color=ACCENT if step.approval_required or step.execution_state.value in {"blocked", "recovery_required"} else MUTED,
+                                size=8,
+                            ),
+                            ft.Text(
+                                "PREREQUISITES  " + ("; ".join(prerequisites) if prerequisites else "None"),
+                                color=MUTED, size=8,
+                            ),
+                            *([ft.Text(f"ISSUE  {step.error[:180]}", color=ACCENT, size=8)] if step.error and step.execution_state.value in {"blocked", "recovery_required", "failed"} else []),
+                        ], spacing=5),
+                        bgcolor=SURFACE,
+                        border=ft.Border.all(1, BORDER),
+                        border_radius=8,
+                        padding=ft.Padding.all(10),
+                        width=275,
+                    ))
+                graph_layers.append(ft.Container(
+                    ft.Column([
+                        ft.Row([
+                            ft.Text(f"STAGE {layer_index:02d}", color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
+                            ft.Text(f"{len(step_ids)} STEP{'S' if len(step_ids) != 1 else ''}", color=MUTED, size=8),
+                        ], spacing=10),
+                        ft.Row(node_cards, wrap=True, spacing=8, run_spacing=8),
+                    ], spacing=8),
+                    bgcolor=ELEVATED,
+                    border=ft.Border.all(1, BORDER),
+                    border_radius=9,
+                    padding=ft.Padding.all(10),
+                ))
+
+            edge_rows = []
+            for edge in graph.edges:
+                source = graph_steps.get(edge["from_step_id"])
+                target = graph_steps.get(edge["to_step_id"])
+                source_label = (
+                    f"{source.position + 1}. {source.objective[:48]}"
+                    if source else f"MISSING {str(edge['from_step_id'])[:12]}"
+                )
+                target_label = (
+                    f"{target.position + 1}. {target.objective[:48]}"
+                    if target else f"UNKNOWN {str(edge['to_step_id'])[:12]}"
+                )
+                edge_rows.append(ft.Text(
+                    f"{source_label}  →  {target_label}  /  {str(edge['dependency_type']).upper()}",
+                    color=ACCENT if edge["missing"] else SECONDARY,
+                    size=9,
+                ))
+            graph_warnings = [
+                ft.Text(f"GRAPH WARNING  {warning}", color=ACCENT, size=9)
+                for warning in graph.warnings
+            ]
+            if graph.unresolved_step_ids:
+                unresolved_labels = [
+                    f"{graph_steps[step_id].position + 1}. {graph_steps[step_id].objective[:42]}"
+                    for step_id in graph.unresolved_step_ids
+                    if step_id in graph_steps
+                ]
+                graph_warnings.append(ft.Text(
+                    "UNRESOLVED NODES  " + "; ".join(unresolved_labels),
+                    color=ACCENT, size=9,
+                ))
             timeline_rows = []
             try:
                 timeline = self.workflow_orchestrator.plan_store.list_events(plan.plan_id, limit=4)
@@ -721,6 +808,10 @@ class MainWindow:
                     ),
                     *step_rows,
                     *step_errors,
+                    ft.Text("DEPENDENCY GRAPH", color=SECONDARY, size=9, weight=ft.FontWeight.BOLD),
+                    *(graph_layers or [ft.Text("No workflow steps are available to map.", color=MUTED, size=9)]),
+                    *([ft.Text("DIRECTED EDGES", color=SECONDARY, size=8, weight=ft.FontWeight.BOLD), *edge_rows] if edge_rows else []),
+                    *graph_warnings,
                     *([ft.Text("RECENT ACTIVITY", color=SECONDARY, size=9, weight=ft.FontWeight.BOLD)] if timeline_rows else []),
                     *timeline_rows,
                     *actions,
