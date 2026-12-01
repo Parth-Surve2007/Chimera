@@ -2,6 +2,7 @@ import json
 import pytest
 
 from chimera.learning import ExperienceLearningEngine, ProposedSkill, SkillStore
+from chimera.skill_validation import SkillRegressionHarness
 
 
 def test_learning_extracts_only_successful_calls_as_argument_schemas(tmp_path):
@@ -85,6 +86,14 @@ def test_learning_extracts_only_successful_calls_as_argument_schemas(tmp_path):
     assert "do-not-store-this" not in serialized
     assert len(store.list()) == 1
 
+
+
+def _validate_for_promotion(store, skill_id):
+    skill = store.get(skill_id)
+    report = SkillRegressionHarness().validate(skill)
+    assert report["status"] == "passed", report
+    assert store.record_validation(skill_id, report) is True
+    return report
 
 
 def _tool_message(tool, arguments, result, status="completed", error=None):
@@ -201,10 +210,18 @@ def test_skill_governance_history_usage_flags_and_locking(tmp_path):
         source_session_id="session-1",
         required_permissions=["workspace.read"],
         parameters_schema={},
-        reusable_steps=[{"action": "workspace.list_files", "sanitized_arguments": {}}],
+        reusable_steps=[{
+            "position": 1,
+            "action": "workspace.list_files",
+            "sanitized_arguments": {"relative": "string", "recursive": "boolean"},
+            "expected_result_fields": ["files", "truncated"],
+            "requires_fresh_observation": False,
+            "revalidate_permissions": True,
+        }],
         expected_outputs=["files"],
     )
     store.save(skill)
+    _validate_for_promotion(store, "skill-test")
     assert store.approve("skill-test") is True
     assert store.approve("skill-test") is False
 
@@ -299,10 +316,18 @@ def test_approved_skill_content_is_immutable_and_review_resolution_is_explicit(t
         source_session_id="session-1",
         required_permissions=["workspace.read"],
         parameters_schema={},
-        reusable_steps=[{"action": "workspace.list_files"}],
+        reusable_steps=[{
+            "position": 1,
+            "action": "workspace.list_files",
+            "sanitized_arguments": {"relative": "string", "recursive": "boolean"},
+            "expected_result_fields": ["files", "truncated"],
+            "requires_fresh_observation": False,
+            "revalidate_permissions": True,
+        }],
         expected_outputs=["files"],
     )
     store.save(original)
+    _validate_for_promotion(store, original.skill_id)
     assert store.approve(original.skill_id)
     with pytest.raises(PermissionError, match="immutable"):
         store.save(ProposedSkill(
