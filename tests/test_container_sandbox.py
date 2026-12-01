@@ -208,6 +208,30 @@ def test_inspect_image_requires_full_local_sha256_id(sandbox_env, monkeypatch):
     assert valid["architecture"] == "amd64"
 
 
+def test_inspect_fails_closed_when_image_metadata_is_truncated(sandbox_env, monkeypatch):
+    connector = sandbox_env["connector"]
+
+    def fake(arguments, **kwargs):
+        if arguments[0] == "info":
+            return {
+                "returncode": 0, "stdout": "linux\n", "stderr": "",
+                "truncated": False, "timed_out": False,
+            }
+        if arguments[:2] == ["image", "inspect"]:
+            return {
+                "returncode": 0, "stdout": IMAGE_LINE, "stderr": "",
+                "truncated": True, "timed_out": False,
+            }
+        raise AssertionError(arguments)
+
+    monkeypatch.setattr(connector, "_run_cli", fake)
+    with _with_workspace(connector, sandbox_env["root"]):
+        result = connector.execute_action("inspect_image", {"image_id": IMAGE_ID})
+
+    assert result["status"] == "failed"
+    assert "inspection was incomplete" in result["error"]
+
+
 def test_inspect_refuses_images_with_implicit_writable_volumes(sandbox_env, monkeypatch):
     connector = sandbox_env["connector"]
 
