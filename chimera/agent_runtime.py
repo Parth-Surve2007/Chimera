@@ -992,13 +992,11 @@ class AgentRuntime:
             from .task_planning import OutcomeTaskStore
             definitions = OutcomeTaskStore._normalise_definitions(arguments["steps"])
             from .applications.registry import get_application_registry
+            from .applications.dispatch import application_tool_catalog
             known_workspace = set(tool_catalog()["operations"])
             registry = get_application_registry()
             known_applications = {
-                f"application.{manifest.application_id}.{action.action_id}"
-                for connector in registry._connectors.values()
-                for action in connector.manifest.actions
-                if not getattr(action, "unavailable", False)
+                item["id"] for item in application_tool_catalog(registry)
             }
             for step in definitions:
                 for allowed_tool in step["allowed_tools"]:
