@@ -2,9 +2,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
-from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -388,7 +385,11 @@ def test_run_timeout_removes_the_named_container(sandbox_env, monkeypatch):
 def test_workspace_context_is_required_and_rejects_comma_paths(sandbox_env):
     connector = sandbox_env["connector"]
 
-    without_context = connector.execute_action("list_images", {})
+    without_context = connector.execute_action(
+        "run",
+        {"image_id": IMAGE_ID, "argv": ["python"], "timeout_seconds": 10},
+        approved=True,
+    )
     assert without_context["status"] == "failed"
     assert "workspace-scoped" in without_context["error"]
 
