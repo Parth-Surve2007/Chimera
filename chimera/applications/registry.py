@@ -55,7 +55,7 @@ def get_application_registry() -> ApplicationRegistry:
     global _GLOBAL_APP_REGISTRY
     if _GLOBAL_APP_REGISTRY is None:
         _GLOBAL_APP_REGISTRY = ApplicationRegistry()
-        # Auto-register built-in connectors (Ghidra, REA)
+        # Auto-register built-in local application connectors
         from .connectors.ghidra_connector import GhidraConnector
         from .connectors.rea_connector import ReaConnector
         from .connectors.blender_connector import BlenderConnector
