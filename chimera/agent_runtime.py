@@ -3698,18 +3698,22 @@ class AgentRuntime:
                 return {"status": "failed", "error": error, "tool": pending["tool"]}
 
             relative = result.data.get("path")
-            verified = False
+            verified = bool(verification is not None and verification.status == "verified")
             if workspace is not None and isinstance(relative, str) and relative.strip():
                 try:
                     target = (workspace / relative).resolve()
                     if target != workspace and workspace in target.parents and target.is_file():
                         data = target.read_bytes()
-                        verified = (
+                        verified = verified and (
                             len(data) == result.data.get("bytes")
                             and hashlib.sha256(data).hexdigest() == result.data.get("sha256")
                         )
+                    else:
+                        verified = False
                 except OSError:
                     verified = False
+            else:
+                verified = False
             if not verified:
                 error = "the write operation returned success, but the resulting file could not be independently verified"
                 with sqlite3.connect(self.store.db_path) as db:
@@ -3748,6 +3752,7 @@ class AgentRuntime:
                 "verification": {
                     "path": relative, "bytes": result.data["bytes"],
                     "sha256": result.data["sha256"],
+                    "postcondition": verification.as_dict(),
                 },
             }
 
