@@ -224,6 +224,32 @@ def test_staging_rejects_unsafe_or_unbounded_paths(repository, path):
     assert "path" in result["error"].lower() or "paths" in result["error"].lower() or "staged" in result["error"].lower()
 
 
+def test_staging_fails_closed_when_attribute_report_is_truncated(repository, monkeypatch):
+    root, connector, _executable = repository
+    (root / "payload.txt").write_text("must not be staged\n", encoding="utf-8")
+    original = connector._run_git
+
+    def truncated_attributes(arguments, **kwargs):
+        if arguments[:3] == ["check-attr", "-z", "filter"]:
+            return {
+                "returncode": 0,
+                "stdout": "payload.txt\0filter\0",
+                "stderr": "",
+                "truncated": True,
+            }
+        return original(arguments, **kwargs)
+
+    monkeypatch.setattr(connector, "_run_git", truncated_attributes)
+    result = _run(
+        connector, root, "stage_paths",
+        {"paths": ["payload.txt"]}, approved=True,
+    )
+
+    assert result["status"] == "failed"
+    assert "refusing to stage" in result["error"]
+    assert _git(root, "diff", "--cached", "--quiet").returncode == 0
+
+
 def test_staging_refuses_active_git_clean_filters(repository):
     root, connector, _executable = repository
     (root / ".gitattributes").write_text("*.filtered filter=external-filter\n", encoding="utf-8")
