@@ -64,7 +64,13 @@ class GitConnector(BaseApplicationConnector):
                     ),
                     risk_level=ActionRiskLevel.LEVEL_0_OBSERVE,
                     permission="git.read",
-                    arguments_schema={"staged": "boolean"},
+                    arguments_schema={
+                        "staged": {
+                            "type": "boolean",
+                            "required": False,
+                            "default": False,
+                        }
+                    },
                 ),
                 ApplicationAction(
                     action_id="recent_commits",
@@ -72,7 +78,13 @@ class GitConnector(BaseApplicationConnector):
                     description="List up to 20 recent local commits in the attached workspace.",
                     risk_level=ActionRiskLevel.LEVEL_0_OBSERVE,
                     permission="git.read",
-                    arguments_schema={"limit": "integer"},
+                    arguments_schema={
+                        "limit": {
+                            "type": "integer",
+                            "required": False,
+                            "default": 8,
+                        }
+                    },
                 ),
                 ApplicationAction(
                     action_id="list_branches",
