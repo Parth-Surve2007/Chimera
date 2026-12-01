@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from .tools import WorkspaceTools, tool_catalog
+from .capability_routing import route_tool_catalog
 from .computer_use import WindowsComputerUse
 from .command_sessions import CommandSessionManager
 from .computer_runtime import ComputerSessionManager
@@ -1064,7 +1065,25 @@ class AgentRuntime:
         kwargs = {"session": session, "cancel_event": cancel_event}
         accepted = inspect.signature(provider.decide).parameters
         call_kwargs = {key: value for key, value in kwargs.items() if key in accepted}
-        catalog = self._protocol_catalog(session)
+        eligible_catalog = self._protocol_catalog(session)
+        objective = next(
+            (item.content for item in reversed(messages) if item.role == "user"),
+            "",
+        )
+        catalog = route_tool_catalog(eligible_catalog, objective)
+        routing = catalog.get("routing", {})
+        self._record(session["session_id"], "capability.route.selected", {
+            "turn_id": turn_id,
+            "strategy": routing.get("strategy"),
+            "mode": routing.get("mode"),
+            "reason": routing.get("reason"),
+            "matched_intents": routing.get("matched_intents", []),
+            "matched_applications": routing.get("matched_applications", []),
+            "candidate_count": routing.get("candidate_count", len(eligible_catalog.get("tools", []))),
+            "exposed_count": routing.get("exposed_count", len(catalog.get("tools", []))),
+            "hidden_tool_count": routing.get("hidden_tool_count", 0),
+            "selected_tool_ids": routing.get("selected_tool_ids", [])[:40],
+        })
         try:
             raw = provider.decide(messages, catalog, **call_kwargs)
             return self._decision(raw)
@@ -1072,7 +1091,7 @@ class AgentRuntime:
             # Small local models occasionally return a fabricated tool-result
             # envelope ({tool, arguments, status, result}) instead of a
             # decision. Never execute or trust that payload. Give the model
-            # exactly one schema repair attempt with the registered catalog.
+            # exactly one schema repair attempt with the routed catalog.
             if "unsupported decision envelope" not in str(exc):
                 raise
             repair = AgentMessage(
