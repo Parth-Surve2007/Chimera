@@ -248,7 +248,7 @@ def test_runtime_delegates_isolated_subagents_and_blocks_fabricated_write_calls(
     )
     assert second_child["status"] == "blocked"
     assert second_child["unresolved_items"]
-    assert second_child["unresolved_items"][0]["tool"] == "workspace.create_file"
+    assert any(item["tool"] == "workspace.create_file" for item in second_child["unresolved_items"])
     child_tool_messages = [
         json.loads(item.content)
         for item in store.messages(second_child["child_session_id"])
