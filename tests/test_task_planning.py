@@ -78,7 +78,7 @@ def test_dependencies_and_evidence_gate_plan_completion(tmp_path):
         store.update_plan_step(task_id, "summarize", "in_progress")
 
     store.update_plan_step(task_id, "inspect", "in_progress")
-    with pytest.raises(ValueError, match="successful tool executions"):
+    with pytest.raises(ValueError, match="does not belong to this task"):
         store.update_plan_step(
             task_id,
             "inspect",
@@ -166,7 +166,7 @@ def test_completed_plan_steps_are_immutable_and_preserved_across_replanning(tmp_
     )
 
     changed = _steps()
-    changed[1]["description"] = "Changed after the previous inspection"
+    changed[0]["description"] = "Changed after the previous inspection"
     with pytest.raises(ValueError, match="cannot change settled step inspect"):
         store.write_plan(task_id, changed)
 
@@ -319,7 +319,7 @@ def test_agent_runtime_uses_plan_gate_and_requires_evidence_before_final_message
 
     result = runtime.send(session_id, "Inspect this project and summarize its files.")
 
-    assert result["status"] == "completed"
+    assert result["status"] == "completed", result
     assert provider.calls == 7
     assert any(
         event.event_type == "tool.plan.blocked"
@@ -421,7 +421,9 @@ def test_approval_revalidates_plan_before_protected_action_execution(tmp_path):
 
     pending = runtime.send(session_id, "Create a report artifact.")
     assert pending["status"] == "awaiting_approval"
-    task_id = runtime._tasks[session_id]
+    task = runtime.task_store.latest_for_session(session_id)
+    assert task is not None
+    task_id = task.task_id
 
     # Simulate a replan or operator intervention while the approval card is open.
     runtime.task_store.update_plan_step(
