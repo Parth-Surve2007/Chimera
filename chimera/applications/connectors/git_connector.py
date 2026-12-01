@@ -434,9 +434,24 @@ class GitConnector(BaseApplicationConnector):
             }
 
         pathspecs = [f":(literal){path}" for path in paths]
-        attributes = self._run_git(["check-attr", "-z", "filter", "--", *pathspecs], max_capture=8000)
+        attributes = self._run_git(
+            ["check-attr", "-z", "filter", "--", *pathspecs],
+            max_capture=256_000,
+        )
         output = self._require_success(attributes, "attribute inspection")
+        if attributes["truncated"]:
+            raise RuntimeError(
+                "Git attribute inspection exceeded its output limit; refusing to stage without a complete filter check"
+            )
+        if not output.endswith("\0"):
+            raise RuntimeError(
+                "Git attribute inspection returned an incomplete report; refusing to stage"
+            )
         fields = output.split("\0")
+        if (len(fields) - 1) % 3 != 0:
+            raise RuntimeError(
+                "Git attribute inspection returned malformed records; refusing to stage"
+            )
         active_filters = []
         for index in range(0, len(fields) - 2, 3):
             path, attribute, value = fields[index:index + 3]
