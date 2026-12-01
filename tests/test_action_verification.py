@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
+
 from chimera.action_verification import ActionVerifier
 from chimera.tools import WorkspaceTools
 
@@ -110,6 +112,42 @@ def test_list_files_is_rewalked_and_detects_directory_changes(tmp_path):
     verification = _verify(ActionVerifier(), "workspace.list_files", arguments, result, workspace)
     assert verification.status == "failed"
     assert "differ from" in verification.reason
+
+
+def test_docx_is_independently_reopened_and_paragraphs_are_compared(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tools = WorkspaceTools(workspace, workspace / "out")
+    arguments = {
+        "path": "report.docx",
+        "title": "  Project Report  ",
+        "content": "# Summary\\n\\nFirst paragraph.\\nSecond line.\\n\\n- Item one\\n- Item two",
+    }
+    result = tools.run("create_document", arguments, approved=True)
+    verification = _verify(ActionVerifier(), "workspace.create_document", arguments, result, workspace)
+
+    assert result.status == "completed"
+    assert verification.status == "verified"
+    assert verification.evidence["comparison"] == "fresh_ooxml_readback"
+
+
+def test_pdf_is_independently_reopened_and_extracted_text_is_compared(tmp_path):
+    pytest.importorskip("reportlab")
+    pytest.importorskip("pypdf")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tools = WorkspaceTools(workspace, workspace / "out")
+    arguments = {
+        "path": "report.pdf",
+        "title": "  Project Report  ",
+        "content": "First paragraph.\\nSecond line.",
+    }
+    result = tools.run("create_pdf", arguments, approved=True)
+    verification = _verify(ActionVerifier(), "workspace.create_pdf", arguments, result, workspace)
+
+    assert result.status == "completed"
+    assert verification.status == "verified"
+    assert verification.evidence["comparison"] == "fresh_pdf_text_extraction"
 
 
 def test_edit_file_verification_reopens_hash_and_patch_postconditions(tmp_path):
