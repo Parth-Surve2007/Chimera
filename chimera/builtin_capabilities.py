@@ -82,6 +82,22 @@ BUILTIN_CAPABILITIES = (
         "companion": "BlenderFoundation.Blender",
     },
     {
+        "capability_id": "development.git",
+        "name": "Local Git workspace",
+        "domain": "development",
+        "description": "Inspect repository status, diffs, local commits and branches; stage explicit workspace-relative paths, create local branches, and commit staged changes through separate operator approvals. Remote operations are not exposed.",
+        "actions": (
+            "application.git.status",
+            "application.git.diff",
+            "application.git.recent_commits",
+            "application.git.list_branches",
+            "application.git.stage_paths",
+            "application.git.create_branch",
+            "application.git.commit",
+        ),
+        "companion": "git",
+    },
+    {
         "capability_id": "workflow.sequential",
         "name": "Multi-step workflows",
         "domain": "automation",

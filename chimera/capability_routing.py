@@ -56,6 +56,7 @@ _INTENT_TERMS: dict[str, tuple[str, ...]] = {
 
 _APPLICATION_HINTS: dict[str, tuple[str, ...]] = {
     "blender": ("blender", "3d scene", "3d model", "mesh", "render a scene"),
+    "git": ("git", "commit", "stage", "staging", "branch", "branches", "working tree", "repository status", "git diff"),
     "ghidra": (
         "ghidra", "reverse engineer", "reverse engineering", "disassemble",
         "decompile", "firmware analysis", "binary analysis", "extract strings",

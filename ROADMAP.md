@@ -163,7 +163,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 
 **Theme: Development Workflow Integration**
 
-- [ ] Git connector: status, diff, stage, commit (approval-gated), branch management
+- [x] Git connector: exact workspace-root scoping, status/diff/log/local branches, explicit-path staging, local branch creation and staged-only commits; all mutations require approval, with no remote operations
 - [ ] Shell/terminal connector: command execution with sandboxed subprocess isolation
 - [ ] Python/Node REPL connector: governed code execution with output capture
 - [ ] File-watcher integration: trigger agent analysis on file change events

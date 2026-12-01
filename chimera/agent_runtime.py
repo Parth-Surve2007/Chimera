@@ -2043,7 +2043,8 @@ class AgentRuntime:
 
         connector = None
         action = None
-        workspace = None
+        workspace_value = session.get("workspace")
+        workspace = Path(workspace_value) if workspace_value else None
         if tool_id.startswith("application."):
             from .applications.registry import get_application_registry
             from .applications.dispatch import decode_tool_id, validate_application_arguments, APPLICATION_READ_PERMISSIONS
@@ -2063,10 +2064,12 @@ class AgentRuntime:
             validate_application_arguments(action, arguments)
             permission = action.permission
             needs_approval = bool(action.requires_approval or permission not in APPLICATION_READ_PERMISSIONS)
+            if callable(getattr(connector, "execution_context", None)) and (
+                workspace is None or not workspace.is_dir()
+            ):
+                return {"status": "blocked", "error": "this application connector requires a valid selected workspace"}
         else:
             from .tools import tool_catalog
-            current = self.store.session(session_id)
-            workspace = Path(current["workspace"]) if current and current.get("workspace") else None
             if workspace is None or not workspace.is_dir():
                 return {"status": "blocked", "error": "a valid workspace is required"}
             spec = tool_catalog()["operations"].get(operation)
@@ -2150,7 +2153,13 @@ class AgentRuntime:
         })
         try:
             if connector is not None:
-                raw = connector.execute_action(action.action_id, arguments, approved=approved)
+                context_factory = getattr(connector, "execution_context", None)
+                execution_context = (
+                    context_factory(session_id, workspace)
+                    if callable(context_factory) else nullcontext()
+                )
+                with execution_context:
+                    raw = connector.execute_action(action.action_id, arguments, approved=approved)
                 status = raw.get("status", "completed") if isinstance(raw, dict) else "failed"
                 data = raw if isinstance(raw, dict) else {}
                 error = raw.get("error") if isinstance(raw, dict) else "connector returned a non-object result"

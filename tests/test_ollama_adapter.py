@@ -13,6 +13,27 @@ from chimera.providers.schemas import ApiDialect, GenerationRequest, NormalizedM
 from chimera.providers.usage import UniversalUsageAccountant
 from chimera.providers.tool_schemas import argument_schema, openai_tool
 
+def test_optional_object_property_keeps_its_nested_json_schema_required_list():
+    schema = argument_schema({
+        "payload": {
+            "type": "object",
+            "optional": True,
+            "properties": {
+                "name": "string",
+                "note": {"type": "string", "optional": True},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        }
+    })
+
+    assert schema["required"] == []
+    payload = schema["properties"]["payload"]
+    assert payload["required"] == ["name"]
+    assert "optional" not in payload
+    assert "optional" not in payload["properties"]["note"]
+
+
 
 class FakeResponse:
     def __init__(self, payload):
@@ -301,11 +322,13 @@ def test_agent_tool_schema_supports_application_and_nested_agent_tools():
     })
     assert app_tool["function"]["name"] == "application.blender.create_scene"
     assert app_tool["function"]["parameters"]["properties"]["recipe_json"]["type"] == "string"
+    assert app_tool["function"]["parameters"]["required"] == ["recipe_json", "output_path"]
     todo_schema = todo_tool["function"]["parameters"]["properties"]["todos"]
     assert todo_schema["type"] == "array"
     assert todo_schema["items"]["properties"]["status"]["enum"] == [
         "pending", "in_progress", "completed", "blocked"
     ]
+    assert todo_schema["items"]["required"] == ["content", "status"]
 
 
 def test_provider_registry_resolves_explicit_ollama_local_profile():

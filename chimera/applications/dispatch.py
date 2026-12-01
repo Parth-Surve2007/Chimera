@@ -22,6 +22,9 @@ _TYPE_MAP: dict[str, type] = {
     "bool": bool,
     "number": float,
     "float": float,
+    "array": list,
+    "object": dict,
+    "dict": dict,
 }
 
 # Read-only application permissions — actions with these permissions do NOT require
@@ -30,6 +33,7 @@ APPLICATION_READ_PERMISSIONS = {
     "ghidra.read",
     "rea.read",
     "browser.read",
+    "git.read",
 }
 
 
@@ -105,22 +109,72 @@ def application_tool_catalog(registry) -> list[dict[str, Any]]:
     return tools
 
 
-def validate_application_arguments(action, arguments: dict[str, Any]) -> None:
-    """Validate ``arguments`` against the declared schema of ``action``.
+def _validate_argument_value(
+    action_id: str,
+    argument_path: str,
+    value: Any,
+    specification: Any,
+) -> None:
+    """Validate one compact or JSON-Schema-like application argument declaration."""
+    if isinstance(specification, str):
+        type_name = specification.casefold()
+        constraints = {}
+    elif isinstance(specification, dict):
+        type_name = str(specification.get("type", "")).casefold()
+        constraints = specification
+    else:
+        return
 
-    Raises ``ValueError`` on unknown keys or type mismatches.
-    Missing optional keys are allowed (schema defines required keys only).
+    expected_type = _TYPE_MAP.get(type_name)
+    if expected_type is int:
+        valid = type(value) is int
+    elif expected_type is float:
+        valid = type(value) in {int, float}
+    elif expected_type is bool:
+        valid = type(value) is bool
+    elif expected_type is not None:
+        valid = isinstance(value, expected_type)
+    else:
+        valid = True
+    if not valid:
+        raise ValueError(
+            f"Argument '{argument_path}' for action '{action_id}' "
+            f"must be {type_name or 'a valid value'}, got {type(value).__name__}"
+        )
+
+    if type_name == "array" and isinstance(value, list):
+        minimum = constraints.get("minItems")
+        maximum = constraints.get("maxItems")
+        if type(minimum) is int and len(value) < minimum:
+            raise ValueError(
+                f"Argument '{argument_path}' for action '{action_id}' must contain at least {minimum} items"
+            )
+        if type(maximum) is int and len(value) > maximum:
+            raise ValueError(
+                f"Argument '{argument_path}' for action '{action_id}' must contain at most {maximum} items"
+            )
+        item_spec = constraints.get("items")
+        if item_spec is not None:
+            for index, item in enumerate(value):
+                _validate_argument_value(
+                    action_id, f"{argument_path}[{index}]", item, item_spec
+                )
+
+
+def validate_application_arguments(action, arguments: dict[str, Any]) -> None:
+    """Validate arguments against an action's compact or JSON-Schema-like contract.
+
+    Raises ValueError for unknown keys, invalid types or violated array bounds.
+    Missing keys remain optional; connectors reject missing values that an
+    individual action cannot execute without.
     """
-    schema: dict[str, str] = action.arguments_schema
+    schema: dict[str, Any] = action.arguments_schema
     unknown = set(arguments) - set(schema)
     if unknown:
         raise ValueError(f"Unexpected arguments for action '{action.action_id}': {unknown}")
-    for arg_name, type_name in schema.items():
+    for arg_name, specification in schema.items():
         if arg_name not in arguments:
-            continue  # optional — connectors handle missing args internally
-        expected_type = _TYPE_MAP.get(type_name if isinstance(type_name, str) else str(type_name))
-        if expected_type is not None and not isinstance(arguments[arg_name], expected_type):
-            raise ValueError(
-                f"Argument '{arg_name}' for action '{action.action_id}' "
-                f"must be {type_name}, got {type(arguments[arg_name]).__name__}"
-            )
+            continue
+        _validate_argument_value(
+            action.action_id, arg_name, arguments[arg_name], specification
+        )

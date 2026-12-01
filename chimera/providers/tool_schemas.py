@@ -36,15 +36,31 @@ def _normalize_spec(spec: Any) -> dict[str, Any]:
         return {"type": "array", "items": _normalize_spec(item_spec)}
     if isinstance(spec, dict):
         if "type" in spec:
-            normalized = dict(spec)
+            # "optional" is Chimera's property-level contract metadata; it is
+            # removed before the provider receives the JSON Schema.
+            explicit_required = spec.get("required")
+            normalized = {key: value for key, value in spec.items() if key != "optional"}
             type_value = normalized.get("type")
             if isinstance(type_value, str):
                 normalized["type"] = _TYPE_ALIASES.get(type_value.casefold(), type_value)
             if isinstance(normalized.get("properties"), dict):
+                raw_properties = normalized["properties"]
                 normalized["properties"] = {
                     str(key): _normalize_spec(value)
-                    for key, value in normalized["properties"].items()
+                    for key, value in raw_properties.items()
                 }
+                if isinstance(explicit_required, list):
+                    normalized["required"] = [
+                        str(key) for key in explicit_required
+                    ]
+                else:
+                    required = [
+                        str(key)
+                        for key, value in raw_properties.items()
+                        if not (isinstance(value, dict) and value.get("optional") is True)
+                    ]
+                    if required:
+                        normalized["required"] = required
             if isinstance(normalized.get("items"), (str, list, dict, type)):
                 normalized["items"] = _normalize_spec(normalized["items"])
             return normalized
@@ -54,6 +70,11 @@ def _normalize_spec(spec: Any) -> dict[str, Any]:
                 str(key): _normalize_spec(value)
                 for key, value in spec.items()
             },
+            "required": [
+                str(key)
+                for key, value in spec.items()
+                if not (isinstance(value, dict) and value.get("optional") is True)
+            ],
             "additionalProperties": False,
         }
     return {}
@@ -69,6 +90,11 @@ def argument_schema(arguments: Any) -> dict[str, Any]:
             str(name): _normalize_spec(spec)
             for name, spec in arguments.items()
         },
+        "required": [
+            str(name)
+            for name, spec in arguments.items()
+            if not (isinstance(spec, dict) and spec.get("optional") is True)
+        ],
         "additionalProperties": False,
     }
 
