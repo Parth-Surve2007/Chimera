@@ -361,7 +361,7 @@ class ActionVerifier:
             return self._failed(
                 verifier_id,
                 "Independently extracted Word paragraphs do not match the requested title and content.",
-                {"path": str(target), "paragraph_count": len(paragraphs), "expected_paragraph_count": len(expected_paragraphs), "extracted_preview": paragraphs[:12]},
+                {"path": str(target), "paragraph_count": len(paragraphs), "expected_paragraph_count": len(expected_paragraphs), "extracted_preview": [item[:240] for item in paragraphs[:8]]},
             )
         return VerificationResult(
             "verified", verifier_id,
