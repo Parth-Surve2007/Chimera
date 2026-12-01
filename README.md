@@ -450,6 +450,8 @@ chimera/
 ├── local_model.py          # Local llama.cpp reasoning and prompt construction
 ├── model_hub.py            # Model profiles and explicit provider selection
 ├── tools.py                # Bounded workspace tools
+├── task_execution.py       # Durable task, checklist and tool-evidence ledger
+├── task_planning.py        # Versioned dependency plans and evidence-gated step transitions
 ├── documents.py            # Word document generation
 ├── pdf_documents.py        # PDF generation and verification
 ├── builtin_capabilities.py # First-party capability inventory
