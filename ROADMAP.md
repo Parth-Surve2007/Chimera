@@ -126,8 +126,8 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Distinguish long-term goals, project milestones and individual task runs; completion requires operator-supplied evidence and is never inferred from an assistant message or task state
 - [x] Attach bounded active/paused goal summaries to local model reasoning as ephemeral read-only context; do not send persistent goals to hosted providers by default
 - [ ] Add semantic, project-scoped goal retrieval and operator-controlled context sharing for hosted models
-- [ ] Dependency-aware plan visualization in UI (task graph, prerequisites, approvals, and evidence)
-- [ ] Dynamic capability routing that exposes only the smallest relevant tool set to compact local models
+- [x] Dependency-aware plan visualization in UI (task graph, prerequisites, approvals, and evidence)
+- [x] Dynamic capability routing that exposes only the smallest relevant tool set to compact local models
 - [ ] Parallel task execution with safety barriers
 - [ ] Agent-generated sub-task delegation (spawn governed sub-agents)
 - [ ] Token-budget awareness: estimate and report context costs before long tasks
