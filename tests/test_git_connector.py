@@ -425,6 +425,16 @@ def test_agent_runtime_requires_approval_before_git_staging(repository, tmp_path
     assert any(event.event_type == "tool.permission.required" for event in events)
     assert any(event.event_type == "tool.permission.granted" for event in events)
     assert any(event.event_type == "tool.completed" for event in events)
+    task = runtime.task_store.latest_for_session(session_id)
+    assert task is not None
+    step = next(
+        item for item in runtime.task_store.steps(task.task_id)
+        if item.get("invocation_id") == "git-stage-1"
+    )
+    verification = runtime.task_store.verification_for_step(task.task_id, step["step_id"])
+    assert verification is not None
+    assert verification["status"] == "verified"
+    assert verification["verifier_id"] == "application.git.stage_paths.postcondition"
 
 
 def test_workflow_git_read_receives_workspace_execution_context(repository, tmp_path, monkeypatch):
@@ -448,6 +458,8 @@ def test_workflow_git_read_receives_workspace_execution_context(repository, tmp_
 
     assert result["status"] == "completed"
     assert result["data"]["repository_scope"] == "selected_workspace_root"
+    assert result["verification"]["status"] == "verified"
+    assert result["verification"]["verifier_id"] == "application.git.status.postcondition"
 
     blocked = runtime.execute_workflow_tool(
         session_id,
