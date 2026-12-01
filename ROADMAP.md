@@ -142,7 +142,9 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Keep hosted-model goal sharing disabled by default and persist an explicit opt-in per conversation.
 - [x] Share only up to three bounded goal summaries after opt-in; never attach workspace paths, files, evidence references, task state, tool history or transcript through this setting.
 - [x] Record sharing changes as metadata-only runtime events.
-- [ ] Optional local embedding reranker when an operator-configured local embedding model is available; no automatic model downloads or hosted embedding calls.
+- [x] Optional local Ollama embedding reranker for a bounded project-scoped candidate pool; model must already be installed and is selected explicitly in Goals & Ambitions.
+- [x] Cache goal vectors in SQLite by model and indexed-content hash; edited goals invalidate only their own cached vectors.
+- [x] Enforce loopback-only `127.0.0.1:11434` access, refuse missing models without pulling, and fall back to offline lexical ranking on timeout, unavailable service or invalid vectors.
 
 **Retrieval boundary:** the current ranker is deterministic and fully offline. It is an explainable relevance foundation, not a claim of neural-embedding semantic search.
 
