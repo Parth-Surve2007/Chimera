@@ -164,7 +164,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 **Theme: Development Workflow Integration**
 
 - [x] Git connector: exact workspace-root scoping, status/diff/log/local branches, explicit-path staging, local branch creation and staged-only commits; all mutations require approval, with no remote operations
-- [ ] Shell/terminal connector: command execution with sandboxed subprocess isolation
+- [x] Local container sandbox: explicit argv in pre-installed local Docker images, no network or image pulls, read-only workspace/root filesystem, non-root identity, resource bounds and approval-gated execution
 - [ ] Python/Node REPL connector: governed code execution with output capture
 - [ ] File-watcher integration: trigger agent analysis on file change events
 - [ ] Dependency vulnerability scanning (pip-audit / npm audit wrappers)
@@ -234,7 +234,8 @@ These constraints are non-negotiable at every phase:
 | Experience learning | ✅ | 🟡 | ✅ | 🟡 (proposals, not executable replay) |
 | Cross-capability sequential workflows | ✅ | ✅ | ✅ | 🟡 |
 | Parallel task execution | 🔴 | 🔴 | 🟡 | 🔴 |
-| Git connector | 🔴 | 🔴 | 🟡 | 🔴 |
+| Git connector | ✅ | ✅ | ✅ | 🟡 (workspace-local operations; no remote actions) |
+| Container sandbox | ✅ | ✅ | ✅ | 🟡 (requires local Docker Engine and pre-installed images) |
 | Browser connector | ✅ | ✅ | ✅ | 🟡 (requires local browser/runtime) |
 | Skill library versioning and approved replay | 🔴 | 🔴 | 🟡 | 🔴 |
 

@@ -55,15 +55,17 @@ def get_application_registry() -> ApplicationRegistry:
     global _GLOBAL_APP_REGISTRY
     if _GLOBAL_APP_REGISTRY is None:
         _GLOBAL_APP_REGISTRY = ApplicationRegistry()
-        # Auto-register built-in connectors (Ghidra, REA)
+        # Auto-register built-in local application connectors
         from .connectors.ghidra_connector import GhidraConnector
         from .connectors.rea_connector import ReaConnector
         from .connectors.blender_connector import BlenderConnector
         from .connectors.browser_connector import BrowserConnector
         from .connectors.git_connector import GitConnector
+        from .connectors.sandbox_connector import ContainerSandboxConnector
         _GLOBAL_APP_REGISTRY.register(GhidraConnector())
         _GLOBAL_APP_REGISTRY.register(ReaConnector())
         _GLOBAL_APP_REGISTRY.register(BlenderConnector())
         _GLOBAL_APP_REGISTRY.register(BrowserConnector())
         _GLOBAL_APP_REGISTRY.register(GitConnector())
+        _GLOBAL_APP_REGISTRY.register(ContainerSandboxConnector())
     return _GLOBAL_APP_REGISTRY

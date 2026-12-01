@@ -98,6 +98,18 @@ BUILTIN_CAPABILITIES = (
         "companion": "git",
     },
     {
+        "capability_id": "development.sandbox",
+        "name": "Local container sandbox",
+        "domain": "development",
+        "description": "Run explicit argument vectors in already-installed local Linux container images with no network, a read-only workspace, a read-only root filesystem, unprivileged execution and bounded resources. Every run requires operator approval.",
+        "actions": (
+            "application.sandbox.list_images",
+            "application.sandbox.inspect_image",
+            "application.sandbox.run",
+        ),
+        "companion": "docker",
+    },
+    {
         "capability_id": "workflow.sequential",
         "name": "Multi-step workflows",
         "domain": "automation",
