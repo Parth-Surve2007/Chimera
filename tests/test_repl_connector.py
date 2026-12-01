@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import io
 import json
-from pathlib import Path
 
 import pytest
 
@@ -11,6 +10,8 @@ from chimera.applications.dispatch import (
     APPLICATION_READ_PERMISSIONS,
     application_tool_catalog,
 )
+from chimera.builtin_capabilities import BUILTIN_CAPABILITIES
+from chimera.capability_routing import _APPLICATION_HINTS
 from chimera.applications.registry import ApplicationRegistry
 from chimera.providers.tool_schemas import openai_tool
 
@@ -280,3 +281,16 @@ def test_code_and_timeout_bounds_are_checked_before_execution(repl_env):
     assert "12000" in large["error"]
     assert bad_timeout["status"] == "failed"
     assert "timeout_seconds" in bad_timeout["error"]
+
+
+def test_builtin_inventory_and_intent_router_include_repl():
+    by_id = {item["capability_id"]: item for item in BUILTIN_CAPABILITIES}
+    assert "development.repl" in by_id
+    assert by_id["development.repl"]["actions"] == (
+        "application.repl.start",
+        "application.repl.execute",
+        "application.repl.status",
+        "application.repl.stop",
+    )
+    assert "python interpreter" in _APPLICATION_HINTS["repl"]
+    assert "node repl" in _APPLICATION_HINTS["repl"]
