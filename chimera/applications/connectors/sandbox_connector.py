@@ -293,36 +293,33 @@ class ContainerSandboxConnector(BaseApplicationConnector):
             return False
 
     def discover(self) -> ApplicationManifest:
+        """Discover the CLI without starting a daemon probe during tool catalog construction."""
         executable = self._find_executable()
         self.manifest.is_installed = executable is not None
         self.manifest.installation_path = str(Path(executable).parent) if executable else None
         self.manifest.metadata["executable"] = executable
-        self.manifest.metadata["endpoint_kind"] = "local_named_pipe" if os.name == "nt" else "local_unix_socket"
+        self.manifest.metadata["endpoint_kind"] = (
+            "local_named_pipe" if os.name == "nt" else "local_unix_socket"
+        )
+        self.manifest.is_running = False
         if not executable:
-            self.manifest.is_running = False
+            self.manifest.metadata["engine_status"] = "unavailable"
             self.manifest.metadata["availability_reason"] = "Docker CLI is not installed"
             return self.manifest
         if not self._endpoint_available():
-            self.manifest.is_running = False
-            self.manifest.metadata["availability_reason"] = "Fixed local Docker Engine endpoint is unavailable"
+            self.manifest.metadata["engine_status"] = "unavailable"
+            self.manifest.metadata["availability_reason"] = (
+                "Fixed local Docker Engine endpoint is unavailable"
+            )
             return self.manifest
 
-        info = self._run_cli(["info", "--format", "{{.OSType}}"], timeout=3, max_capture=1024)
-        engine_os = info["stdout"].strip().casefold()
-        self.manifest.is_running = info["returncode"] == 0 and engine_os == "linux"
-        if self.manifest.is_running:
-            version = self._run_cli(["version", "--format", "{{.Server.Version}}"], timeout=8, max_capture=1024)
-            self.manifest.detected_version = version["stdout"].strip() or None
-            self.manifest.metadata.pop("availability_reason", None)
-            self.manifest.metadata["container_os"] = "linux"
-        elif info["returncode"] == 0:
-            self.manifest.metadata["availability_reason"] = (
-                f"Docker engine reported {engine_os or 'an unknown OS'}; Linux containers are required"
-            )
-        else:
-            self.manifest.metadata["availability_reason"] = (
-                info["stderr"].strip()[:500] or "Local Docker Engine is unavailable"
-            )
+        # Catalog construction is passive and may happen during unrelated
+        # connector workflows. Verify the daemon only when a sandbox action
+        # is explicitly requested, not on every chat turn.
+        self.manifest.metadata["engine_status"] = "not_probed"
+        self.manifest.metadata["availability_reason"] = (
+            "Local Docker Engine is verified when a sandbox action is requested"
+        )
         return self.manifest
 
     @contextmanager
@@ -349,12 +346,30 @@ class ContainerSandboxConnector(BaseApplicationConnector):
         return root
 
     def _require_engine(self) -> None:
+        if not self._endpoint_available():
+            self.manifest.is_running = False
+            self.manifest.metadata["engine_status"] = "unavailable"
+            self.manifest.metadata["availability_reason"] = (
+                "Fixed local Docker Engine endpoint is unavailable"
+            )
+            raise RuntimeError(self.manifest.metadata["availability_reason"])
         result = self._run_cli(["info", "--format", "{{.OSType}}"], timeout=8, max_capture=1024)
         if result["returncode"] != 0 or result["timed_out"]:
             detail = result["stderr"].strip()[:700] or "local Docker Engine is unavailable"
+            self.manifest.is_running = False
+            self.manifest.metadata["engine_status"] = "unavailable"
+            self.manifest.metadata["availability_reason"] = detail
             raise RuntimeError(detail)
         if result["stdout"].strip().casefold() != "linux":
-            raise RuntimeError("Docker Engine must be running in Linux-container mode")
+            self.manifest.is_running = False
+            self.manifest.metadata["engine_status"] = "unsupported"
+            self.manifest.metadata["availability_reason"] = (
+                "Docker Engine must be running in Linux-container mode"
+            )
+            raise RuntimeError(self.manifest.metadata["availability_reason"])
+        self.manifest.is_running = True
+        self.manifest.metadata["engine_status"] = "running"
+        self.manifest.metadata.pop("availability_reason", None)
 
     def _inspect_image(self, image_id: Any) -> dict[str, Any]:
         if not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id):
