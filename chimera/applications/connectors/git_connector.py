@@ -230,12 +230,17 @@ class GitConnector(BaseApplicationConnector):
             "LANG": "C",
         })
 
+        extra_config_args = [
+            token
+            for setting in extra_config
+            for token in ("-c", setting)
+        ]
         command = [
             executable,
             "-c", "core.fsmonitor=false",
             "-c", "color.ui=false",
             "-c", "diff.external=",
-            *extra_config,
+            *extra_config_args,
             *arguments,
         ]
         process = subprocess.Popen(
