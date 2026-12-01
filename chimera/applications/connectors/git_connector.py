@@ -659,9 +659,22 @@ class GitConnector(BaseApplicationConnector):
                 }[action_id]
                 changed = [key for key in compare_keys if fresh.get(key) != data.get(key)]
                 if changed:
+                    observed = {}
+                    for key in changed:
+                        value = fresh.get(key)
+                        if key == "diff":
+                            observed["diff_sha256"] = hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
+                            observed["diff_bytes"] = len(str(value or "").encode("utf-8"))
+                        elif key in {"changed_paths", "branches"} and isinstance(value, list):
+                            observed[key] = value[:24]
+                            observed[f"{key}_count"] = len(value)
+                        elif key == "commits" and isinstance(value, list):
+                            observed[key] = value[:8]
+                        else:
+                            observed[key] = value
                     return VerificationResult(
                         "unknown", verifier_id,
-                        {"changed_fields": changed, "observed": {key: fresh.get(key) for key in compare_keys}},
+                        {"changed_fields": changed, "observed": observed},
                         "Git state changed or differed between the action and its independent read-back.",
                     )
                 return VerificationResult(
