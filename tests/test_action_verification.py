@@ -121,7 +121,7 @@ def test_docx_is_independently_reopened_and_paragraphs_are_compared(tmp_path):
     arguments = {
         "path": "report.docx",
         "title": "  Project Report  ",
-        "content": "# Summary\\n\\nFirst paragraph.\\nSecond line.\\n\\n- Item one\\n- Item two",
+        "content": "# Summary\n\nFirst paragraph.\nSecond line.\n\n- Item one\n- Item two",
     }
     result = tools.run("create_document", arguments, approved=True)
     verification = _verify(ActionVerifier(), "workspace.create_document", arguments, result, workspace)
@@ -140,7 +140,7 @@ def test_pdf_is_independently_reopened_and_extracted_text_is_compared(tmp_path):
     arguments = {
         "path": "report.pdf",
         "title": "  Project Report  ",
-        "content": "First paragraph.\\nSecond line.",
+        "content": "First paragraph.\nSecond line.",
     }
     result = tools.run("create_pdf", arguments, approved=True)
     verification = _verify(ActionVerifier(), "workspace.create_pdf", arguments, result, workspace)
