@@ -2578,7 +2578,13 @@ class MainWindow:
         self.live_event_count = event.sequence
         self.live_events.append((event.event_type, event.payload))
         self.live_events = self.live_events[-100:]
-        if self.current_view == "chat" and self.task_busy:
+        if self.current_view == "chat" and event.event_type == "workspace.watch.change_detected":
+            try:
+                count = int(event.payload.get("count", 0))
+                self.page.run_task(self._notify_workspace_watch, count)
+            except Exception:
+                pass
+        elif self.current_view == "chat" and self.task_busy:
             try:
                 callback = (
                     self._refresh_live_feed_after_tool
@@ -2589,6 +2595,13 @@ class MainWindow:
             except Exception:
                 pass
 
+    async def _notify_workspace_watch(self, count: int):
+        if self.current_view != "chat":
+            return
+        count = max(0, min(int(count), 100))
+        if count:
+            suffix = "" if count == 1 else "s"
+            self._toast(f"{count} workspace file change{suffix} queued for review.")
     async def _refresh_live_feed_after_tool(self):
         await self._update_live_status()
         self._refresh_chat_feed()
