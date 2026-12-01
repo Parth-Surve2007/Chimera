@@ -471,9 +471,6 @@ class GoalStore:
         if not candidates:
             return []
 
-        query_counts: dict[str, int] = {}
-        for token in query_tokens:
-            query_counts[token] = query_counts.get(token, 0) + 1
         unique_query = set(query_tokens)
         field_weights = {
             "title": 5.0,
@@ -521,7 +518,7 @@ class GoalStore:
             priority_rank = {"critical": 0, "high": 1, "normal": 2, "low": 3}.get(goal.priority, 4)
             ranked.append((score, priority_rank, goal.updated_at, goal))
 
-        ranked.sort(key=lambda item: (-item[0], item[1], item[2]), reverse=False)
+        ranked.sort(key=lambda item: (item[0], -item[1], item[2]), reverse=True)
         return [item[3] for item in ranked[:limit]]
 
     def hosted_context_sharing_enabled(self, session_id: str) -> bool:
