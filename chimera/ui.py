@@ -520,6 +520,8 @@ class MainWindow:
             action = str(step.get("action") or "unknown action")
             outputs = step.get("expected_result_fields") or []
             step_lines.append(f"{position}. {action}" + (f" → {', '.join(str(value) for value in outputs[:5])}" if outputs else ""))
+        validation_status = str(item.get("validation_status") or "not_run")
+        validation_report = item.get("validation_report") if isinstance(item.get("validation_report"), dict) else {}
         detail = "\n".join(step_lines) or "No reusable steps stored."
         if lessons:
             detail += "\n\nLEARNED PITFALLS\n" + "\n".join(
@@ -561,8 +563,6 @@ class MainWindow:
         if proposed:
             tags.append("VALIDATION " + validation_status.upper())
 
-        validation_status = str(item.get("validation_status") or "not_run")
-        validation_report = item.get("validation_report") if isinstance(item.get("validation_report"), dict) else {}
         if proposed:
             if validation_status == "passed":
                 validation_button = ft.TextButton(
