@@ -336,7 +336,7 @@ class WorkspaceFileWatcher:
             raise ValueError(f"max_events must be between 1 and {_MAX_POLL_EVENTS}")
         if type(wait_seconds) is not int or not 0 <= wait_seconds <= _MAX_WAIT_SECONDS:
             raise ValueError(f"wait_seconds must be between 0 and {_MAX_WAIT_SECONDS}")
-        if wait_seconds and not record.events:
+        if wait_seconds:
             deadline = time.monotonic() + wait_seconds
             while time.monotonic() < deadline:
                 with record.lock:
