@@ -140,8 +140,14 @@ class ActionVerifier:
 
         root = Path(root).resolve(strict=True)
         start = Path(base).resolve(strict=True) if base is not None else root
+        if base is None and root == Path(root.anchor).resolve() and parts and parts[0].casefold() == "desktop":
+            from .tools import WorkspaceTools
+            start = WorkspaceTools._known_desktop_directory().resolve(strict=True)
+            parts = parts[1:]
         if start != root and root not in start.parents:
             raise ValueError("verification base is outside the selected workspace")
+        if not parts and not allow_dot and start == root:
+            raise ValueError("path must identify a concrete item")
 
         target = start
         for part in parts:
@@ -156,6 +162,17 @@ class ActionVerifier:
         if resolved != root and root not in resolved.parents:
             raise ValueError("verified path resolved outside the selected workspace")
         return resolved
+
+    def _operation_target(self, root: Path, arguments: dict[str, Any], data: dict[str, Any]) -> Path:
+        """Bind the tool's requested path to the workspace-relative path it reported."""
+        requested = self._safe_location(root, arguments.get("path"))
+        reported_value = data.get("path")
+        if not isinstance(reported_value, str) or not reported_value.strip():
+            return requested
+        reported = self._safe_location(root, reported_value)
+        if requested != reported:
+            raise ValueError("the action-reported path does not resolve to the requested target")
+        return reported
 
     def _verify_workspace(
         self,
@@ -174,12 +191,11 @@ class ActionVerifier:
                 return self._unknown(verifier_id, "The selected workspace is no longer a directory.")
 
             if operation in {"create_file", "read_text", "inspect_file"}:
-                relative = arguments.get("path")
-                target = self._safe_location(root, relative)
+                target = self._operation_target(root, arguments, data)
                 return self._verify_file_operation(operation, arguments, data, target)
 
             if operation in {"create_document", "create_pdf"}:
-                target = self._safe_location(root, arguments.get("path"))
+                target = self._operation_target(root, arguments, data)
                 if operation == "create_document":
                     return self._verify_docx(arguments, data, target)
                 return self._verify_pdf(arguments, data, target)
@@ -194,7 +210,7 @@ class ActionVerifier:
                 return self._verify_created_file(verifier_id, target, arguments.get("content"), data)
 
             if operation == "edit_file":
-                target = self._safe_location(root, arguments.get("path"))
+                target = self._operation_target(root, arguments, data)
                 return self._verify_edit_file(arguments, data, target)
 
             if operation == "list_files":
