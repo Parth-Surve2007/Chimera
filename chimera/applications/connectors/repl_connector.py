@@ -12,6 +12,7 @@ import contextvars
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import tempfile
@@ -601,7 +602,7 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         image_id = arguments.get("image_id")
         if not isinstance(language, str) or language not in {"python", "node"}:
             raise ValueError("language must be either python or node")
-        if not isinstance(image_id, str) or not __import__("re").fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             raise ValueError("image_id must be a full sha256 image ID returned by the local sandbox")
         summary = {
             "permission": "repl.execute",
@@ -618,7 +619,6 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         }
         if not approved:
             return {"status": "awaiting_approval", **summary}
-        self._sandbox._require_engine()
         record = self._start_container(owner_session_id, root, language, image_id)
         return {
             "status": "completed",
@@ -658,6 +658,7 @@ class PythonNodeReplConnector(BaseApplicationConnector):
             if record.process.poll() is not None:
                 self._terminate_record(record)
                 return {"status": "failed", "error": "REPL process exited before the cell could run"}
+            record.last_used_at = time.monotonic()
             try:
                 payload = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
                 record.process.stdin.write(payload)
