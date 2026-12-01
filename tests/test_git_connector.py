@@ -332,7 +332,8 @@ def test_git_verification_reinspects_staged_index_branch_and_commit(repository):
     staged = _run(connector, root, "stage_paths", stage_arguments, approved=True)
     stage_check = _verify(connector, root, "stage_paths", stage_arguments, staged)
     assert stage_check.status == "verified"
-    assert stage_check.evidence["comparison"] == "fresh_git_index_inspection"
+    assert stage_check.evidence["comparison"] == "fresh_git_index_and_worktree_inspection"
+    assert stage_check.evidence["worktree_matches_index"] == ["verified.txt"]
 
     branch_arguments = {"branch_name": "feature/verified-state"}
     created = _run(connector, root, "create_branch", branch_arguments, approved=True)
