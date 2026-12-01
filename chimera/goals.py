@@ -8,6 +8,7 @@ marks a goal completed.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -126,6 +127,12 @@ class GoalStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_chimera_goal_events_goal
                     ON chimera_goal_events(goal_id, created_at);
+                CREATE TABLE IF NOT EXISTS chimera_goal_context_preferences (
+                    session_id TEXT PRIMARY KEY,
+                    hosted_sharing_enabled INTEGER NOT NULL DEFAULT 0
+                        CHECK(hosted_sharing_enabled IN (0,1)),
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -396,6 +403,151 @@ class GoalStore:
             )
             for row in rows
         ]
+
+    @staticmethod
+    def _retrieval_tokens(value: str) -> list[str]:
+        """Normalize query and goal text for deterministic, offline relevance ranking."""
+        stop_words = {
+            "a", "an", "and", "are", "as", "at", "be", "been", "but", "by",
+            "for", "from", "has", "have", "how", "i", "in", "into", "is",
+            "it", "its", "me", "my", "of", "on", "or", "our", "please",
+            "that", "the", "their", "them", "there", "this", "to", "was",
+            "we", "what", "when", "where", "which", "who", "with", "you",
+            "your",
+        }
+        tokens = re.findall(r"[^\W_]{2,}", str(value or "").casefold(), flags=re.UNICODE)
+        normalized = []
+        for token in tokens:
+            if token in stop_words:
+                continue
+            if token in {"delegation", "delegated", "delegating"}:
+                token = "delegate"
+            elif token.endswith("ies") and len(token) > 5:
+                token = token[:-3] + "y"
+            elif token.endswith("ing") and len(token) > 6:
+                token = token[:-3]
+                if len(token) > 2 and token[-1] == token[-2]:
+                    token = token[:-1]
+            elif token.endswith("ed") and len(token) > 5:
+                token = token[:-2]
+            elif token.endswith("s") and len(token) > 4 and not token.endswith("ss"):
+                token = token[:-1]
+            if token and token not in stop_words:
+                normalized.append(token)
+        return normalized
+
+    def search_relevant(
+        self,
+        query: str,
+        *,
+        project: str = "",
+        limit: int = 3,
+    ) -> list[Goal]:
+        """Return active/paused goals ranked against a query inside one project.
+
+        Ranking is fully local and deterministic: title, tags, success criteria,
+        and description receive weighted term/phrase scores. It deliberately
+        does not call a hosted embedding API or download an embedding model.
+        An empty project selects only explicitly global goals.
+        """
+        if not isinstance(query, str):
+            raise ValueError("query must be text")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 10:
+            raise ValueError("limit must be an integer between 1 and 10")
+        project = _optional_text(project, "project", 160)
+        query_tokens = self._retrieval_tokens(query[:4000])
+        if not query_tokens:
+            return []
+
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM chimera_goals "
+                "WHERE lower(project)=lower(?) AND status IN ('active','paused') "
+                "ORDER BY updated_at DESC LIMIT 500",
+                (project,),
+            ).fetchall()
+        candidates = [self._decode(row) for row in rows]
+        candidates = [goal for goal in candidates if goal is not None]
+        if not candidates:
+            return []
+
+        query_counts: dict[str, int] = {}
+        for token in query_tokens:
+            query_counts[token] = query_counts.get(token, 0) + 1
+        unique_query = set(query_tokens)
+        field_weights = {
+            "title": 5.0,
+            "tags": 3.6,
+            "success_criteria": 2.8,
+            "description": 1.8,
+        }
+        priority_bonus = {"critical": 0.8, "high": 0.45, "normal": 0.15, "low": 0.0}
+        ranked: list[tuple[float, int, str, Goal]] = []
+        for goal in candidates:
+            fields = {
+                "title": goal.title,
+                "tags": " ".join(goal.tags),
+                "success_criteria": " ".join(goal.success_criteria),
+                "description": goal.description,
+            }
+            token_sets = {
+                name: set(self._retrieval_tokens(value))
+                for name, value in fields.items()
+            }
+            matched: set[str] = set()
+            score = 0.0
+            for token in unique_query:
+                for field_name, tokens in token_sets.items():
+                    if token in tokens:
+                        matched.add(token)
+                        frequency = self._retrieval_tokens(fields[field_name]).count(token)
+                        score += field_weights[field_name] * min(1.0 + 0.15 * max(0, frequency - 1), 1.6)
+            if not matched:
+                continue
+            coverage = len(matched) / max(1, len(unique_query))
+            normalized_query = " ".join(query_tokens)
+            normalized_title = " ".join(self._retrieval_tokens(goal.title))
+            normalized_text = " ".join(
+                self._retrieval_tokens(" ".join(fields.values()))
+            )
+            if normalized_query and normalized_query in normalized_title:
+                score += 5.0
+            elif normalized_query and normalized_query in normalized_text:
+                score += 2.0
+            score *= 0.55 + 0.45 * coverage
+            score += priority_bonus.get(goal.priority, 0.0)
+            if goal.status == "active":
+                score += 0.2
+            priority_rank = {"critical": 0, "high": 1, "normal": 2, "low": 3}.get(goal.priority, 4)
+            ranked.append((score, priority_rank, goal.updated_at, goal))
+
+        ranked.sort(key=lambda item: (-item[0], item[1], item[2]), reverse=False)
+        return [item[3] for item in ranked[:limit]]
+
+    def hosted_context_sharing_enabled(self, session_id: str) -> bool:
+        session_id = _required_text(session_id, "session_id", 128)
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT hosted_sharing_enabled FROM chimera_goal_context_preferences "
+                "WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+        return bool(row["hosted_sharing_enabled"]) if row is not None else False
+
+    def set_hosted_context_sharing(self, session_id: str, enabled: bool) -> None:
+        session_id = _required_text(session_id, "session_id", 128)
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO chimera_goal_context_preferences
+                   (session_id, hosted_sharing_enabled, updated_at)
+                   VALUES(?,?,?)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                       hosted_sharing_enabled=excluded.hosted_sharing_enabled,
+                       updated_at=excluded.updated_at""",
+                (session_id, int(enabled), _now()),
+            )
 
     def stats(self) -> dict[str, int]:
         with self._connect() as db:
