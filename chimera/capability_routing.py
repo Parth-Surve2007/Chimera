@@ -21,16 +21,16 @@ _INTENT_TERMS: dict[str, tuple[str, ...]] = {
     "workspace_write": (
         "create", "write", "edit", "modify", "change", "update", "implement",
         "fix", "refactor", "generate", "add", "remove", "delete", "rename",
-        "patch", "save", "overwrite",
+        "patch", "save", "overwrite", "make", "build",
     ),
     "terminal": (
         "terminal", "shell", "powershell", "command prompt", "command line",
         "run", "execute", "pytest", "test", "tests", "compile", "install",
-        "npm", "pip", "venv", "git", "script", "debug", "lint",
+        "npm", "pip", "venv", "git", "script", "debug", "lint", "build",
     ),
     "desktop_discovery": (
-        "desktop", "application", "applications", "app", "launch", "open app",
-        "start app", "installed apps", "installed applications",
+        "desktop", "launch", "open app", "open application", "launch application",
+        "start app", "installed app", "installed applications",
     ),
     "desktop_observe": (
         "window", "screen", "screenshot", "inspect controls", "inspect window",
@@ -41,7 +41,8 @@ _INTENT_TERMS: dict[str, tuple[str, ...]] = {
         "draw", "drag", "enter text", "operate",
     ),
     "documents": (
-        "document", "docx", "word", "report", "resume", "letter", "memo",
+        "document", "docx", "word", "resume", "letter", "memo",
+        "create report", "write report", "generate report",
     ),
     "pdf": ("pdf",),
     "spreadsheets": (
@@ -60,8 +61,9 @@ _APPLICATION_HINTS: dict[str, tuple[str, ...]] = {
     ),
     "github": ("github", "pull request", "pull requests", "github issue"),
     "libreoffice": (
-        "libreoffice", "writer", "calc", "impress", "excel workbook",
-        "word document", "powerpoint presentation",
+        "libreoffice", "writer", "calc", "impress", "excel", "xlsx",
+        "spreadsheet", "workbook", "docx", "word document", "pptx",
+        "powerpoint", "presentation",
     ),
     "obsidian": ("obsidian", "vault note", "obsidian vault"),
     "vscode": ("vscode", "visual studio code", "vs code"),
@@ -251,11 +253,20 @@ def route_tool_catalog(catalog: dict[str, Any], objective: str) -> dict[str, Any
         if keep:
             selected.append(item)
 
-    # Never return a focused catalog that has no actionable tool for the
-    # inferred intent. Fall back rather than stranding the model.
+    # Never return a focused catalog unless at least one eligible tool
+    # belongs to the inferred category, is explicitly named, or belongs to a
+    # connector matched above. Unknown extensions remain visible, but they do
+    # not create false confidence that a requested operation is supported.
     actionable = [
         item for item in selected
-        if _tool_category(item) != "agent"
+        if (
+            _tool_category(item) in selected_categories
+            or str(item.get("id") or "") in explicit_ids
+            or (
+                _tool_category(item) == "application"
+                and str(item.get("app_id") or str(item.get("id") or "").split(".")[1]) in matched_apps
+            )
+        )
     ]
     if not actionable:
         return result(tools, "full", "no eligible tool matched; retain full catalog")
