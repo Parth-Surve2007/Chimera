@@ -38,6 +38,7 @@ _MEMORY_LIMIT = "1g"
 _CPU_LIMIT = "2"
 _PIDS_LIMIT = "128"
 _TMPFS_LIMIT = "128m"
+_SHM_LIMIT = "16m"
 
 
 class ContainerSandboxConnector(BaseApplicationConnector):
@@ -446,6 +447,8 @@ class ContainerSandboxConnector(BaseApplicationConnector):
             "workspace_mount": "read-only at /workspace",
             "network": "disabled",
             "memory_limit": _MEMORY_LIMIT,
+            "memory_swap_limit": _MEMORY_LIMIT,
+            "shared_memory_limit": _SHM_LIMIT,
             "cpu_limit": _CPU_LIMIT,
             "pids_limit": _PIDS_LIMIT,
             "root_filesystem": "read-only",
@@ -466,9 +469,11 @@ class ContainerSandboxConnector(BaseApplicationConnector):
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
+            "--security-opt=no-new-privileges=true",
             "--pids-limit", _PIDS_LIMIT,
             "--memory", _MEMORY_LIMIT,
+            "--memory-swap", _MEMORY_LIMIT,
+            "--shm-size", _SHM_LIMIT,
             "--cpus", _CPU_LIMIT,
             "--user", "65532:65532",
             "--workdir", "/workspace",
