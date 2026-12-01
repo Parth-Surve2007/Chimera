@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from .tools import WorkspaceTools, tool_catalog
+from .context_budget import estimate_context_budget
 from .capability_routing import route_tool_catalog
 from .computer_use import WindowsComputerUse
 from .command_sessions import CommandSessionManager
@@ -1083,6 +1084,26 @@ class AgentRuntime:
             "exposed_count": routing.get("exposed_count", len(catalog.get("tools", []))),
             "hidden_tool_count": routing.get("hidden_tool_count", 0),
             "selected_tool_ids": routing.get("selected_tool_ids", [])[:40],
+        })
+        budget = estimate_context_budget(messages, catalog, provider)
+        # Persist only aggregate counts and model metadata. Never copy message
+        # text or tool arguments into the event journal.
+        self._record(session["session_id"], "context.budget.estimated", {
+            "turn_id": turn_id,
+            "status": budget["status"],
+            "confidence": budget["confidence"],
+            "model": budget["model"],
+            "message_count": budget["message_count"],
+            "tool_count": budget["tool_count"],
+            "estimated_message_tokens": budget["estimated_message_tokens"],
+            "estimated_tool_schema_tokens": budget["estimated_tool_schema_tokens"],
+            "estimated_prompt_tokens": budget["estimated_prompt_tokens"],
+            "context_limit_tokens": budget["context_limit_tokens"],
+            "reserved_output_tokens": budget["reserved_output_tokens"],
+            "available_input_tokens": budget["available_input_tokens"],
+            "remaining_input_tokens": budget["remaining_input_tokens"],
+            "utilization_percent": budget["utilization_percent"],
+            "action": budget["action"],
         })
         try:
             raw = provider.decide(messages, catalog, **call_kwargs)

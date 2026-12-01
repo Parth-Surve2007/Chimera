@@ -2105,6 +2105,7 @@ class MainWindow:
 
     def _live_status_label(self):
         labels = {
+            "context.budget.estimated": "Context estimate: ~{estimated_prompt_tokens} prompt tokens · {status}",
             "model.request.started": "Local model is reasoning",
             "tool.call.requested": "Preparing {tool}",
             "tool.started": "Running {tool}",
@@ -2116,6 +2117,14 @@ class MainWindow:
         for event_type, payload in reversed(self.live_events):
             template = labels.get(event_type)
             if template:
+                if event_type == "context.budget.estimated":
+                    available = payload.get("available_input_tokens")
+                    if available is None:
+                        return f"Context estimate: ~{payload.get('estimated_prompt_tokens', 0)} prompt tokens · window not configured"
+                    return (
+                        f"Context estimate: ~{payload.get('estimated_prompt_tokens', 0)} / "
+                        f"{available} input tokens · {payload.get('status', 'unknown')}"
+                    )
                 return template.format(tool=payload.get("tool", "tool operation"))
         return "Sending the request to your local model…"
 

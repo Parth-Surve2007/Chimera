@@ -130,7 +130,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Dynamic capability routing that exposes only the smallest relevant tool set to compact local models
 - [ ] Parallel task execution with safety barriers
 - [ ] Agent-generated sub-task delegation (spawn governed sub-agents)
-- [ ] Token-budget awareness: estimate and report context costs before long tasks
+- [x] Token-budget awareness: estimate and report context costs before long tasks
 - [ ] Skill lifecycle: versioned proposals, isolated regression tests, explicit promotion and rollback before reusable execution
 
 ---
