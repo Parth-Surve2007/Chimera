@@ -71,9 +71,6 @@ class OutcomeTaskStore(TaskStore):
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_task_verifications_step
                     ON agent_task_verifications(task_id, execution_step_id, created_at);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_task_verifications_source_event
-                    ON agent_task_verifications(source_event_id)
-                    WHERE source_event_id IS NOT NULL;
                 """
             )
             columns = {
@@ -83,10 +80,10 @@ class OutcomeTaskStore(TaskStore):
                 db.execute(
                     "ALTER TABLE agent_task_verifications ADD COLUMN source_event_id TEXT"
                 )
-                db.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_task_verifications_source_event "
-                    "ON agent_task_verifications(source_event_id) WHERE source_event_id IS NOT NULL"
-                )
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_task_verifications_source_event "
+                "ON agent_task_verifications(source_event_id) WHERE source_event_id IS NOT NULL"
+            )
 
     @staticmethod
     def _decode_plan_step(row: tuple) -> dict[str, Any]:
