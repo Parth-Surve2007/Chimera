@@ -102,6 +102,8 @@ class ContainerSandboxConnector(BaseApplicationConnector):
                             "type": "integer",
                             "minimum": 1,
                             "maximum": _RUN_TIMEOUT_MAX,
+                            "optional": True,
+                            "default": 120,
                         },
                     },
                     expected_side_effects=[
@@ -135,10 +137,10 @@ class ContainerSandboxConnector(BaseApplicationConnector):
         if os.name == "nt":
             return "npipe:////./pipe/docker_engine"
         candidates = [
-            Path("/var/run/docker.sock"),
-            Path(os.environ.get("XDG_RUNTIME_DIR", "")) / "docker.sock"
+            Path(os.environ["XDG_RUNTIME_DIR"]) / "docker.sock"
             if os.environ.get("XDG_RUNTIME_DIR") else None,
             Path.home() / ".docker" / "run" / "docker.sock",
+            Path("/var/run/docker.sock"),
         ]
         for candidate in candidates:
             if candidate is not None and candidate.exists():
@@ -290,7 +292,7 @@ class ContainerSandboxConnector(BaseApplicationConnector):
             self.manifest.metadata["availability_reason"] = "Docker CLI is not installed"
             return self.manifest
 
-        info = self._run_cli(["info", "--format", "{{.OSType}}"], timeout=8, max_capture=1024)
+        info = self._run_cli(["info", "--format", "{{.OSType}}"], timeout=3, max_capture=1024)
         engine_os = info["stdout"].strip().casefold()
         self.manifest.is_running = info["returncode"] == 0 and engine_os == "linux"
         if self.manifest.is_running:
@@ -459,6 +461,7 @@ class ContainerSandboxConnector(BaseApplicationConnector):
             "run",
             "--pull=never",
             "--rm",
+            "--init",
             "--name", container_name,
             "--network=none",
             "--read-only",
