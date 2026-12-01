@@ -35,7 +35,8 @@ class BaseApplicationConnector(abc.ABC):
 
         # Basic schema validation
         for arg_name, arg_type in action.arguments_schema.items():
-            if arg_name not in arguments:
+            optional = isinstance(arg_type, dict) and arg_type.get("required") is False
+            if arg_name not in arguments and not optional:
                 return False, f"Missing required argument '{arg_name}' for action '{action_id}'", action
 
         return True, "Action permitted", action
