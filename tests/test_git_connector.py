@@ -54,6 +54,13 @@ def _run(connector: GitConnector, root: Path, action: str, arguments=None, appro
         return connector.execute_action(action, arguments or {}, approved=approved)
 
 
+def _verify(connector: GitConnector, root: Path, action: str, arguments, data):
+    with connector.execution_context("test-session", root):
+        return connector.verify_action(
+            action, arguments, {"status": "completed", "data": data}
+        )
+
+
 def test_discovery_and_catalog_expose_read_and_approval_gated_actions(repository):
     _root, connector, _executable = repository
     assert connector.manifest.is_installed is True
@@ -315,6 +322,53 @@ def test_commit_uses_only_staged_changes_and_requires_approval(repository):
     assert result["signing_used"] is False
     assert result["commit"] != before
     assert _git(root, "status", "--porcelain").stdout.strip() == "?? unstaged.txt"
+
+
+def test_git_verification_reinspects_staged_index_branch_and_commit(repository):
+    root, connector, _executable = repository
+    (root / "verified.txt").write_text("verify me\\n", encoding="utf-8")
+
+    stage_arguments = {"paths": ["verified.txt"]}
+    staged = _run(connector, root, "stage_paths", stage_arguments, approved=True)
+    stage_check = _verify(connector, root, "stage_paths", stage_arguments, staged)
+    assert stage_check.status == "verified"
+    assert stage_check.evidence["comparison"] == "fresh_git_index_inspection"
+
+    branch_arguments = {"branch_name": "feature/verified-state"}
+    created = _run(connector, root, "create_branch", branch_arguments, approved=True)
+    branch_check = _verify(connector, root, "create_branch", branch_arguments, created)
+    assert branch_check.status == "verified"
+    assert branch_check.evidence["active_branch"] == "feature/verified-state"
+
+    commit_arguments = {"message": "Add independently verified file"}
+    committed = _run(connector, root, "commit", commit_arguments, approved=True)
+    commit_check = _verify(connector, root, "commit", commit_arguments, committed)
+    assert commit_check.status == "verified"
+    assert commit_check.evidence["commit"] == committed["commit"]
+
+
+def test_git_verification_detects_lost_staging_state(repository):
+    root, connector, _executable = repository
+    (root / "verified.txt").write_text("verify me\\n", encoding="utf-8")
+    arguments = {"paths": ["verified.txt"]}
+    staged = _run(connector, root, "stage_paths", arguments, approved=True)
+    _git(root, "reset", "-q", "--", "verified.txt")
+
+    verification = _verify(connector, root, "stage_paths", arguments, staged)
+
+    assert verification.status == "failed"
+    assert verification.evidence["missing_paths"] == ["verified.txt"]
+
+
+def test_git_read_verification_reports_state_race_as_unknown(repository):
+    root, connector, _executable = repository
+    result = _run(connector, root, "status")
+    (root / "later.txt").write_text("new state\\n", encoding="utf-8")
+
+    verification = _verify(connector, root, "status", {}, result)
+
+    assert verification.status == "unknown"
+    assert "changed" in verification.reason
 
 
 def test_commit_refuses_empty_index(repository):
