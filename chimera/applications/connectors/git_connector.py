@@ -575,7 +575,7 @@ class GitConnector(BaseApplicationConnector):
                         "unknown", verifier_id, {"returncode": result["returncode"], "truncated": result["truncated"]},
                         "Could not inspect the complete Git index after staging.",
                     )
-                observed = {item for item in result["stdout"].split("\\0") if item}
+                observed = {item for item in result["stdout"].split("\0") if item}
                 missing = sorted(set(paths) - observed)
                 if missing:
                     return VerificationResult(
