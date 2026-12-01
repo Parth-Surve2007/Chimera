@@ -279,6 +279,9 @@ def test_run_uses_locked_down_container_flags_and_explicit_argv(sandbox_env, mon
     assert "--network=none" in run_args
     assert "--read-only" in run_args
     assert "--no-healthcheck" in run_args
+    assert "--log-driver=local" in run_args
+    assert run_args[run_args.index("--log-opt") + 1] == "max-size=1m"
+    assert run_args[run_args.index("--log-opt") + 2] == "max-file=1"
     assert "--cap-drop=ALL" in run_args
     assert "--security-opt=no-new-privileges=true" in run_args
     assert run_args[run_args.index("--pids-limit") + 1] == "128"
