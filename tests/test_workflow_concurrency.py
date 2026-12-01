@@ -65,5 +65,6 @@ def test_parallel_batch_is_deterministic_bounded_and_respects_first_barrier():
 
     assert [step.step_id for step in batch] == ["one", "two", "three"]
     assert len(batch) == MAX_PARALLEL_READS
-    assert select_parallel_safe_batch(steps[:2]) == [steps[1]]
+    # One safe read followed by a write barrier is not a parallel batch.
+    assert select_parallel_safe_batch([steps[1], steps[3]]) == []
     assert select_parallel_safe_batch([Step("only", 0)]) == []
