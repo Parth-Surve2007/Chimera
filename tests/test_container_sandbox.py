@@ -17,6 +17,7 @@ from chimera.applications.dispatch import (
     application_tool_catalog,
 )
 from chimera.applications.registry import ApplicationRegistry, get_application_registry
+from chimera.providers.tool_schemas import openai_tool
 
 
 IMAGE_ID = "sha256:" + "a" * 64
@@ -112,6 +113,17 @@ def test_manifest_and_catalog_expose_only_read_and_approved_run_actions(sandbox_
     assert catalog["application.sandbox.run"]["risk_level"] == 3
     assert "application.sandbox.pull_image" not in catalog
     assert "application.sandbox.build_image" not in catalog
+
+    provider_tool = openai_tool(catalog["application.sandbox.run"])
+    parameters = provider_tool["function"]["parameters"]
+    assert parameters["required"] == ["image_id", "argv"]
+    assert parameters["properties"]["argv"] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 1,
+        "maxItems": 32,
+    }
+    assert parameters["properties"]["timeout_seconds"]["default"] == 120
 
 
 def test_discovery_uses_local_docker_endpoint_and_requires_linux_mode(sandbox_env, monkeypatch):
@@ -239,9 +251,11 @@ def test_run_uses_locked_down_container_flags_and_explicit_argv(sandbox_env, mon
     assert "--network=none" in run_args
     assert "--read-only" in run_args
     assert "--cap-drop=ALL" in run_args
-    assert "--security-opt=no-new-privileges" in run_args
+    assert "--security-opt=no-new-privileges=true" in run_args
     assert run_args[run_args.index("--pids-limit") + 1] == "128"
     assert run_args[run_args.index("--memory") + 1] == "1g"
+    assert run_args[run_args.index("--memory-swap") + 1] == "1g"
+    assert run_args[run_args.index("--shm-size") + 1] == "16m"
     assert run_args[run_args.index("--cpus") + 1] == "2"
     assert run_args[run_args.index("--user") + 1] == "65532:65532"
     assert run_args[run_args.index("--entrypoint") + 1] == "python"
