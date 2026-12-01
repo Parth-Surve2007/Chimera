@@ -352,3 +352,29 @@ def test_node_bootstrap_preserves_state_and_returns_last_expression():
     assert messages[2]["id"] == "second"
     assert messages[2]["stdout"] == "43"
     assert messages[2]["ok"] is True
+
+
+def test_read_only_status_does_not_trigger_container_cleanup_for_exited_client(repl_env):
+    connector = repl_env["connector"]
+    cleanup_calls = []
+    connector._sandbox._run_cli = lambda arguments, **kwargs: (
+        cleanup_calls.append(list(arguments)) or {
+            "returncode": 0,
+            "stdout": "removed\n",
+            "stderr": "",
+            "truncated": False,
+            "timed_out": False,
+        }
+    )
+    started = _start(connector, repl_env["workspace"])
+    record = connector._sessions[started["repl_session_id"]]
+    record.process.returncode = 1
+
+    with _context(connector, "conversation-a", repl_env["workspace"]):
+        result = connector.execute_action(
+            "status", {"repl_session_id": started["repl_session_id"]}
+        )
+
+    assert result["status"] == "failed"
+    assert "orphan cleanup" in result["error"]
+    assert cleanup_calls == []
