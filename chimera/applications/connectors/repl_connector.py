@@ -215,7 +215,6 @@ class PythonNodeReplConnector(BaseApplicationConnector):
             name="chimera-repl-reaper",
             daemon=True,
         )
-        self._reaper.start()
         atexit.register(self.close_all)
         manifest = ApplicationManifest(
             application_id="repl",
@@ -328,6 +327,13 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         if not root.is_dir():
             raise ValueError("selected REPL workspace is no longer available")
         return owner_session_id, root
+
+    def _ensure_reaper(self) -> None:
+        """Start the idle-session worker only after the first approved session exists."""
+        if not self._reaper.is_alive() and not self._reaper_shutdown.is_set():
+            with self._lock:
+                if not self._reaper.is_alive() and not self._reaper_shutdown.is_set():
+                    self._reaper.start()
 
     def _reap_idle_sessions(self) -> None:
         """Stop inactive sessions even when their conversation is never reopened."""
@@ -533,6 +539,7 @@ class PythonNodeReplConnector(BaseApplicationConnector):
                     f"a conversation may own at most {_MAX_SESSIONS_PER_CONVERSATION} active REPL sessions"
                 )
             self._sessions[repl_session_id] = record
+        self._ensure_reaper()
         return record
 
     @staticmethod
