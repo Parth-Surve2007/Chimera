@@ -282,6 +282,16 @@ class ContainerSandboxConnector(BaseApplicationConnector):
                 "timed_out": False,
             }
 
+    def _endpoint_available(self) -> bool:
+        """Check the fixed local transport without spawning the Docker CLI."""
+        try:
+            if os.name == "nt":
+                return os.path.exists(r"\\.\pipe\docker_engine")
+            socket_path = self._endpoint.removeprefix("unix://")
+            return Path(socket_path).is_absolute() and Path(socket_path).exists()
+        except (OSError, ValueError):
+            return False
+
     def discover(self) -> ApplicationManifest:
         executable = self._find_executable()
         self.manifest.is_installed = executable is not None
@@ -291,6 +301,10 @@ class ContainerSandboxConnector(BaseApplicationConnector):
         if not executable:
             self.manifest.is_running = False
             self.manifest.metadata["availability_reason"] = "Docker CLI is not installed"
+            return self.manifest
+        if not self._endpoint_available():
+            self.manifest.is_running = False
+            self.manifest.metadata["availability_reason"] = "Fixed local Docker Engine endpoint is unavailable"
             return self.manifest
 
         info = self._run_cli(["info", "--format", "{{.OSType}}"], timeout=3, max_capture=1024)
