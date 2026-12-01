@@ -240,6 +240,15 @@ class AgentSessionStore:
                 (session_id,),
             ).fetchone() is not None
 
+    def active_subagents(self, parent_session_id: str) -> list[str]:
+        with sqlite3.connect(self.db_path) as db:
+            rows = db.execute(
+                "SELECT child_session_id FROM agent_subagents "
+                "WHERE parent_session_id=? AND status='running' ORDER BY ordinal",
+                (parent_session_id,),
+            ).fetchall()
+        return [row[0] for row in rows]
+
     def subagent_count_for_task(self, parent_task_id: str) -> int:
         with sqlite3.connect(self.db_path) as db:
             return int(db.execute(
@@ -399,10 +408,26 @@ class AgentRuntime:
             self._listeners[session_id] = [item for item in self._listeners.get(session_id, []) if item is not callback]
 
     def cancel(self, session_id: str) -> bool:
-        if not self.store.session(session_id): return False
+        if not self.store.session(session_id):
+            return False
         self._cancelled.add(session_id)
-        if session_id in self._cancel_events: self._cancel_events[session_id].set()
-        with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=? AND state IN ('reasoning','awaiting_approval')", (_now(), session_id))
+        if session_id in self._cancel_events:
+            self._cancel_events[session_id].set()
+        with sqlite3.connect(self.store.db_path) as db:
+            db.execute(
+                "UPDATE agent_sessions SET state='cancelled',updated_at=? "
+                "WHERE session_id=? AND state IN ('reasoning','awaiting_approval')",
+                (_now(), session_id),
+            )
+        # A parent cancellation cascades only to its persisted, currently
+        # running children. Child sessions have no delegation authority of
+        # their own, so this cannot recursively fan out.
+        for child_session_id in self.store.active_subagents(session_id):
+            try:
+                self.store.update_subagent_status(child_session_id, "cancelled")
+            except (KeyError, ValueError):
+                pass
+            self.cancel(child_session_id)
         self._record(session_id, "turn.cancelled", {})
         return True
 
@@ -765,16 +790,17 @@ class AgentRuntime:
             } and not authorized_applications:
                 continue
             catalog_tools.append({"id": key, **tool_catalog()["operations"][value]})
-        try:
-            from .applications.registry import get_application_registry
-            from .applications.dispatch import application_tool_catalog
-            application_registry = get_application_registry()
-            # Discover local connectors before advertising their installed-only actions.
-            # Discovery is read-only; execution remains behind the runtime policy gate.
-            application_registry.discover_all()
-            catalog_tools.extend(application_tool_catalog(application_registry))
-        except Exception:
-            pass
+        if not is_subagent:
+            try:
+                from .applications.registry import get_application_registry
+                from .applications.dispatch import application_tool_catalog
+                application_registry = get_application_registry()
+                # Discover local connectors before advertising their installed-only actions.
+                # Discovery is read-only; execution remains behind the runtime policy gate.
+                application_registry.discover_all()
+                catalog_tools.extend(application_tool_catalog(application_registry))
+            except Exception:
+                pass
         if is_subagent:
             # Delegated sessions are confined at both discovery and dispatch:
             # only workspace reads and local checklist bookkeeping are exposed.
@@ -2053,11 +2079,30 @@ class AgentRuntime:
         if workspace is not None and workspace.is_dir():
             tools = WorkspaceTools(workspace, self._artifact_output_dir(workspace, session_id))
         for _ in range(max_turns):
+            if cancel_event is not None and cancel_event.is_set():
+                self._cancelled.add(session_id)
             if session_id in self._cancelled:
                 self._cancelled.discard(session_id)
+                with sqlite3.connect(self.store.db_path) as db:
+                    db.execute(
+                        "UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
+                        (_now(), session_id),
+                    )
                 return {"status": "cancelled"}
             self._record(session_id, "model.request.started", {"turn_id": turn_id})
             decision = self._decide(self._messages_with_goal_context(session_id), session, cancel_event, turn_id)
+            # Providers may finish an inference even after the cancellation
+            # signal. Never dispatch the returned tool call after cancellation.
+            if cancel_event is not None and cancel_event.is_set():
+                self._cancelled.add(session_id)
+            if session_id in self._cancelled:
+                self._cancelled.discard(session_id)
+                with sqlite3.connect(self.store.db_path) as db:
+                    db.execute(
+                        "UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
+                        (_now(), session_id),
+                    )
+                return {"status": "cancelled"}
             self._record(session_id, "model.request.completed", {"turn_id": turn_id, "decision_type": decision["type"]})
             if decision["type"] == "message":
                 assistant = self.store.add_message(session_id, "assistant", decision["content"])
