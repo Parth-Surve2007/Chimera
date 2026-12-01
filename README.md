@@ -166,6 +166,20 @@ Chimera includes a dedicated Git connector for the repository at the exact selec
 
 The connector does not replace the general terminal. It provides a narrower, auditable surface for common version-control work and is scoped to the selected workspace repository root.
 
+### Local container sandbox
+
+Chimera can run selected commands in a Docker-backed Linux container without replacing the existing approval-gated host terminal:
+
+- Discover and inspect only images already present on the local Docker Engine, using full immutable `sha256` image IDs.
+- Run an explicit argument vector, not a model-built shell command string.
+- Require a separate Build Mode approval showing the image, command, timeout, workspace and resource limits.
+- Disable container networking, pull behavior, ports and privilege escalation.
+- Mount only the selected workspace, read-only at `/workspace`; the container root filesystem is also read-only.
+- Run as an unprivileged UID with all Linux capabilities dropped, no-new-privileges, a 1 GiB memory limit, 2 CPU limit, 128-process limit and bounded temporary storage.
+- Capture stdout/stderr with bounded buffers and terminate named containers on timeout.
+
+The connector uses a fixed local Docker socket or named pipe and an empty per-call Docker CLI config. It does not use remote Docker contexts, registry credentials, image pulls, host home mounts, devices, or the Docker socket from inside the container. The boundary depends on Docker Engine and the host kernel, so it is not represented as a dedicated virtual machine.
+
 ### Browser automation
 
 The browser connector uses an isolated Chromium session through Playwright rather than reusing the operator's everyday browser profile.
