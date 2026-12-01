@@ -301,11 +301,13 @@ def test_agent_tool_schema_supports_application_and_nested_agent_tools():
     })
     assert app_tool["function"]["name"] == "application.blender.create_scene"
     assert app_tool["function"]["parameters"]["properties"]["recipe_json"]["type"] == "string"
+    assert app_tool["function"]["parameters"]["required"] == ["recipe_json", "output_path"]
     todo_schema = todo_tool["function"]["parameters"]["properties"]["todos"]
     assert todo_schema["type"] == "array"
     assert todo_schema["items"]["properties"]["status"]["enum"] == [
         "pending", "in_progress", "completed", "blocked"
     ]
+    assert todo_schema["items"]["required"] == ["content", "status"]
 
 
 def test_provider_registry_resolves_explicit_ollama_local_profile():
