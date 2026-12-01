@@ -112,6 +112,21 @@ def test_malformed_nested_argument_shape_fails_without_raising():
     assert any(item["id"] == "step_1_schema_compatibility" and item["status"] == "failed" for item in report["checks"])
 
 
+def test_json_schema_tool_contracts_match_sanitized_type_shapes():
+    tools = [{
+        "id": "workspace.list_files",
+        "description": "List files",
+        "arguments": {
+            "relative": {"type": "string"},
+            "recursive": {"type": "boolean"},
+        },
+        "permission": "workspace.read",
+    }]
+    report = SkillRegressionHarness(tools).validate(_valid_skill())
+
+    assert report["status"] == "passed", report
+
+
 def test_computer_step_requires_fresh_observation_and_permission_revalidation():
     skill = _valid_skill(
         required_permissions=["computer.observe"],
