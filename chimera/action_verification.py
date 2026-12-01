@@ -464,8 +464,15 @@ class ActionVerifier:
         while pending and visited_dirs < 5000:
             current = pending.pop()
             visited_dirs += 1
-            with os.scandir(current) as entries:
-                children = sorted(entries, key=lambda item: item.name.casefold())
+            try:
+                with os.scandir(current) as entries:
+                    children = sorted(entries, key=lambda item: item.name.casefold())
+            except OSError as exc:
+                return self._unknown(
+                    verifier_id,
+                    f"The independent listing could not inspect a directory: {str(exc)[:240]}",
+                    {"path": str(current)},
+                )
             child_dirs: list[Path] = []
             for entry in children:
                 try:
@@ -481,8 +488,12 @@ class ActionVerifier:
                         observed.append(Path(entry.path).relative_to(root).as_posix())
                         if len(observed) > MAX_VERIFY_LIST_FILES:
                             return self._unknown(verifier_id, "The independent listing exceeded the verification item limit.", {"limit": MAX_VERIFY_LIST_FILES})
-                except OSError:
-                    continue
+                except OSError as exc:
+                    return self._unknown(
+                        verifier_id,
+                        f"The independent listing could not inspect an entry: {str(exc)[:240]}",
+                        {"directory": str(current), "entry": entry.name[:160]},
+                    )
             pending.extend(reversed(child_dirs))
         if pending:
             return self._unknown(verifier_id, "The independent listing exceeded its directory traversal limit.")
