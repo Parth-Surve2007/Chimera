@@ -28,6 +28,7 @@ from .computer_runtime import ComputerSessionManager
 from .model_hub import ModelProfileStore
 from .task_execution import TaskStore, TaskPolicy
 from .task_planning import OutcomeTaskStore
+from .action_verification import ActionVerifier
 from .goals import GoalStore
 from .goal_embeddings import OllamaGoalEmbeddingReranker
 from .learning import SkillStore, ExperienceLearningEngine
@@ -2153,6 +2154,35 @@ class AgentRuntime:
                 else:
                     self.task_store.transition(task_id, mapped)
 
+    def _verify_action_result(
+        self,
+        session_id: str,
+        tool_id: str,
+        arguments: dict,
+        status: str,
+        data: dict,
+        *,
+        workspace: Path | None = None,
+        connector=None,
+        action_id: str | None = None,
+    ):
+        """Independently inspect an action's postcondition without changing execution status."""
+        output_dir = (
+            self._artifact_output_dir(workspace, session_id)
+            if workspace is not None and workspace.is_dir()
+            else None
+        )
+        return ActionVerifier().verify(
+            tool_id,
+            arguments,
+            {"status": status, "data": data},
+            workspace=workspace,
+            artifact_output=output_dir,
+            connector=connector,
+            action_id=action_id,
+            session_id=session_id,
+        )
+
     def execute_workflow_tool(
         self,
         session_id: str,
@@ -2324,15 +2354,30 @@ class AgentRuntime:
             with sqlite3.connect(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
 
-        self.store.add_message(session_id, "tool", json.dumps({
+        verification = None
+        if status == "completed":
+            verification = self._verify_action_result(
+                session_id, tool_id, arguments, status, data,
+                workspace=workspace, connector=connector, action_id=action_id if connector else None,
+            )
+        message_payload = {
             "invocation_id": invocation_id, "tool": tool_id,
             "result": data, "status": status, "error": error,
-        }, separators=(",", ":")))
-        self._record(session_id, "tool.completed" if status == "completed" else "tool.failed", {
+        }
+        event_payload = {
             "turn_id": plan_id, "invocation_id": invocation_id,
             "tool": tool_id, "status": status, "data": data, "error": error,
-        })
-        return {"status": status, "data": data, "error": error, "tool": tool_id, "invocation_id": invocation_id}
+        }
+        if verification is not None:
+            message_payload["verification"] = verification.as_dict()
+            event_payload["verification"] = verification.as_dict()
+        self.store.add_message(session_id, "tool", json.dumps(message_payload, separators=(",", ":")))
+        self._record(session_id, "tool.completed" if status == "completed" else "tool.failed", event_payload)
+        return {
+            "status": status, "data": data, "error": error, "tool": tool_id,
+            "invocation_id": invocation_id,
+            "verification": verification.as_dict() if verification is not None else None,
+        }
 
 
     def _agent_loop(self, session_id, session, message, approved_invocation=None, max_turns=8, max_tools=12, cancel_event=None):
@@ -3084,8 +3129,32 @@ class AgentRuntime:
                         })()
             else:
                 result = tools.run(operation, decision["arguments"])
-            self.store.add_message(session_id, "tool", json.dumps({"invocation_id": invocation, "tool": tool_id, "arguments": decision["arguments"], "result": result.data, "status": result.status, "error": result.error}, separators=(",", ":")))
-            self._record(session_id, "tool.completed" if result.status == "completed" else "tool.failed", {"turn_id": turn_id, "invocation_id": invocation, "tool": tool_id, "status": result.status, "data": result.data, "error": result.error})
+            verification = None
+            if not is_agent_tool and result.status == "completed":
+                verification = self._verify_action_result(
+                    session_id, tool_id, decision["arguments"], result.status, result.data,
+                    workspace=workspace,
+                    connector=app_connector if is_app_tool else None,
+                    action_id=app_action.action_id if is_app_tool and app_action else None,
+                )
+            message_payload = {
+                "invocation_id": invocation, "tool": tool_id,
+                "arguments": decision["arguments"], "result": result.data,
+                "status": result.status, "error": result.error,
+            }
+            event_payload = {
+                "turn_id": turn_id, "invocation_id": invocation, "tool": tool_id,
+                "status": result.status, "data": result.data, "error": result.error,
+            }
+            if verification is not None:
+                message_payload["verification"] = verification.as_dict()
+                event_payload["verification"] = verification.as_dict()
+            self.store.add_message(session_id, "tool", json.dumps(message_payload, separators=(",", ":")))
+            self._record(
+                session_id,
+                "tool.completed" if result.status == "completed" else "tool.failed",
+                event_payload,
+            )
             max_tools -= 1
         raise RuntimeError("maximum agent-turn limit reached")
 
