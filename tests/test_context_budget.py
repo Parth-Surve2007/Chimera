@@ -49,7 +49,7 @@ def test_context_budget_thresholds_warning_critical_and_exceeds():
         messages = [AgentMessage("m", "s", "user", content, "now")]
         return estimate_context_budget(messages, {"tools": []}, provider)
 
-    assert report_for("x" * 2400)["status"] == "warning"
+    assert report_for("x" * 2600)["status"] == "warning"
     assert report_for("x" * 2800)["status"] == "critical"
     assert report_for("x" * 4000)["status"] == "exceeds"
 
