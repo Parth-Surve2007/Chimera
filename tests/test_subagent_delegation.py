@@ -270,3 +270,37 @@ def test_runtime_delegates_isolated_subagents_and_blocks_fabricated_write_calls(
 def test_subagent_limit_is_bounded_per_parent_task():
     assert MAX_SUBAGENTS_PER_DELEGATION == 3
     assert MAX_SUBAGENTS_PER_TASK == 6
+
+
+def test_parent_cancellation_cascades_to_running_subagents(tmp_path):
+    import sqlite3
+    import threading
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = AgentSessionStore(tmp_path / "chimera.db")
+    task_store = TaskStore(store.db_path)
+    runtime = AgentRuntime(store, object())
+    parent_id = runtime.create_session(workspace, mode="build")
+    parent_task_id = task_store.create(parent_id, "Inspect workspace", mode="build")
+    task_store.transition(parent_task_id, "running")
+    child_id = store.create_session(workspace, None, mode="plan")
+    store.register_subagent(parent_id, child_id, parent_task_id, "delegation-cancel", 1)
+
+    parent_cancel = threading.Event()
+    child_cancel = threading.Event()
+    runtime._cancel_events[parent_id] = parent_cancel
+    runtime._cancel_events[child_id] = child_cancel
+    with sqlite3.connect(store.db_path) as db:
+        db.execute(
+            "UPDATE agent_sessions SET state='reasoning' WHERE session_id IN (?,?)",
+            (parent_id, child_id),
+        )
+
+    assert runtime.cancel(parent_id) is True
+    assert parent_cancel.is_set()
+    assert child_cancel.is_set()
+    assert store.session(parent_id)["state"] == "cancelled"
+    assert store.session(child_id)["state"] == "cancelled"
+    assert store.subagent_for_session(child_id)["status"] == "cancelled"
+    assert any(event.event_type == "turn.cancelled" for event in store.events(child_id))
