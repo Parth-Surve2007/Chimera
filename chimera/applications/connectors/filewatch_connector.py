@@ -80,18 +80,6 @@ class WorkspaceFileWatcher:
         self._records: dict[str, _WatchRecord] = {}
         self._lock = threading.RLock()
 
-    def set_event_callback(self, session_id: str, callback: Any) -> None:
-        if not isinstance(session_id, str) or not session_id.strip():
-            raise ValueError("watch callback requires a valid conversation ID")
-        if not callable(callback):
-            raise ValueError("watch callback must be callable")
-        with self._callback_lock:
-            self._event_callbacks[session_id] = callback
-
-    def clear_event_callback(self, session_id: str) -> None:
-        with self._callback_lock:
-            self._event_callbacks.pop(session_id, None)
-
     @contextmanager
     def execution_context(self, session_id: str, workspace: Path | None) -> Iterator[None]:
         if not isinstance(session_id, str) or not session_id.strip():
@@ -563,6 +551,18 @@ class FileWatcherConnector(BaseApplicationConnector):
         super().__init__(manifest)
         self.manifest.is_installed = True
         atexit.register(self.close_all)
+
+    def set_event_callback(self, session_id: str, callback: Any) -> None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("watch callback requires a valid conversation ID")
+        if not callable(callback):
+            raise ValueError("watch callback must be callable")
+        with self._callback_lock:
+            self._event_callbacks[session_id] = callback
+
+    def clear_event_callback(self, session_id: str) -> None:
+        with self._callback_lock:
+            self._event_callbacks.pop(session_id, None)
 
     @contextmanager
     def execution_context(self, session_id: str, workspace: Path | None) -> Iterator[None]:
