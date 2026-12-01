@@ -1520,7 +1520,8 @@ class MainWindow:
         )
         self.goal_project_field = ft.TextField(
             label="PROJECT / AREA (OPTIONAL)", color=TEXT, border_color=BORDER,
-            focused_border_color=FOCUS, hint_text="e.g. Chimera",
+            focused_border_color=FOCUS,
+            hint_text="Match the workspace folder name, e.g. Chimera",
         )
         self.goal_priority_field = ft.TextField(
             label="PRIORITY", value="normal", color=TEXT, border_color=BORDER,
