@@ -1247,7 +1247,7 @@ class AgentRuntime:
             if embedding_model and selected:
                 self._record(session_id, "goal.retrieval.embedding.reranked", {
                     "model": embedding_model,
-                    "candidate_count": min(12, max(3, len(selected) * 4)),
+                    "candidate_pool_limit": 12,
                     "returned_count": len(selected),
                 })
         except Exception as exc:
