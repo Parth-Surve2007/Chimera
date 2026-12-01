@@ -458,10 +458,10 @@ class GoalStore:
         """Stable, bounded text used only for local relevance embeddings."""
         payload = {
             "title": goal.title,
-            "description": goal.description[:2000],
+            "description": goal.description[:1200],
             "project": goal.project,
-            "success_criteria": goal.success_criteria[:12],
-            "tags": goal.tags[:16],
+            "success_criteria": [item[:300] for item in goal.success_criteria[:8]],
+            "tags": goal.tags[:12],
         }
         return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
