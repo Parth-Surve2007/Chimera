@@ -166,6 +166,53 @@ def test_plan_completion_requires_latest_independent_verification(tmp_path):
     assert evidence["verification"]["status"] == "verified"
 
 
+def test_read_plan_recovers_verification_after_journal_crash_window(tmp_path):
+    store = OutcomeTaskStore(tmp_path / "tasks.db")
+    task_id = _create_task(store, tmp_path)
+    store.write_plan(task_id, _steps())
+    store.update_plan_step(task_id, "inspect", "in_progress")
+    step_id = store.add_step(task_id, "List selected project files", "workspace.list_files", {})
+    store.step_transition(
+        step_id,
+        "completed",
+        result={"status": "completed", "files": ["main.py"]},
+        invocation_id="invocation-crash-window",
+    )
+    payload = {
+        "tool": "workspace.list_files",
+        "invocation_id": "invocation-crash-window",
+        "status": "completed",
+        "verification": {
+            "status": "verified",
+            "verifier_id": "tests.recovered_readback",
+            "evidence": {"files": ["main.py"]},
+        },
+    }
+    with __import__("sqlite3").connect(store.db_path) as db:
+        store._event(db, task_id, "tool.completed", payload)
+        db.execute(
+            "INSERT INTO agent_task_processed_events VALUES(?,?)",
+            ("runtime-event-already-processed", task_id),
+        )
+
+    # Simulate restart: runtime event was journalled, but verifier persistence
+    # had not happened yet when the process exited.
+    first = store.read_plan(task_id)
+    evidence = next(item for item in first["execution_evidence"] if item["step_id"] == step_id)
+    assert evidence["verification"]["status"] == "verified"
+    first_id = evidence["verification"]["verification_id"]
+
+    # Re-reading after recovery is idempotent and does not append duplicates.
+    second = store.read_plan(task_id)
+    recovered = next(item for item in second["execution_evidence"] if item["step_id"] == step_id)
+    assert recovered["verification"]["verification_id"] == first_id
+    with __import__("sqlite3").connect(store.db_path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM agent_task_verifications WHERE source_event_id IS NOT NULL"
+        ).fetchone()[0]
+    assert count == 1
+
+
 def test_plan_rejects_unknown_dependencies_cycles_and_invalid_tools(tmp_path):
     store = OutcomeTaskStore(tmp_path / "tasks.db")
     task_id = _create_task(store, tmp_path)
