@@ -342,7 +342,7 @@ class PythonNodeReplConnector(BaseApplicationConnector):
             with self._lock:
                 stale = [
                     item for item in self._sessions.values()
-                    if now - item.last_used_at > _IDLE_SECONDS
+                    if item.process.poll() is not None or now - item.last_used_at > _IDLE_SECONDS
                 ]
             for record in stale:
                 if record.lock.acquire(timeout=0.1):
@@ -557,13 +557,9 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         if record.workspace != root:
             raise PermissionError("REPL session is bound to a different workspace")
         if record.closed or record.process.poll() is not None:
-            with record.lock:
-                self._terminate_record(record)
-            raise RuntimeError("REPL session is no longer running")
+            raise RuntimeError("REPL session is no longer running; orphan cleanup is handled by the session reaper")
         if time.monotonic() - record.last_used_at > _IDLE_SECONDS:
-            with record.lock:
-                self._terminate_record(record)
-            raise RuntimeError("REPL session expired after 15 minutes of inactivity")
+            raise RuntimeError("REPL session expired after 15 minutes of inactivity; cleanup is handled by the session reaper")
         return record
 
     def _terminate_record(self, record: _ReplSession) -> bool:
