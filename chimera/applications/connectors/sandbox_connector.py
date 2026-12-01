@@ -346,7 +346,7 @@ class ContainerSandboxConnector(BaseApplicationConnector):
         if not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id):
             raise ValueError("image_id must be a full sha256 image ID returned by list_images")
         self._require_engine()
-        fmt = "{{.Id}}\t{{.Os}}\t{{.Architecture}}\t{{.Config.User}}\t{{json .Config.Entrypoint}}\t{{json .Config.Cmd}}"
+        fmt = "{{.Id}}\t{{.Os}}\t{{.Architecture}}\t{{.Config.User}}\t{{json .Config.Entrypoint}}\t{{json .Config.Cmd}}\t{{json .Config.Volumes}}"
         result = self._run_cli(
             ["image", "inspect", "--format", fmt, image_id],
             timeout=10,
@@ -355,17 +355,24 @@ class ContainerSandboxConnector(BaseApplicationConnector):
         if result["returncode"] != 0:
             detail = result["stderr"].strip()[:800] or "image is not available locally"
             raise ValueError(detail)
-        fields = result["stdout"].rstrip("\r\n").split("\t", 5)
-        if len(fields) != 6:
+        fields = result["stdout"].rstrip("\r\n").split("\t", 6)
+        if len(fields) != 7:
             raise RuntimeError("Docker returned an invalid image inspection record")
-        returned_id, image_os, architecture, user, entrypoint_raw, command_raw = fields
+        returned_id, image_os, architecture, user, entrypoint_raw, command_raw, volumes_raw = fields
         if returned_id != image_id or image_os.casefold() != "linux":
             raise ValueError("image ID does not identify a local Linux image")
         try:
             entrypoint = json.loads(entrypoint_raw)
             default_command = json.loads(command_raw)
+            declared_volumes = json.loads(volumes_raw)
         except json.JSONDecodeError as exc:
-            raise RuntimeError("Docker returned invalid image command metadata") from exc
+            raise RuntimeError("Docker returned invalid image metadata") from exc
+        if declared_volumes:
+            volume_paths = sorted(str(path) for path in declared_volumes)[:12]
+            raise ValueError(
+                "images declaring Docker VOLUME paths are refused because they add writable anonymous mounts: "
+                + ", ".join(volume_paths)
+            )
         return {
             "image_id": returned_id,
             "os": image_os,
@@ -465,6 +472,7 @@ class ContainerSandboxConnector(BaseApplicationConnector):
             "--pull=never",
             "--rm",
             "--init",
+            "--no-healthcheck",
             "--name", container_name,
             "--network=none",
             "--read-only",
