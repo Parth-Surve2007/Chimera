@@ -7,6 +7,8 @@ limits. The connector never downloads images or executes host-side code.
 from __future__ import annotations
 
 import ast
+import atexit
+import contextvars
 import json
 import os
 import queue
@@ -199,13 +201,21 @@ class PythonNodeReplConnector(BaseApplicationConnector):
 
     def __init__(self):
         self._sandbox = ContainerSandboxConnector()
-        self._workspace: Any = __import__("contextvars").ContextVar(
+        self._workspace: Any = contextvars.ContextVar(
             "chimera_repl_workspace", default=None
         )
         self._sessions: dict[str, _ReplSession] = {}
         self._lock = threading.RLock()
         self._docker_executable: str | None = None
         self._endpoint: str | None = None
+        self._reaper_shutdown = threading.Event()
+        self._reaper = threading.Thread(
+            target=self._reap_idle_sessions,
+            name="chimera-repl-reaper",
+            daemon=True,
+        )
+        self._reaper.start()
+        atexit.register(self.close_all)
         manifest = ApplicationManifest(
             application_id="repl",
             display_name="Python and Node REPL",
@@ -317,6 +327,22 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         if not root.is_dir():
             raise ValueError("selected REPL workspace is no longer available")
         return owner_session_id, root
+
+    def _reap_idle_sessions(self) -> None:
+        """Stop inactive sessions even when their conversation is never reopened."""
+        while not self._reaper_shutdown.wait(30):
+            now = time.monotonic()
+            with self._lock:
+                stale = [
+                    item for item in self._sessions.values()
+                    if now - item.last_used_at > _IDLE_SECONDS
+                ]
+            for record in stale:
+                if record.lock.acquire(timeout=0.1):
+                    try:
+                        self._terminate_record(record)
+                    finally:
+                        record.lock.release()
 
     def _docker(self) -> tuple[str, str]:
         executable = self._sandbox._find_executable()
@@ -523,10 +549,12 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         if record.workspace != root:
             raise PermissionError("REPL session is bound to a different workspace")
         if record.closed or record.process.poll() is not None:
-            self._terminate_record(record)
+            with record.lock:
+                self._terminate_record(record)
             raise RuntimeError("REPL session is no longer running")
         if time.monotonic() - record.last_used_at > _IDLE_SECONDS:
-            self._terminate_record(record)
+            with record.lock:
+                self._terminate_record(record)
             raise RuntimeError("REPL session expired after 15 minutes of inactivity")
         return record
 
@@ -571,9 +599,9 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         owner_session_id, root = self._workspace_root()
         language = arguments.get("language")
         image_id = arguments.get("image_id")
-        if language not in {"python", "node"}:
+        if not isinstance(language, str) or language not in {"python", "node"}:
             raise ValueError("language must be either python or node")
-        if not isinstance(image_id, str) or not image_id.startswith("sha256:") or len(image_id) != 71:
+        if not isinstance(image_id, str) or not __import__("re").fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             raise ValueError("image_id must be a full sha256 image ID returned by the local sandbox")
         summary = {
             "permission": "repl.execute",
@@ -651,12 +679,12 @@ class PythonNodeReplConnector(BaseApplicationConnector):
                     continue
             record.last_used_at = time.monotonic()
         if response is None:
-            self._terminate_record(record)
+            cleanup_confirmed = self._terminate_record(record)
             return {
                 "status": "timed_out",
                 **summary,
                 "session_terminated": True,
-                "container_cleanup_confirmed": not record.process.poll() is None,
+                "container_cleanup_confirmed": cleanup_confirmed,
                 "stderr": self._stderr_text(record)[:_MAX_STDERR_CHARS],
                 "error": "cell exceeded its execution deadline; the REPL session was terminated",
             }
@@ -694,7 +722,8 @@ class PythonNodeReplConnector(BaseApplicationConnector):
         }
         if not approved:
             return {"status": "awaiting_approval", **summary}
-        confirmed = self._terminate_record(record)
+        with record.lock:
+            confirmed = self._terminate_record(record)
         return {
             "status": "completed" if confirmed else "failed",
             **summary,
@@ -724,7 +753,9 @@ class PythonNodeReplConnector(BaseApplicationConnector):
             return {"status": "failed", "error": str(exc)}
 
     def close_all(self) -> None:
+        self._reaper_shutdown.set()
         with self._lock:
             records = list(self._sessions.values())
         for record in records:
-            self._terminate_record(record)
+            with record.lock:
+                self._terminate_record(record)
