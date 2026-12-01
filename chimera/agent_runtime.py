@@ -1193,6 +1193,20 @@ class AgentRuntime:
                 matches.append(task)
         return matches
 
+    def validate_skill(self, skill_id: str) -> dict:
+        """Run non-executing capability-contract regression checks on a proposal."""
+        skill = self.skill_store.get(skill_id)
+        if skill is None:
+            raise KeyError("skill proposal not found")
+        if skill.get("status") != "proposed":
+            raise ValueError("only pending skill proposals can be validated")
+        from .skill_validation import SkillRegressionHarness
+
+        report = SkillRegressionHarness().validate(skill)
+        if not self.skill_store.record_validation(skill_id, report):
+            raise RuntimeError("skill proposal changed before its validation report could be saved")
+        return report
+
     def _finish_skill_usage(self, session_id: str, outcome: str) -> None:
         """Close usage records for skills read during this task."""
         skill_ids = self._skills_used.pop(session_id, set())

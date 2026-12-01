@@ -121,7 +121,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 **Theme: Workspace Agent Maturity and Persistent Operator Goals**
 
 - [x] Persistent per-turn task checklist with stable item IDs, explicit statuses, SQLite persistence, and live workbench rendering
-- [ ] Persistent task context across sessions (resume interrupted jobs and continue the same multi-turn task)
+- [x] Persistent task context across sessions (resume interrupted jobs and continue the same multi-turn task)
 - [x] Operator-owned goal and ambition ledger: local SQLite storage, active/paused/completed/archived states, priorities, success criteria and evidence references
 - [x] Distinguish long-term goals, project milestones and individual task runs; completion requires operator-supplied evidence and is never inferred from an assistant message or task state
 - [x] Attach bounded active/paused goal summaries to local model reasoning as ephemeral read-only context; do not send persistent goals to hosted providers by default
@@ -131,7 +131,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [ ] Parallel task execution with safety barriers
 - [ ] Agent-generated sub-task delegation (spawn governed sub-agents)
 - [x] Token-budget awareness: estimate and report context costs before long tasks
-- [ ] Skill lifecycle: versioned proposals, isolated regression tests, explicit promotion and rollback before reusable execution
+- [x] Skill lifecycle: versioned proposals, isolated regression tests, explicit promotion and rollback before reusable execution
 
 ---
 

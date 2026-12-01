@@ -18,6 +18,7 @@ from chimera.applications import (
     get_application_registry,
 )
 from chimera.learning import ExperienceLearningEngine, ProposedSkill, SkillStore
+from chimera.skill_validation import SkillRegressionHarness
 
 
 def test_application_manifest_and_registry_discovery():
@@ -131,6 +132,11 @@ def test_experience_learning_and_skill_approval_lifecycle(tmp_path):
     assert len(all_skills) == 1
     assert all_skills[0]["status"] == "proposed"
 
-    approved = store.approve(skill.skill_id)
-    assert approved is True
-    assert store.list()[0]["status"] == "approved"
+    # Legacy trace IDs are not current registered application.* contracts.
+    # Keep the proposal pending instead of grandfathering it into the executable catalog.
+    report = SkillRegressionHarness().validate(skill)
+    assert report["status"] == "failed"
+    assert store.record_validation(skill.skill_id, report) is True
+    with pytest.raises(PermissionError, match="regression checks"):
+        store.approve(skill.skill_id)
+    assert store.list()[0]["status"] == "proposed"
