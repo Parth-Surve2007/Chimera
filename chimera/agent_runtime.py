@@ -1305,7 +1305,7 @@ class AgentRuntime:
             label = (
                 "Operator-approved goal context shared with the selected hosted model (read-only):\n"
                 if hosted
-                else "Relevant private local goal context (read-only):\n"
+                else "Relevant private local read-only context:\n"
             )
             context_blocks.append(
                 label + json.dumps(goal_context, ensure_ascii=False, separators=(",", ":"))
