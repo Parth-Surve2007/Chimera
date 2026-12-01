@@ -105,6 +105,18 @@ def test_independent_workspace_reads_overlap_through_agent_runtime(tmp_path, mon
             max_active = max(max_active, active)
             if active >= 2:
                 overlap_observed.set()
+        # Every invocation is durably persisted before the first worker is
+        # submitted, and the batch-start audit record precedes tool dispatch.
+        persisted = env["orchestrator"].plan_store.get_plan(plan.plan_id)
+        assert all(
+            step.execution_state == StepState.RUNNING and step.invocation_id
+            for step in persisted.steps
+        )
+        timeline = env["orchestrator"].plan_store.list_events(plan.plan_id)
+        assert any(
+            event["event_type"] == "parallel.batch.started"
+            for event in timeline
+        )
         # Hold the first entrant briefly until a second worker reaches the
         # real AgentRuntime dispatch boundary. Sequential execution times out
         # here and is detected by the max_active assertion below.
