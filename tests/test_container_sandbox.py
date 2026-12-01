@@ -123,20 +123,23 @@ def test_manifest_and_catalog_expose_only_read_and_approved_run_actions(sandbox_
     assert parameters["properties"]["timeout_seconds"]["default"] == 120
 
 
-def test_discovery_uses_local_docker_endpoint_and_requires_linux_mode(sandbox_env, monkeypatch):
+def test_discovery_is_passive_and_does_not_probe_local_engine(sandbox_env, monkeypatch):
     connector = sandbox_env["connector"]
     calls = []
     monkeypatch.setattr(connector, "_endpoint_available", lambda: True)
-    monkeypatch.setattr(connector, "_run_cli", _fake_cli(calls))
+    monkeypatch.setattr(
+        connector, "_run_cli",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
 
     manifest = connector.discover()
 
     assert manifest.is_installed is True
-    assert manifest.is_running is True
-    assert manifest.detected_version == "28.0.1"
+    assert manifest.is_running is False
+    assert manifest.metadata["engine_status"] == "not_probed"
     assert manifest.metadata["endpoint_kind"] in {"local_unix_socket", "local_named_pipe"}
-    assert calls[0][0] == ["info", "--format", "{{.OSType}}"]
-    assert calls[1][0] == ["version", "--format", "{{.Server.Version}}"]
+    assert "verified when a sandbox action" in manifest.metadata["availability_reason"]
+    assert calls == []
 
 
 def test_discovery_reports_missing_docker_without_claiming_running(tmp_path, monkeypatch):
@@ -166,13 +169,13 @@ def test_discovery_skips_cli_when_local_endpoint_is_missing(sandbox_env, monkeyp
     assert calls == []
 
 
-def test_discovery_refuses_non_linux_container_mode(sandbox_env, monkeypatch):
+def test_explicit_action_refuses_non_linux_engine(sandbox_env, monkeypatch):
     connector = sandbox_env["connector"]
 
     def fake(arguments, **kwargs):
         return {
             "returncode": 0,
-            "stdout": "windows\n" if arguments[0] == "info" else "28.0.1\n",
+            "stdout": "windows\n",
             "stderr": "",
             "truncated": False,
             "timed_out": False,
@@ -180,11 +183,10 @@ def test_discovery_refuses_non_linux_container_mode(sandbox_env, monkeypatch):
 
     monkeypatch.setattr(connector, "_endpoint_available", lambda: True)
     monkeypatch.setattr(connector, "_run_cli", fake)
-    manifest = connector.discover()
-
-    assert manifest.is_installed is True
-    assert manifest.is_running is False
-    assert "Linux containers are required" in manifest.metadata["availability_reason"]
+    with pytest.raises(RuntimeError, match="Linux-container mode"):
+        connector._require_engine()
+    assert connector.manifest.is_running is False
+    assert connector.manifest.metadata["engine_status"] == "unsupported"
 
 
 def test_list_images_returns_only_local_immutable_image_ids(sandbox_env, monkeypatch):
