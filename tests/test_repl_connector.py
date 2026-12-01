@@ -186,8 +186,9 @@ def test_start_builds_locked_down_persistent_container(repl_env, language):
     assert command[command.index("--pids-limit") + 1] == "128"
     assert command[command.index("--user") + 1] == "65532:65532"
     assert command[command.index("--entrypoint") + 1] == language
-    assert command[-1] != IMAGE_ID
-    assert command[-2] == IMAGE_ID
+    image_index = command.index(IMAGE_ID)
+    assert command[image_index - 1] == language
+    assert command[image_index + 1 : image_index + 2] == (["-u"] if language == "python" else ["-e"])
     assert "shell" not in command
 
 
