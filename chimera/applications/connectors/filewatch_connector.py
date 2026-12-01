@@ -60,6 +60,7 @@ class _WatchRecord:
     last_event_at: float = field(default_factory=time.monotonic)
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
+    on_events: Any = None
     lock: threading.RLock = field(default_factory=threading.RLock)
     events: deque = field(default_factory=deque)
     next_sequence: int = 1
@@ -78,6 +79,18 @@ class WorkspaceFileWatcher:
         )
         self._records: dict[str, _WatchRecord] = {}
         self._lock = threading.RLock()
+
+    def set_event_callback(self, session_id: str, callback: Any) -> None:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("watch callback requires a valid conversation ID")
+        if not callable(callback):
+            raise ValueError("watch callback must be callable")
+        with self._callback_lock:
+            self._event_callbacks[session_id] = callback
+
+    def clear_event_callback(self, session_id: str) -> None:
+        with self._callback_lock:
+            self._event_callbacks.pop(session_id, None)
 
     @contextmanager
     def execution_context(self, session_id: str, workspace: Path | None) -> Iterator[None]:
@@ -197,6 +210,7 @@ class WorkspaceFileWatcher:
             removed = record.events.popleft()
             record.dropped_through = removed["sequence"]
         record.last_event_at = observed_at
+        return event
 
     @staticmethod
     def _merge_change(previous: str | None, current: str) -> str | None:
@@ -241,11 +255,18 @@ class WorkspaceFileWatcher:
                 for relative, value in record.pending.items()
                 if observed_at - value["last_changed_at"] >= _DEBOUNCE_SECONDS
             ]
+            emitted = []
             for relative, value in sorted(ready, key=lambda item: item[0]):
-                self._append_event(
+                emitted.append(self._append_event(
                     record, relative, value["change"], value["metadata"], observed_at
-                )
+                ))
                 record.pending.pop(relative, None)
+        if emitted and callable(record.on_events):
+            try:
+                record.on_events(record.watch_id, tuple(dict(item) for item in emitted))
+            except Exception:
+                # A UI/runtime listener must never terminate filesystem polling.
+                pass
 
     def _run(self, record: _WatchRecord) -> None:
         while not record.stop_event.wait(record.interval_seconds):
@@ -261,7 +282,11 @@ class WorkspaceFileWatcher:
         with record.lock:
             record.stopped = True
 
-    def start(self, interval_seconds: int = _DEFAULT_INTERVAL_SECONDS) -> dict[str, Any]:
+    def start(
+        self,
+        interval_seconds: int = _DEFAULT_INTERVAL_SECONDS,
+        on_events: Any = None,
+    ) -> dict[str, Any]:
         owner, root = self._scope()
         if type(interval_seconds) is not int or not (
             _MIN_INTERVAL_SECONDS <= interval_seconds <= _MAX_INTERVAL_SECONDS
@@ -289,6 +314,7 @@ class WorkspaceFileWatcher:
                 interval_seconds=interval_seconds,
                 baseline=baseline,
                 snapshot_truncated=truncated,
+                on_events=on_events,
             )
             record.thread = threading.Thread(
                 target=self._run,
@@ -435,6 +461,8 @@ class FileWatcherConnector(BaseApplicationConnector):
 
     def __init__(self):
         self.watcher = WorkspaceFileWatcher()
+        self._event_callbacks: dict[str, Any] = {}
+        self._callback_lock = threading.RLock()
         actions = [
             ApplicationAction(
                 action_id="start",
@@ -575,7 +603,9 @@ class FileWatcherConnector(BaseApplicationConnector):
                         "event_content": "metadata only",
                         "automatic_model_calls": False,
                     }
-                return self.watcher.start(interval)
+                with self._callback_lock:
+                    callback = self._event_callbacks.get(owner)
+                return self.watcher.start(interval, on_events=callback)
             if action_id == "poll":
                 return self.watcher.poll(
                     arguments.get("watch_id"),
@@ -595,13 +625,23 @@ class FileWatcherConnector(BaseApplicationConnector):
                         "watch_id": record.watch_id,
                         "workspace": str(root),
                     }
-                return self.watcher.stop(record.watch_id)
+                result = self.watcher.stop(record.watch_id)
+                with self.watcher._lock:
+                    still_active = any(
+                        item.owner_session_id == owner and not item.stopped
+                        for item in self.watcher._records.values()
+                    )
+                if not still_active:
+                    self.clear_event_callback(owner)
+                return result
             return {"status": "failed", "error": f"unknown file watcher action: {action_id}"}
         except Exception as exc:
             return {"status": "failed", "error": str(exc)}
 
     def close_all(self) -> None:
         self.watcher.close_all()
+        with self._callback_lock:
+            self._event_callbacks.clear()
 
 
 __all__.append("FileWatcherConnector")
