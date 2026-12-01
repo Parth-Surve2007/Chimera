@@ -180,6 +180,19 @@ Chimera can run selected commands in a Docker-backed Linux container without rep
 
 The connector uses a fixed local Docker socket or named pipe and an empty per-call Docker CLI config. It does not use remote Docker contexts, registry credentials, image pulls, host home mounts, devices, or the Docker socket from inside the container. The boundary depends on Docker Engine and the host kernel, so it is not represented as a dedicated virtual machine.
 
+### Python and Node REPL
+
+Chimera also provides persistent, conversation-owned Python and Node.js REPL sessions inside the local container sandbox:
+
+- Start a Python or Node.js interpreter using an image already installed in the local Docker Engine. Images are selected by immutable SHA-256 ID; no image pull or model download is performed.
+- Execute code cells in the same interpreter session so variables and imports persist between approved calls.
+- Require a separate Build Mode operator approval for session creation, every code cell, and session termination. Read-only session status does not require approval.
+- Mount only the selected workspace, read-only at `/workspace`. Networking is disabled, the container root filesystem is read-only, and writable scratch space is limited to the bounded container `/tmp`.
+- Apply the same non-root identity, dropped Linux capabilities, no-new-privileges, memory/swap, CPU, PID, shared-memory, log and output bounds as the container sandbox.
+- Bind every REPL session to its creating conversation and exact resolved workspace. Sessions expire after 15 minutes of inactivity and are removed when stopped or when Chimera shuts down.
+
+The REPL does not execute Python or Node.js on the host. It is an ephemeral analysis and execution surface, not a file-writing build environment; use a separately approved workspace operation for changes.
+
 ### Browser automation
 
 The browser connector uses an isolated Chromium session through Playwright rather than reusing the operator's everyday browser profile.
