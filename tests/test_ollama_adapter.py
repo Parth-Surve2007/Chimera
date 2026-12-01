@@ -13,6 +13,27 @@ from chimera.providers.schemas import ApiDialect, GenerationRequest, NormalizedM
 from chimera.providers.usage import UniversalUsageAccountant
 from chimera.providers.tool_schemas import argument_schema, openai_tool
 
+def test_optional_object_property_keeps_its_nested_json_schema_required_list():
+    schema = argument_schema({
+        "payload": {
+            "type": "object",
+            "optional": True,
+            "properties": {
+                "name": "string",
+                "note": {"type": "string", "optional": True},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        }
+    })
+
+    assert schema["required"] == []
+    payload = schema["properties"]["payload"]
+    assert payload["required"] == ["name"]
+    assert "optional" not in payload
+    assert "optional" not in payload["properties"]["note"]
+
+
 
 class FakeResponse:
     def __init__(self, payload):
