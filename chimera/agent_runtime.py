@@ -2378,13 +2378,13 @@ class AgentRuntime:
                 if active_plan_task_id:
                     active_plan = self.task_store.read_plan(active_plan_task_id)
                     if active_plan.get("plan") and not self.task_store.can_complete(active_plan_task_id):
-                        blockers = self.task_store.plan_blockers(active_plan_task_id)
+                        blockers = self.task_store.completion_blockers(active_plan_task_id)
                         self.store.add_message(session_id, "tool", json.dumps({
                             "tool": "agent.plan_read",
                             "status": "blocked",
                             "result": {
-                                "reason": "A final answer cannot settle an incomplete dependency plan.",
-                                "blockers": blockers,
+                                "reason": "A final answer cannot settle an incomplete dependency plan or unresolved task work.",
+                                "blockers": blockers[:16],
                                 "plan": active_plan["plan"],
                             },
                         }, separators=(",", ":")))
@@ -2392,7 +2392,12 @@ class AgentRuntime:
                             "task_id": active_plan_task_id,
                             "blocker_count": len(blockers),
                             "blockers": [
-                                {"step_key": item["step_key"], "status": item["status"]}
+                                {
+                                    "kind": item.get("kind"),
+                                    "id": item.get("id"),
+                                    "step_key": item.get("step_key"),
+                                    "status": item.get("status"),
+                                }
                                 for item in blockers[:16]
                             ],
                         })
