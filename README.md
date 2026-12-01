@@ -172,7 +172,7 @@ Chimera can run selected commands in a Docker-backed Linux container without rep
 
 - Discover and inspect only images already present on the local Docker Engine, using full immutable `sha256` image IDs.
 - Run an explicit argument vector, not a model-built shell command string.
-- Require a separate Build Mode approval showing the image, command, timeout, workspace and resource limits.
+- Require a separate Build Mode approval for the exact image ID, argv and timeout. The active session supplies the workspace, while mount/network/resource restrictions are fixed connector policy rather than model-controlled arguments.
 - Disable container networking, image pulls, ports, health checks and privilege escalation; images with declared Docker `VOLUME` mounts are refused.
 - Mount only the selected workspace, read-only at `/workspace`; the container root filesystem is also read-only.
 - Run as an unprivileged UID with all Linux capabilities dropped, no-new-privileges, 1 GiB memory and swap limits, 2 CPU limit, 128-process limit, bounded temporary/shared memory and a 1 MiB rotating container log.
