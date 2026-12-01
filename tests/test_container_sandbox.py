@@ -9,7 +9,6 @@ from chimera.agent_runtime import AgentRuntime, AgentSessionStore
 from chimera.applications.connectors.sandbox_connector import (
     ContainerSandboxConnector,
 )
-from unittest.mock import patch
 from chimera.applications.dispatch import (
     APPLICATION_READ_PERMISSIONS,
     application_tool_catalog,
@@ -147,6 +146,24 @@ def test_discovery_reports_missing_docker_without_claiming_running(tmp_path, mon
     assert manifest.is_installed is False
     assert manifest.is_running is False
     assert "not installed" in manifest.metadata["availability_reason"]
+
+
+def test_discovery_skips_cli_when_local_endpoint_is_missing(sandbox_env, monkeypatch):
+    connector = sandbox_env["connector"]
+    calls = []
+    monkeypatch.setattr(connector, "_endpoint_available", lambda: False)
+    monkeypatch.setattr(
+        connector,
+        "_run_cli",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    manifest = connector.discover()
+
+    assert manifest.is_installed is True
+    assert manifest.is_running is False
+    assert "endpoint is unavailable" in manifest.metadata["availability_reason"]
+    assert calls == []
 
 
 def test_discovery_refuses_non_linux_container_mode(sandbox_env, monkeypatch):
