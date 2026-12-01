@@ -9,6 +9,7 @@ from chimera.agent_runtime import AgentRuntime, AgentSessionStore
 from chimera.applications.connectors.sandbox_connector import (
     ContainerSandboxConnector,
 )
+from unittest.mock import patch
 from chimera.applications.dispatch import (
     APPLICATION_READ_PERMISSIONS,
     application_tool_catalog,
@@ -126,6 +127,7 @@ def test_manifest_and_catalog_expose_only_read_and_approved_run_actions(sandbox_
 def test_discovery_uses_local_docker_endpoint_and_requires_linux_mode(sandbox_env, monkeypatch):
     connector = sandbox_env["connector"]
     calls = []
+    monkeypatch.setattr(connector, "_endpoint_available", lambda: True)
     monkeypatch.setattr(connector, "_run_cli", _fake_cli(calls))
 
     manifest = connector.discover()
@@ -159,6 +161,7 @@ def test_discovery_refuses_non_linux_container_mode(sandbox_env, monkeypatch):
             "timed_out": False,
         }
 
+    monkeypatch.setattr(connector, "_endpoint_available", lambda: True)
     monkeypatch.setattr(connector, "_run_cli", fake)
     manifest = connector.discover()
 
@@ -301,8 +304,12 @@ def test_run_uses_locked_down_container_flags_and_explicit_argv(sandbox_env, mon
     assert "--read-only" in run_args
     assert "--no-healthcheck" in run_args
     assert "--log-driver=local" in run_args
-    assert run_args[run_args.index("--log-opt") + 1] == "max-size=1m"
-    assert run_args[run_args.index("--log-opt") + 2] == "max-file=1"
+    log_options = [
+        run_args[index + 1]
+        for index, item in enumerate(run_args[:-1])
+        if item == "--log-opt"
+    ]
+    assert log_options == ["max-size=1m", "max-file=1"]
     assert "--cap-drop=ALL" in run_args
     assert "--security-opt=no-new-privileges=true" in run_args
     assert run_args[run_args.index("--pids-limit") + 1] == "128"
