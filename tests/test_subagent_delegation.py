@@ -220,7 +220,9 @@ def test_runtime_delegates_isolated_subagents_and_blocks_fabricated_write_calls(
     assert result["status"] == "completed"
     assert provider.parent_calls == 2
     assert provider.parent_payload["execution_mode"] == "read_only_plan"
-    assert provider.parent_payload["outcomes"]["completed"] == 2
+    assert provider.parent_payload["delegation_status"] == "partial"
+    assert provider.parent_payload["outcomes"]["completed"] == 1
+    assert provider.parent_payload["outcomes"]["blocked"] == 1
     assert len(provider.parent_payload["tasks"]) == 2
     assert (workspace / "subagent-owned.txt").exists() is False
 
@@ -244,6 +246,9 @@ def test_runtime_delegates_isolated_subagents_and_blocks_fabricated_write_calls(
         item for item in children
         if item["ordinal"] == 2
     )
+    assert second_child["status"] == "blocked"
+    assert second_child["unresolved_items"]
+    assert second_child["unresolved_items"][0]["tool"] == "workspace.create_file"
     child_tool_messages = [
         json.loads(item.content)
         for item in store.messages(second_child["child_session_id"])
