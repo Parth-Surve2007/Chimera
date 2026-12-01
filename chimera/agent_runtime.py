@@ -1515,15 +1515,38 @@ class AgentRuntime:
                 )
                 summary = " ".join(summary.split())[:2400]
                 raw_status = child_result.get("status")
-                status = "completed" if raw_status == "completed" else (
-                    "cancelled" if raw_status == "cancelled" else "failed"
+                blockers = (
+                    self.task_store.completion_blockers(child_task_id)
+                    if child_task_id else []
                 )
-                if status == "completed":
-                    outcomes["completed"] += 1
-                elif status == "cancelled":
+                durable_task = (
+                    self.task_store.get(child_task_id)
+                    if child_task_id else None
+                )
+                durable_status = durable_task.status if durable_task else None
+                if raw_status == "cancelled" or durable_status == "cancelled":
+                    status = "cancelled"
                     outcomes["cancelled"] += 1
-                else:
+                elif durable_status == "completed" and not blockers:
+                    status = "completed"
+                    outcomes["completed"] += 1
+                elif durable_status == "failed":
+                    status = "failed"
                     outcomes["failed"] += 1
+                else:
+                    # A final model message is not enough: unresolved steps or
+                    # checklist items keep the delegated investigation blocked.
+                    status = "blocked"
+                    outcomes["blocked"] += 1
+                unresolved_items = [
+                    {
+                        "kind": item["kind"],
+                        "status": item["status"],
+                        "description": str(item.get("description") or "")[:240],
+                        "tool": item.get("tool"),
+                    }
+                    for item in blockers[:8]
+                ]
                 tools_used = []
                 for message in self.store.messages(child_session_id):
                     if message.role != "tool":
@@ -1544,12 +1567,14 @@ class AgentRuntime:
                     "ordinal": ordinal,
                     "status": status,
                     "tool_count": len(tools_used),
+                    "unresolved_count": len(unresolved_items),
                 })
                 results.append({
                     "ordinal": ordinal,
                     "status": status,
                     "summary": summary,
                     "tools_used": tools_used,
+                    "unresolved_items": unresolved_items,
                     "child_session_id": child_session_id,
                     "child_task_id": child_task_id,
                 })
@@ -1574,17 +1599,25 @@ class AgentRuntime:
                     "child_task_id": child_task_id,
                 })
 
-        status = "completed" if outcomes["completed"] == len(tasks) else (
-            "partial" if outcomes["completed"] else "failed"
+        overall_status = (
+            "completed" if outcomes["completed"] == len(tasks)
+            else "partial" if outcomes["completed"]
+            else "blocked" if outcomes["blocked"]
+            else "failed"
         )
         self._record(parent_session_id, "agent.delegation.completed", {
             "delegation_id": delegation_id,
             "parent_task_id": parent_task_id,
             "outcomes": outcomes,
+            "status": overall_status,
         })
         return {
-            "status": status,
+            # The delegation operation itself completed and returned all
+            # child outcomes. Partial/blocked child work is represented inside
+            # the result and must not be mistaken for an orchestration error.
+            "status": "completed",
             "data": {
+                "delegation_status": overall_status,
                 "delegation_id": delegation_id,
                 "execution_mode": "read_only_plan",
                 "max_subagents_per_call": MAX_SUBAGENTS_PER_DELEGATION,
@@ -1598,7 +1631,7 @@ class AgentRuntime:
                     "Their summaries are model-generated and must be checked against the listed observations."
                 ),
             },
-            "error": None if status == "completed" else "one or more delegated investigations did not complete",
+            "error": None,
         }
 
     def _finish_skill_usage(self, session_id: str, outcome: str) -> None:
