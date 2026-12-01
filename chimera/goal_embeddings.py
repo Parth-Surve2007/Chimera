@@ -18,6 +18,13 @@ DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}\Z")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirects are disabled for local embedding requests", headers, fp
+        )
+
+
 class OllamaEmbeddingClient:
     """Small stdlib-only client for the local Ollama /api/embed endpoint."""
 
@@ -29,7 +36,8 @@ class OllamaEmbeddingClient:
         # Bypass user-configured HTTP proxies so this local-only path cannot
         # route embedding inputs through a remote proxy.
         self._open = opener or urllib.request.build_opener(
-            urllib.request.ProxyHandler({})
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
         ).open
 
     @staticmethod
