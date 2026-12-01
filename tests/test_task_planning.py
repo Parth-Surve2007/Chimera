@@ -376,3 +376,67 @@ def test_model_cannot_finalize_while_plan_steps_remain_open(tmp_path):
         event.event_type == "task.plan.completion.blocked"
         for event in store.events(session_id)
     )
+
+
+
+def test_approval_revalidates_plan_before_protected_action_execution(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    class Provider:
+        config = type("Config", (), {"model_path": "local.gguf"})()
+
+        def __init__(self):
+            self.calls = 0
+
+        def decide(self, messages, catalog, session=None):
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "type": "tool_call",
+                    "tool": "agent.plan_write",
+                    "arguments": {"steps": [{
+                        "key": "create",
+                        "description": "Create the approved report artifact",
+                        "allowed_tools": ["workspace.create_artifact"],
+                        "depends_on": [],
+                    }]},
+                }
+            if self.calls == 2:
+                return {
+                    "type": "tool_call",
+                    "tool": "agent.plan_step_update",
+                    "arguments": {"step_key": "create", "status": "in_progress"},
+                }
+            return {
+                "type": "tool_call",
+                "tool": "workspace.create_artifact",
+                "arguments": {"name": "report.md", "content": "report content"},
+            }
+
+    provider = Provider()
+    store = AgentSessionStore(tmp_path / "agent.db")
+    runtime = AgentRuntime(store, provider)
+    session_id = runtime.create_session(workspace, mode="build")
+
+    pending = runtime.send(session_id, "Create a report artifact.")
+    assert pending["status"] == "awaiting_approval"
+    task_id = runtime._tasks[session_id]
+
+    # Simulate a replan or operator intervention while the approval card is open.
+    runtime.task_store.update_plan_step(
+        task_id,
+        "create",
+        "blocked",
+        note="The target workspace changed while approval was pending.",
+    )
+    approved = runtime.approve_pending(session_id, True)
+
+    assert approved["status"] == "blocked"
+    assert "no single plan step" in approved["error"]
+    assert store.pending_tool(session_id) is None
+    assert not list(workspace.rglob("report.md"))
+    assert any(
+        event.event_type == "tool.plan.approval_blocked"
+        for event in store.events(session_id)
+    )
