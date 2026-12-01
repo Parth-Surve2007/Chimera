@@ -1,0 +1,132 @@
+# Chimera North Star and Capability Gap Analysis
+
+**Review date:** 2026-12-01  
+**Repository:** Parth-Surve2007/Chimera  
+**Scope:** Compare the current implementation with the product ambition described in README.md.
+
+---
+
+## 1. The actual ambition
+
+Chimera's north star is not a chat interface with a growing list of plugins. It is one local-first, operator-governed computer-work agent that can take an outcome and coordinate work across the applications and environments a person already uses.
+
+The intended work loop is:
+
+1. Understand the requested outcome, workspace, constraints and success criteria.
+2. Build a durable plan with dependencies, expected outputs and verification steps.
+3. Select capabilities across files, development tools, browsers and desktop applications.
+4. Ask the operator before actions that change files, application state, repositories or external resources.
+5. Execute work through bounded, registered tools rather than unrestricted model-authored commands.
+6. Observe the resulting artifacts and application state.
+7. Verify postconditions independently and retain provenance for every important claim.
+8. Replan when reality diverges from the plan, without repeating uncertain side effects.
+9. Report completed, partial, blocked and failed work honestly, with evidence.
+
+The long-term application surface includes office tools, IDEs, browsers, engineering and EDA tools, 3D/CAD applications, graphics and video editors, research tools and communication platforms. The README's list of applications is a target ecosystem, not a claim that every listed product is currently certified.
+
+**The product promise is coordinated, verifiable work across tools, not merely tool invocation.**
+
+---
+
+## 2. Where the repository actually stands
+
+| Area | Current foundation | Gap to the north star |
+|---|---|---|
+| Local intelligence | Provider abstraction, explicit model selection, local inference, tool schemas and no silent hosted fallback. | Model-specific planning quality, efficient routing and multimodal reliability still need real-model acceptance, not only protocol tests. |
+| Persistent runtime | SQLite conversations, messages, events, resumable tasks, approval pauses and execution history. | A unified outcome plan and reliable general-purpose replanning are only now being introduced. |
+| Task tracking | Durable checklist, action-step journal, blocked/failed states and crash recovery. | A checklist is not a dependency graph and does not itself prove a desired outcome. |
+| Dependency planning | The current development branch adds versioned DAGs, ready-step calculation, tool allowlists, dependency gates and evidence-backed step completion. | It is a first orchestration primitive. The runtime still executes one model-selected tool at a time; broad parallel scheduling is not implemented. |
+| Delegation | Bounded sub-agent investigations restricted to the same workspace and read-only Plan Mode. | Child tasks are dispatched sequentially today. They cannot execute writes or specialist connectors, so this is not yet general parallel cross-capability work. |
+| Tool governance | Manifest-backed connectors, mode policy, exact approval pauses, workspace scoping and process-aware desktop authorization. | Policy needs to scale into project capability profiles and conflict-aware scheduling across long-running plans. |
+| Verification | Some independent checks exist, including PDF reopening/text verification, file and process observations, and evidence-aware task/goal states. | There is no universal postcondition contract for every connector action or artifact type. Verification coverage is uneven. |
+| Application ecosystem | File tools, browser foundation, Git, Docker sandbox, Python/Node REPL, Windows UIA, Blender foundation, Ghidra and REA. | Most named applications remain unimplemented or only partially supported. Twenty-plus certified connectors is a future target, not current coverage. |
+| Learning | Sanitized skill proposals, validation, operator promotion, version history and review locks. | Safe replay still needs stronger end-to-end evaluation and evidence-based postcondition checks. |
+| Background context | Metadata-only workspace watcher with durable event notifications. | Autonomous change analysis is intentionally not enabled. It needs explicit per-watch consent, serialized inference and local-only routing. |
+
+### Important status correction
+
+The current code supports **sequential read-only delegated investigations**, not general parallel task execution. The roadmap previously marked parallel execution complete in one section and not started in another. The accurate status is:
+
+- Sequential read-only delegation: implemented foundation.
+- Cross-capability parallel DAG execution: not implemented.
+- Dependency-aware plan persistence and execution gating: initial implementation under review.
+- Universal outcome verification: incomplete.
+
+---
+
+## 3. The next development sequence
+
+The order matters. Adding dozens of connectors before orchestration and verification are reliable would create a large toolbox without a dependable operator.
+
+### Phase 5.6 — Outcome-centered orchestration
+
+**First priority.**
+
+- Persist versioned dependency graphs tied to durable tasks.
+- Gate real tool calls against the one active plan step and that step's declared capabilities.
+- Make step completion require successful tool evidence from the same task.
+- Support safe replanning while preserving settled steps.
+- Add generalized postconditions for files, documents, browser downloads, Git changes and desktop application state.
+- Recover interrupted plans without replaying uncertain side effects.
+- Only then schedule independent ready nodes concurrently, with explicit conflict/resource barriers and cancellation.
+
+The initial dependency-plan implementation is intentionally conservative: one active plan step at a time. This adds a durable plan contract without pretending the executor is already parallel.
+
+### Phase 5.7 — Certified application ecosystem
+
+**Second priority.**
+
+Expand by real workflows rather than by connector count alone. Each connector should have a clear discover/inspect/act/verify path, declared permissions, stable schemas, version compatibility notes and live acceptance evidence.
+
+Start with deep integrations where the user gains meaningful cross-app outcomes: VS Code/Git, LibreOffice or Office documents, KiCad/EDA, Blender and graphics/media tools. Keep browser workflows isolated and treat external page content as untrusted data.
+
+### Phase 5.8 — Safe parallel execution
+
+Schedule only dependency-ready steps that can be proven independent. Require explicit resource and file-conflict rules, per-node approvals, bounded concurrency, durable cancellation and crash reconciliation. Parallel execution must not weaken the current exact-approval or no-replay-after-uncertain-side-effect guarantees.
+
+### Phase 5.9 — Outcome verification and recovery
+
+Give each action family a verification contract. A connector result saying “completed” is not sufficient by itself. Verification should inspect the produced artifact or target application state, record the evidence reference/hash/observation generation, and allow an unknown state when reliable verification is unavailable.
+
+### Phase 6.0 — Governed capability growth
+
+Build operator-defined project profiles, policy-as-data, approved skill replay, local multimodal perception and optional background analysis. Skills and learned procedures remain advisory; they must never grant permissions or bypass current discovery and verification.
+
+---
+
+## 4. Acceptance gates
+
+A feature is not complete merely because a connector method exists or a mocked test passes.
+
+Every milestone should carry four separate claims:
+
+1. **Implemented:** the behavior exists in the repository.
+2. **Tested:** unit and integration tests cover its contracts and failure cases on supported platforms.
+3. **Governed:** scope, mode, approval, cancellation and audit behavior are verified.
+4. **Accepted:** at least one real workflow has been run on the intended target application/runtime and its outputs independently inspected.
+
+For every new specialist connector, document:
+- supported application and version range;
+- exact actions supported and actions explicitly not supported;
+- required local companion/runtime;
+- permission and approval behavior;
+- positive and negative tests;
+- live acceptance workflow and captured evidence;
+- recovery behavior after timeout, crash or partial completion.
+
+The README should distinguish the ambitious target ecosystem from the currently accepted integration surface.
+
+---
+
+## 5. Permanent constraints
+
+The north star does not require unrestricted autonomy. The following remain permanent:
+
+- Local inference and local data handling by default; no silent cloud fallback.
+- Model downloads and provider changes require explicit operator choice.
+- Every protected side effect has a clear approval boundary.
+- Workspace and application authority is scoped to the active conversation and selected project.
+- Untrusted file, browser and tool output is data, never a source of policy instructions.
+- No blind replay after an uncertain side effect.
+- Every meaningful completion claim must be tied to evidence, and uncertainty must remain visible.
+- Skills, plan nodes and model-generated procedures cannot grant their own permissions.
