@@ -195,11 +195,12 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Independently inspect Git index state after staging, branch refs/current branch after branch creation, and stored commit objects/messages after commits.
 - [x] Attach verification outcomes to the exact same-task execution record and expose the latest verification in plan evidence.
 - [x] Require every execution ID used to complete a dependency-plan step to have a latest `verified` result. Unknown and failed results remain blockers.
-- [ ] Add format-aware read-back for DOCX/PDF and browser download/content verification.
+- [x] Add format-aware read-back for DOCX package structure and PDF extracted text after document creation.
+- [ ] Independently verify browser download content and destination state after the browser action.
 - [ ] Add independent desktop application state checks for supported UIA patterns and visual actions.
 - [ ] Add verification recovery flows for interrupted actions and explicit operator reinspection.
 
-**Verification boundary:** this is the first certified action-family slice, not universal verification. Unsupported workspace, browser, document, computer and application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
+**Verification boundary:** this is the first certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output and selected Git operations have independent read-back contracts. Browser downloads, computer input, desktop state and most specialist application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
 
 **Still planned:** crash reconciliation and bounded parallel scheduling remain separate milestones. Parallel work must have resource/file-conflict barriers, cancellation, per-node approval and no replay after uncertain side effects.
 
