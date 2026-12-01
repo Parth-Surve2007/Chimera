@@ -222,6 +222,10 @@ class AgentRuntime:
         self._tasks = {}
         self._listeners = {}
         self._listener_lock = threading.Lock()
+        # Multiple governed read-only workflow calls may finish concurrently.
+        # Serialize their durable event/task-step writes while leaving the
+        # actual capability operations free to run in parallel.
+        self._event_lock = threading.RLock()
         self._cancelled = set()
         self._cancel_events = {}
         self.computer = ComputerSessionManager()
@@ -265,19 +269,26 @@ class AgentRuntime:
         return True
 
     def _record(self, session_id: str, event_type: str, payload: dict):
-        with sqlite3.connect(self.store.db_path) as db:
-            AgentSessionStore._event(db, session_id, event_type, payload)
-        event = self.store.events(session_id)[-1]
-        task_id = self._tasks.get(session_id)
-        if task_id is None:
-            active_task = self.task_store.active_for_session(session_id)
-            task_id = active_task.task_id if active_task else None
-        if task_id:
-            self.task_store.apply_runtime_event(task_id, event.event_id, event_type, payload)
-        with self._listener_lock: listeners = tuple(self._listeners.get(session_id, ()))
-        for callback in listeners:
-            try: callback(event)
-            except Exception: pass
+        # Sequence allocation and durable TaskStore projection must be atomic
+        # with respect to other workflow workers sharing this conversation.
+        with self._event_lock:
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute("BEGIN IMMEDIATE")
+                AgentSessionStore._event(db, session_id, event_type, payload)
+            event = self.store.events(session_id)[-1]
+            task_id = self._tasks.get(session_id)
+            if task_id is None:
+                active_task = self.task_store.active_for_session(session_id)
+                task_id = active_task.task_id if active_task else None
+            if task_id:
+                self.task_store.apply_runtime_event(task_id, event.event_id, event_type, payload)
+            with self._listener_lock:
+                listeners = tuple(self._listeners.get(session_id, ()))
+            for callback in listeners:
+                try:
+                    callback(event)
+                except Exception:
+                    pass
 
     def create_session(self, workspace: Path | None = None, mode: str = "plan") -> str:
         model = str(getattr(getattr(self.provider, "config", None), "model_path", "")) or None
