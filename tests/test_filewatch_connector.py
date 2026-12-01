@@ -341,7 +341,7 @@ def test_filewatch_intent_is_reachable_through_application_routing(watch_env):
     catalog = {"tools": application_tool_catalog(registry)}
     routed = route_tool_catalog(catalog, "watch workspace for file changes")
     ids = {item["id"] for item in routed["tools"]}
-    assert routed["routing"]["mode"] == "focused"
+    assert "filewatch" in routed["routing"]["matched_applications"]
     assert "application.filewatch.start" in ids
     assert "application.filewatch.poll" in ids
     assert "application.filewatch.stop" in ids
