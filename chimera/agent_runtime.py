@@ -3303,6 +3303,8 @@ class AgentRuntime:
             self._finish_skill_usage(session_id, "failed")
             return {"status": "denied"}
         workspace = Path(session["workspace"]) if session.get("workspace") else None
+        connector = None
+        action_id = None
         if pending["tool"].startswith("application."):
             from .applications.registry import get_application_registry
             from .applications.dispatch import (
@@ -3614,9 +3616,32 @@ class AgentRuntime:
                     "error": f"PDF independent verification failed: {exc}",
                 })()
 
+        verification = None
+        if result.status == "completed":
+            verification = self._verify_action_result(
+                session_id, pending["tool"], pending["arguments"], result.status, result.data,
+                workspace=workspace, connector=connector, action_id=action_id if connector else None,
+            )
         self.store.clear_pending_tool(session_id)
-        self.store.add_message(session_id, "tool", json.dumps({"invocation_id": pending["invocation_id"], "tool": pending["tool"], "arguments": pending["arguments"], "result": result.data, "status": result.status, "error": result.error}))
-        self._record(session_id, "tool.completed" if result.status == "completed" else "tool.failed", {"invocation_id": pending["invocation_id"], "status": result.status, "data": result.data, "error": result.error})
+        message_payload = {
+            "invocation_id": pending["invocation_id"], "tool": pending["tool"],
+            "arguments": pending["arguments"], "result": result.data,
+            "status": result.status, "error": result.error,
+        }
+        event_payload = {
+            "invocation_id": pending["invocation_id"], "tool": pending["tool"],
+            "arguments": pending["arguments"], "status": result.status,
+            "data": result.data, "error": result.error,
+        }
+        if verification is not None:
+            message_payload["verification"] = verification.as_dict()
+            event_payload["verification"] = verification.as_dict()
+        self.store.add_message(session_id, "tool", json.dumps(message_payload, separators=(",", ":")))
+        self._record(
+            session_id,
+            "tool.completed" if result.status == "completed" else "tool.failed",
+            event_payload,
+        )
 
         # A standalone launch request is complete when Windows confirms that
         # the requested application window appeared. Avoid an unnecessary
