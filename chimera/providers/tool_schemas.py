@@ -36,8 +36,8 @@ def _normalize_spec(spec: Any) -> dict[str, Any]:
         return {"type": "array", "items": _normalize_spec(item_spec)}
     if isinstance(spec, dict):
         if "type" in spec:
-            # "required" is Chimera's property-level contract metadata, not a
-            # JSON Schema keyword for an individual property.
+            # "optional" is Chimera's property-level contract metadata; it is
+            # removed before the provider receives the JSON Schema.
             explicit_required = spec.get("required")
             normalized = {key: value for key, value in spec.items() if key != "optional"}
             type_value = normalized.get("type")
@@ -73,7 +73,7 @@ def _normalize_spec(spec: Any) -> dict[str, Any]:
             "required": [
                 str(key)
                 for key, value in spec.items()
-                if not (isinstance(value, dict) and value.get("required") is False)
+                if not (isinstance(value, dict) and value.get("optional") is True)
             ],
             "additionalProperties": False,
         }
