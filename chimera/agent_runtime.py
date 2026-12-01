@@ -1524,18 +1524,45 @@ class AgentRuntime:
                     if child_task_id else None
                 )
                 durable_status = durable_task.status if durable_task else None
+                tools_used = []
+                blocked_attempts = []
+                for message in self.store.messages(child_session_id):
+                    if message.role != "tool":
+                        continue
+                    try:
+                        payload = json.loads(message.content)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    tool_name = payload.get("tool")
+                    tool_status = payload.get("status")
+                    if isinstance(tool_name, str) and tool_status == "completed":
+                        tools_used.append(tool_name)
+                    elif (
+                        isinstance(tool_name, str)
+                        and tool_name not in SUBAGENT_ALLOWED_TOOLS
+                        and tool_status == "blocked"
+                    ):
+                        # The security guard blocks these before a normal
+                        # action step exists in TaskStore, so preserve the
+                        # attempted-but-denied operation in the parent result.
+                        blocked_attempts.append({
+                            "kind": "tool_attempt",
+                            "status": "blocked",
+                            "description": str(payload.get("error") or "Tool was blocked by the delegated-agent policy.")[:240],
+                            "tool": tool_name,
+                        })
                 if raw_status == "cancelled" or durable_status == "cancelled":
                     status = "cancelled"
                     outcomes["cancelled"] += 1
-                elif durable_status == "completed" and not blockers:
+                elif durable_status == "completed" and not blockers and not blocked_attempts:
                     status = "completed"
                     outcomes["completed"] += 1
                 elif durable_status == "failed":
                     status = "failed"
                     outcomes["failed"] += 1
                 else:
-                    # A final model message is not enough: unresolved steps or
-                    # checklist items keep the delegated investigation blocked.
+                    # A final model message is not enough: unresolved ledger
+                    # items or policy-blocked tool attempts keep this child blocked.
                     status = "blocked"
                     outcomes["blocked"] += 1
                 unresolved_items = [
@@ -1546,18 +1573,7 @@ class AgentRuntime:
                         "tool": item.get("tool"),
                     }
                     for item in blockers[:8]
-                ]
-                tools_used = []
-                for message in self.store.messages(child_session_id):
-                    if message.role != "tool":
-                        continue
-                    try:
-                        payload = json.loads(message.content)
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-                    tool_name = payload.get("tool")
-                    if isinstance(tool_name, str) and payload.get("status") == "completed":
-                        tools_used.append(tool_name)
+                ] + blocked_attempts[:8]
                 tools_used = list(dict.fromkeys(tools_used))[:MAX_SUBAGENT_TOOLS]
                 self.store.update_subagent_status(child_session_id, status)
                 self._record(parent_session_id, "agent.subtask.completed", {
