@@ -95,9 +95,13 @@ class SkillRegressionHarness:
                 return isinstance(observed, str) and observed in {"number", "integer"}
             return observed == expected
         if isinstance(expected, dict):
+            expected_type = expected.get("type")
+            if isinstance(observed, str):
+                return observed == expected_type or (
+                    expected_type == "number" and observed == "integer"
+                )
             if not isinstance(observed, dict):
                 return False
-            expected_type = expected.get("type")
             observed_type = observed.get("type")
             if expected_type and observed_type != expected_type:
                 return False
