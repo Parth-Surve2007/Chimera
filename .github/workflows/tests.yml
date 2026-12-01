@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          timeout --signal=TERM --kill-after=5s 20s xvfb-run -a -s "-screen 0 1920x1080x24" python scripts/live_ui_smoke.py > "$RUNNER_TEMP/chimera-ui-smoke.log" 2>&1
+          timeout --signal=TERM --kill-after=5s 35s xvfb-run -a -s "-screen 0 1920x1080x24" python scripts/live_ui_smoke.py > "$RUNNER_TEMP/chimera-ui-smoke.log" 2>&1
           exit_code=$?
           set -e
           cat "$RUNNER_TEMP/chimera-ui-smoke.log"
@@ -84,7 +84,7 @@ jobs:
             exit 1
           fi
           if [ "$exit_code" -ne 124 ]; then
-            echo "The workbench exited before the 20-second smoke window (exit code $exit_code)."
+            echo "The workbench exited before the 35-second smoke window (exit code $exit_code)."
             exit 1
           fi
 
