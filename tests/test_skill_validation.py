@@ -103,6 +103,15 @@ def test_unknown_argument_name_fails_contract_compatibility():
     assert any(item["id"] == "step_1_argument_names" and item["status"] == "failed" for item in report["checks"])
 
 
+def test_malformed_nested_argument_shape_fails_without_raising():
+    skill = _valid_skill()
+    skill["reusable_steps"][0]["sanitized_arguments"]["relative"] = {}
+    report = SkillRegressionHarness(_tool_catalog()).validate(skill)
+
+    assert report["status"] == "failed"
+    assert any(item["id"] == "step_1_schema_compatibility" and item["status"] == "failed" for item in report["checks"])
+
+
 def test_computer_step_requires_fresh_observation_and_permission_revalidation():
     skill = _valid_skill(
         required_permissions=["computer.observe"],
