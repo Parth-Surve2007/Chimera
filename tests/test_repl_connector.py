@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
+import subprocess
+import sys
 
 import pytest
 
-from chimera.applications.connectors.repl_connector import PythonNodeReplConnector
+from chimera.applications.connectors.repl_connector import (
+    PythonNodeReplConnector,
+    _NODE_BOOTSTRAP,
+    _PYTHON_BOOTSTRAP,
+)
 from chimera.applications.dispatch import (
     APPLICATION_READ_PERMISSIONS,
     application_tool_catalog,
@@ -294,3 +301,54 @@ def test_builtin_inventory_and_intent_router_include_repl():
     )
     assert "python interpreter" in _APPLICATION_HINTS["repl"]
     assert "node repl" in _APPLICATION_HINTS["repl"]
+
+
+def test_python_bootstrap_preserves_state_and_returns_last_expression():
+    requests = [
+        {"id": "first", "code": "value = 40 + 2\nprint('ready')\nvalue"},
+        {"id": "second", "code": "value + 1"},
+        {"op": "close"},
+    ]
+    completed = subprocess.run(
+        [sys.executable, "-u", "-c", _PYTHON_BOOTSTRAP],
+        input="".join(json.dumps(item) + "\n" for item in requests),
+        text=True,
+        capture_output=True,
+        timeout=8,
+        check=True,
+    )
+    messages = [json.loads(line) for line in completed.stdout.splitlines()]
+    assert messages[0] == {"ready": True, "language": "python"}
+    assert messages[1]["id"] == "first"
+    assert messages[1]["stdout"] == "ready\n42\n"
+    assert messages[1]["ok"] is True
+    assert messages[2]["id"] == "second"
+    assert messages[2]["stdout"] == "43\n"
+    assert messages[2]["ok"] is True
+
+
+def test_node_bootstrap_preserves_state_and_returns_last_expression():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is not installed on this test runner")
+    requests = [
+        {"id": "first", "code": "let value = 42; console.log('ready'); value"},
+        {"id": "second", "code": "value + 1"},
+        {"op": "close"},
+    ]
+    completed = subprocess.run(
+        [node, "-e", _NODE_BOOTSTRAP],
+        input="".join(json.dumps(item) + "\n" for item in requests),
+        text=True,
+        capture_output=True,
+        timeout=8,
+        check=True,
+    )
+    messages = [json.loads(line) for line in completed.stdout.splitlines()]
+    assert messages[0] == {"ready": True, "language": "node"}
+    assert messages[1]["id"] == "first"
+    assert messages[1]["stdout"] == "ready\n42"
+    assert messages[1]["ok"] is True
+    assert messages[2]["id"] == "second"
+    assert messages[2]["stdout"] == "43"
+    assert messages[2]["ok"] is True
