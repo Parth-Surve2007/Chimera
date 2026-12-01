@@ -2487,6 +2487,10 @@ class AgentRuntime:
                         isinstance(previous, dict)
                         and previous.get("tool") == tool_id
                         and previous.get("arguments") == decision["arguments"]
+                        and not (
+                            isinstance(previous.get("result"), dict)
+                            and previous["result"].get("status") == "blocked_by_plan"
+                        )
                         and (
                             str(previous.get("status") or "").casefold()
                             in {"failed", "blocked", "workspace_required", "uncertain", "background_unavailable", "partial"}
