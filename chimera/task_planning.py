@@ -71,8 +71,22 @@ class OutcomeTaskStore(TaskStore):
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_task_verifications_step
                     ON agent_task_verifications(task_id, execution_step_id, created_at);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_task_verifications_source_event
+                    ON agent_task_verifications(source_event_id)
+                    WHERE source_event_id IS NOT NULL;
                 """
             )
+            columns = {
+                row[1] for row in db.execute("PRAGMA table_info(agent_task_verifications)")
+            }
+            if "source_event_id" not in columns:
+                db.execute(
+                    "ALTER TABLE agent_task_verifications ADD COLUMN source_event_id TEXT"
+                )
+                db.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_task_verifications_source_event "
+                    "ON agent_task_verifications(source_event_id) WHERE source_event_id IS NOT NULL"
+                )
 
     @staticmethod
     def _decode_plan_step(row: tuple) -> dict[str, Any]:
@@ -281,6 +295,7 @@ class OutcomeTaskStore(TaskStore):
         """Return the active dependency graph, ready steps, and bounded execution evidence."""
         if self.get(task_id) is None:
             raise KeyError("task not found")
+        self._recover_missing_verifications(task_id)
         with sqlite3.connect(self.db_path) as db:
             plan = self._active_plan_row(db, task_id)
             if plan is None:
@@ -464,6 +479,8 @@ class OutcomeTaskStore(TaskStore):
         task_id: str,
         execution_step_id: str,
         verification: dict[str, Any],
+        *,
+        source_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Append a verifier outcome bound to one completed execution from this task."""
         if not isinstance(execution_step_id, str) or not execution_step_id.strip():
@@ -488,10 +505,23 @@ class OutcomeTaskStore(TaskStore):
         if self.get(task_id) is None:
             raise KeyError("task not found")
 
+        if source_event_id is not None and (
+            not isinstance(source_event_id, str) or not source_event_id.strip()
+            or len(source_event_id) > 128
+        ):
+            raise ValueError("source_event_id must be non-empty text of at most 128 characters")
         verification_id = uuid.uuid4().hex
         created_at = _now()
         with sqlite3.connect(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
+            if source_event_id is not None:
+                existing = db.execute(
+                    "SELECT verification_id FROM agent_task_verifications WHERE source_event_id=?",
+                    (source_event_id,),
+                ).fetchone()
+                if existing is not None:
+                    existing_id = existing[0]
+                    return self.verification_for_step(task_id, execution_step_id) or {"verification_id": existing_id}
             step = db.execute(
                 "SELECT tool,status FROM agent_task_steps WHERE task_id=? AND step_id=?",
                 (task_id, execution_step_id),
@@ -503,10 +533,12 @@ class OutcomeTaskStore(TaskStore):
             if str(step[0] or "").startswith("agent."):
                 raise ValueError("internal agent bookkeeping is not an action-verification target")
             db.execute(
-                "INSERT INTO agent_task_verifications VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO agent_task_verifications "
+                "(verification_id,task_id,execution_step_id,status,verifier_id,evidence,reason,created_at,source_event_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     verification_id, task_id, execution_step_id, status, verifier_id,
-                    encoded_evidence, reason, created_at,
+                    encoded_evidence, reason, created_at, source_event_id,
                 ),
             )
             self._event(db, task_id, "task.step.verification", {
@@ -541,6 +573,44 @@ class OutcomeTaskStore(TaskStore):
             "reason": row[4],
             "created_at": row[5],
         }
+
+    def _recover_missing_verifications(self, task_id: str) -> None:
+        """Rebuild verification rows from durable completion events after a crash."""
+        with sqlite3.connect(self.db_path) as db:
+            rows = db.execute(
+                "SELECT event_id,payload FROM agent_task_events "
+                "WHERE task_id=? AND event_type='tool.completed' "
+                "ORDER BY rowid DESC LIMIT 500",
+                (task_id,),
+            ).fetchall()
+        for event_id, encoded_payload in reversed(rows):
+            try:
+                payload = json.loads(encoded_payload)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            verification = payload.get("verification")
+            invocation_id = payload.get("invocation_id")
+            if not isinstance(verification, dict) or not invocation_id:
+                continue
+            with sqlite3.connect(self.db_path) as db:
+                already_recorded = db.execute(
+                    "SELECT 1 FROM agent_task_verifications WHERE source_event_id=?",
+                    (event_id,),
+                ).fetchone()
+                if already_recorded:
+                    continue
+                step = db.execute(
+                    "SELECT step_id,status,tool FROM agent_task_steps "
+                    "WHERE task_id=? AND invocation_id=? ORDER BY position DESC LIMIT 1",
+                    (task_id, invocation_id),
+                ).fetchone()
+            if not step or step[1] != "completed" or step[2] != payload.get("tool"):
+                continue
+            self.record_verification(
+                task_id, step[0], verification, source_event_id=event_id
+            )
 
     def plan_blockers(self, task_id: str) -> list[dict[str, Any]]:
         context = self.read_plan(task_id)
@@ -589,20 +659,11 @@ class OutcomeTaskStore(TaskStore):
                 )
             return
         with sqlite3.connect(self.db_path) as db:
-            if db.execute(
+            already_processed = db.execute(
                 "SELECT 1 FROM agent_task_processed_events WHERE runtime_event_id=?",
                 (runtime_event_id,),
-            ).fetchone():
-                return
-        super().apply_runtime_event(task_id, runtime_event_id, event_type, payload)
-        verification = payload.get("verification")
-        invocation_id = payload.get("invocation_id")
-        if event_type == "tool.completed" and isinstance(verification, dict) and invocation_id:
-            with sqlite3.connect(self.db_path) as db:
-                row = db.execute(
-                    "SELECT step_id,status,tool FROM agent_task_steps "
-                    "WHERE task_id=? AND invocation_id=? ORDER BY position DESC LIMIT 1",
-                    (task_id, invocation_id),
-                ).fetchone()
-            if row and row[1] == "completed" and row[2] == payload.get("tool"):
-                self.record_verification(task_id, row[0], verification)
+            ).fetchone()
+        if not already_processed:
+            super().apply_runtime_event(task_id, runtime_event_id, event_type, payload)
+        if event_type == "tool.completed":
+            self._recover_missing_verifications(task_id)
