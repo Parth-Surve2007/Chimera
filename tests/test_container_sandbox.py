@@ -31,6 +31,8 @@ def sandbox_env(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     connector = ContainerSandboxConnector(executable=str(executable))
+    # Unit tests use a simulated engine and must not depend on a real Docker socket or pipe.
+    connector._endpoint_available = lambda: True
     return {
         "root": workspace,
         "connector": connector,
