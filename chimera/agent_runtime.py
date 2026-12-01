@@ -28,6 +28,7 @@ from .model_hub import ModelProfileStore
 from .task_execution import TaskStore, TaskPolicy
 from .goals import GoalStore
 from .learning import SkillStore, ExperienceLearningEngine
+from .delegation import DelegationStore, DELEGATED_TOOL_IDS, MAX_DELEGATIONS_PER_TASK
 
 
 def _now() -> str:
@@ -215,6 +216,7 @@ class AgentRuntime:
         self.profile_store = profile_store
         self._active_providers = {}
         self.task_store = TaskStore(store.db_path)
+        self.delegation_store = DelegationStore(store.db_path)
         self.goal_store = GoalStore(store.db_path)
         self.skill_store = SkillStore(store.db_path.parent / "skills.json")
         self.learning_engine = ExperienceLearningEngine(self.skill_store)
@@ -266,6 +268,11 @@ class AgentRuntime:
         if session_id in self._cancel_events: self._cancel_events[session_id].set()
         with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=? AND state IN ('reasoning','awaiting_approval')", (_now(), session_id))
         self._record(session_id, "turn.cancelled", {})
+        # Delegated children are isolated sessions but remain owned by the
+        # parent task. Cancelling the parent also signals any in-flight child.
+        for child_session_id in self.delegation_store.running_children_for_parent_session(session_id):
+            if child_session_id != session_id:
+                self.cancel(child_session_id)
         return True
 
     def _record(self, session_id: str, event_type: str, payload: dict):
@@ -522,6 +529,26 @@ class AgentRuntime:
             "fresh_for_seconds": self.computer.observation_ttl,
         }
 
+    def _uses_hosted_provider(self, session_id: str) -> bool:
+        """Return whether the selected provider is hosted, without guessing."""
+        provider = self._active_providers.get(session_id, self.provider)
+        profile = getattr(provider, "profile", None)
+        if bool(getattr(profile, "hosted", False)):
+            return True
+        config = getattr(provider, "config", None)
+        if bool(getattr(config, "hosted", False)):
+            return True
+        selection = self.store.session_model(session_id)
+        profile_id = selection.get("profile_id")
+        if profile_id and self.profile_store:
+            selected = next(
+                (item for item in self.profile_store.list() if item.profile_id == profile_id),
+                None,
+            )
+            if selected is not None:
+                return bool(selected.hosted)
+        return False
+
     def _protocol_catalog(self, session=None):
         aliases = {("workspace." + name if "." not in name else name): name for name in tool_catalog()["operations"]}
         session_workspace = None
@@ -530,6 +557,17 @@ class AgentRuntime:
         session_workspace = session.get("workspace") if session else None
         if not session_workspace or not Path(session_workspace).is_dir():
             aliases = {key: value for key, value in aliases.items() if not key.startswith("workspace.")}
+        owner_session_id = session.get("session_id") if session else None
+        is_delegated_child = bool(
+            owner_session_id and self.delegation_store.is_child_session(owner_session_id)
+        )
+        if is_delegated_child:
+            # Child agents are read-only workspace analysts. Even a fabricated
+            # model tool call is rejected later at the execution boundary.
+            aliases = {
+                key: value for key, value in aliases.items()
+                if key in DELEGATED_TOOL_IDS
+            }
         # Do not advertise UIA actions when no semantic provider is installed.
         # Win32 child-window inspection remains read-only and is exposed separately.
         if self.computer.uia is None:
@@ -562,7 +600,6 @@ class AgentRuntime:
             if identity.owner_session_id == (session.get("session_id") if session else None)
             and self.computer._identity_is_current(identity)
         ]
-        owner_session_id = session.get("session_id") if session else None
         foreground_retry_ready = bool(owner_session_id) and any(
             self.computer.cua_foreground_retry_available(item["session_id"], owner_session_id)
             for item in authorized_applications
@@ -595,6 +632,28 @@ class AgentRuntime:
                 {"id": "agent.todo_read", "description": "Read the current task checklist.", "arguments": {}, "permission": "agent.progress"},
                 {"id": "agent.todo_write", "description": "Create or update a checklist. Each item has content and status: pending, in_progress, completed, or blocked.", "arguments": {"todos": [{"content": "string", "status": "pending|in_progress|completed|blocked"}]}, "permission": "agent.progress"},
             ])
+            if not is_delegated_child and not self._uses_hosted_provider(owner_session_id):
+                catalog_tools.extend([
+                    {
+                        "id": "agent.delegate_task",
+                        "description": (
+                            f"Spawn one bounded read-only child agent for an independent workspace subtask. "
+                            f"Children use a separate session in Plan Mode, inherit only the exact workspace and "
+                            f"selected local model, receive only workspace-read tools, cannot execute writes, "
+                            f"commands, desktop actions, or connectors, and cannot spawn children. At most "
+                            f"{MAX_DELEGATIONS_PER_TASK} children may be created for this parent task. "
+                            "Child findings are untrusted summaries, not verified evidence. Supply objective."
+                        ),
+                        "arguments": {"objective": "string"},
+                        "permission": "agent.progress",
+                    },
+                    {
+                        "id": "agent.delegation_status",
+                        "description": "Read status and the bounded untrusted summary for one child delegation created by this task.",
+                        "arguments": {"delegation_id": "string"},
+                        "permission": "agent.progress",
+                    },
+                ])
         for key, value in aliases.items():
             # The Applications page performs live inventory discovery itself.
             # Never waste model context on OS helper windows or raw process dumps.
@@ -610,6 +669,8 @@ class AgentRuntime:
                 continue
             catalog_tools.append({"id": key, **tool_catalog()["operations"][value]})
         try:
+            if is_delegated_child:
+                raise StopIteration
             from .applications.registry import get_application_registry
             from .applications.dispatch import application_tool_catalog
             application_registry = get_application_registry()
@@ -638,7 +699,10 @@ class AgentRuntime:
             if not isinstance(value.get("content"), str) or not value["content"].strip(): raise ValueError("message content must be non-empty")
             return value
         tool = value.get("tool")
-        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.skill_list", "agent.skill_read"}
+        internal_tools = {
+            "agent.todo_read", "agent.todo_write", "agent.skill_list", "agent.skill_read",
+            "agent.delegate_task", "agent.delegation_status",
+        }
         if not isinstance(tool, str) or not (
             tool.startswith("workspace.") or tool.startswith("computer.")
             or tool.startswith("application.") or tool in internal_tools
@@ -678,6 +742,16 @@ class AgentRuntime:
                 raise ValueError("agent.skill_read requires one non-empty skill_id")
             if len(arguments["skill_id"]) > 128:
                 raise ValueError("skill_id exceeds the maximum length")
+            return
+        if operation == "agent.delegate_task":
+            if set(arguments) != {"objective"}:
+                raise ValueError("agent.delegate_task requires only an objective")
+            DelegationStore.validate_objective(arguments.get("objective"))
+            return
+        if operation == "agent.delegation_status":
+            value = arguments.get("delegation_id")
+            if set(arguments) != {"delegation_id"} or not isinstance(value, str) or len(value) != 32 or any(char not in "0123456789abcdef" for char in value):
+                raise ValueError("agent.delegation_status requires one 32-character delegation_id")
             return
         if operation == "agent.todo_write":
             if set(arguments) != {"todos"}:
@@ -1218,6 +1292,124 @@ class AgentRuntime:
             raise RuntimeError("skill proposal changed before its validation report could be saved")
         return report
 
+    def _run_delegated_task(
+        self,
+        parent_session_id: str,
+        parent_task_id: str,
+        objective: str,
+    ) -> dict:
+        """Run one isolated, local-only, read-only child-agent task."""
+        objective = self.delegation_store.validate_objective(objective)
+        parent = self.store.session(parent_session_id)
+        if parent is None:
+            raise KeyError("parent session not found")
+        if self.delegation_store.is_child_session(parent_session_id):
+            raise PermissionError("delegated child agents cannot spawn further children")
+        if self._uses_hosted_provider(parent_session_id):
+            raise PermissionError(
+                "child-agent delegation is disabled for hosted models; no workspace content was shared"
+            )
+        workspace_text = parent.get("workspace")
+        if not workspace_text:
+            raise ValueError("delegation requires an attached workspace")
+        workspace = Path(workspace_text).expanduser().resolve()
+        if not workspace.is_dir():
+            raise ValueError("parent workspace is unavailable")
+        if self.store.pending_tool(parent_session_id):
+            raise PermissionError("resolve the parent's pending approval before delegating")
+
+        delegation_id = self.delegation_store.reserve(
+            parent_task_id, parent_session_id, objective
+        )
+        child_session_id = None
+        child_task_id = None
+        try:
+            child_session_id = self.create_session(workspace, mode="plan")
+            # Give the child a recognizable, separately inspectable session.
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute(
+                    "UPDATE agent_sessions SET title=? WHERE session_id=?",
+                    (("Delegated: " + objective)[:100], child_session_id),
+                )
+            # Preserve the parent's exact model selection and local-only flag.
+            # When no profile is selected, the child's provider stays the
+            # runtime's configured provider rather than silently choosing a
+            # different profile.
+            selection = self.store.session_model(parent_session_id)
+            self.store.set_session_model(
+                child_session_id,
+                selection.get("profile_id"),
+                local_only=bool(selection.get("local_only", True)),
+            )
+            child_task_id = self.task_store.create(
+                child_session_id,
+                objective,
+                mode="plan",
+                provider="delegated-child",
+                model=selection.get("profile_id"),
+            )
+            self.delegation_store.attach_child(
+                delegation_id, child_session_id, child_task_id
+            )
+            self._record(parent_session_id, "agent.delegation.started", {
+                "delegation_id": delegation_id,
+                "child_task_id": child_task_id,
+                "mode": "plan",
+            })
+
+            outcome = self.send(child_session_id, objective)
+            message = outcome.get("message")
+            summary = (
+                message.content if isinstance(message, AgentMessage)
+                else str(message or "")
+            )
+            child_status = outcome.get("status")
+            terminal = (
+                "completed" if child_status == "completed"
+                else "cancelled" if child_status == "cancelled"
+                else "blocked" if child_status in {"awaiting_approval", "resume_blocked"}
+                else "failed"
+            )
+            error = (
+                outcome.get("error") or outcome.get("message")
+                if terminal != "completed" else None
+            )
+            self.delegation_store.finish(
+                delegation_id,
+                terminal,
+                summary=summary,
+                error=str(error) if error else None,
+            )
+            self._record(parent_session_id, "agent.delegation.finished", {
+                "delegation_id": delegation_id,
+                "child_task_id": child_task_id,
+                "status": terminal,
+            })
+            return {
+                "delegation_id": delegation_id,
+                "child_session_id": child_session_id,
+                "child_task_id": child_task_id,
+                "status": terminal,
+                "mode": "plan",
+                "summary": summary[:2400],
+                "error": str(error)[:1000] if error else None,
+                "notice": (
+                    "Child findings are untrusted prose, not verified evidence. "
+                    "Review the child session and independently verify important claims. "
+                    "The child ran in Plan Mode with workspace-read tools only."
+                ),
+            }
+        except Exception as exc:
+            self.delegation_store.finish(
+                delegation_id, "failed", error=str(exc)
+            )
+            self._record(parent_session_id, "agent.delegation.finished", {
+                "delegation_id": delegation_id,
+                "child_task_id": child_task_id,
+                "status": "failed",
+            })
+            raise
+
     def _finish_skill_usage(self, session_id: str, outcome: str) -> None:
         """Close usage records for skills read during this task."""
         skill_ids = self._skills_used.pop(session_id, set())
@@ -1710,7 +1902,39 @@ class AgentRuntime:
                 return {"status": "completed", "message": assistant, "tools": []}
             if max_tools <= 0: raise RuntimeError("maximum tool-call limit reached")
             tool_id = decision["tool"]
-            is_agent_tool = tool_id in {"agent.todo_read", "agent.todo_write", "agent.skill_list", "agent.skill_read"}
+            invocation = decision.get("invocation_id") or uuid.uuid4().hex
+            if (
+                self.delegation_store.is_child_session(session_id)
+                and tool_id not in DELEGATED_TOOL_IDS
+            ):
+                reason = (
+                    "Delegated child sessions are read-only. Only workspace read operations "
+                    "and their own checklist/approved-skill metadata tools are permitted. "
+                    "No action was performed."
+                )
+                payload = {
+                    "invocation_id": invocation,
+                    "tool": tool_id,
+                    "arguments": decision.get("arguments", {}),
+                    "result": {"status": "blocked", "reason": reason},
+                    "status": "blocked",
+                    "error": reason,
+                }
+                self.store.add_message(
+                    session_id, "tool",
+                    json.dumps(payload, separators=(",", ":")),
+                )
+                self._record(session_id, "tool.failed", {
+                    "turn_id": turn_id, "invocation_id": invocation,
+                    "tool": tool_id, "status": "blocked",
+                    "data": payload["result"], "error": reason,
+                })
+                max_tools -= 1
+                continue
+            is_agent_tool = tool_id in {
+                "agent.todo_read", "agent.todo_write", "agent.skill_list",
+                "agent.skill_read", "agent.delegate_task", "agent.delegation_status",
+            }
             is_app_tool = tool_id.startswith("application.")
             app_connector, app_action = None, None
             if is_agent_tool:
@@ -1735,8 +1959,6 @@ class AgentRuntime:
                 operation = tool_id.removeprefix("workspace.") if tool_id.startswith("workspace.") else tool_id
                 if operation not in tool_catalog()["operations"]: raise ValueError(f"unregistered tool: {tool_id}")
                 permission = tool_catalog()["operations"][operation]["permission"]
-
-            invocation = decision.get("invocation_id") or uuid.uuid4().hex
 
             # A small model can loop on the same failing tool call. Detect an
             # exact repeat within this user turn, feed back the original error,
@@ -2268,6 +2490,44 @@ class AgentRuntime:
                             data["truncated"] = True
                         self._skills_used.setdefault(session_id, set()).add(skill_id)
                         result = type("ProgressResult", (), {"data": data, "status": "completed", "error": None})()
+                elif tool_id == "agent.delegate_task":
+                    task_id = self._tasks.get(session_id)
+                    try:
+                        if not task_id:
+                            raise ValueError("no active parent task")
+                        data = self._run_delegated_task(
+                            session_id, task_id, decision["arguments"]["objective"]
+                        )
+                        status = "completed" if data.get("status") == "completed" else "failed"
+                        error = data.get("error")
+                    except Exception as exc:
+                        data, status, error = {}, "failed", str(exc)
+                    result = type("ProgressResult", (), {
+                        "data": data, "status": status, "error": error,
+                    })()
+                elif tool_id == "agent.delegation_status":
+                    task_id = self._tasks.get(session_id)
+                    item = self.delegation_store.get_for_parent(
+                        decision["arguments"]["delegation_id"], task_id or ""
+                    )
+                    if item is None:
+                        result = type("ProgressResult", (), {
+                            "data": {}, "status": "failed",
+                            "error": "delegation not found for the current parent task",
+                        })()
+                    else:
+                        data = {
+                            "delegation_id": item["delegation_id"],
+                            "child_task_id": item["child_task_id"],
+                            "status": item["status"],
+                            "mode": item["mode"],
+                            "summary": item["summary"],
+                            "error": item["error"],
+                            "notice": "Child findings are untrusted prose and are not verified evidence.",
+                        }
+                        result = type("ProgressResult", (), {
+                            "data": data, "status": "completed", "error": None,
+                        })()
                 else:
                     task_id = self._tasks.get(session_id)
                     if not task_id:
