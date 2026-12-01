@@ -314,7 +314,7 @@ class ActionVerifier:
                 if node.tag == namespace + "t":
                     parts.append(node.text or "")
                 elif node.tag == namespace + "br":
-                    parts.append("\\n")
+                    parts.append("\n")
             paragraphs.append("".join(parts))
 
         title = arguments.get("title")
@@ -322,14 +322,14 @@ class ActionVerifier:
         if not isinstance(title, str) or not isinstance(content, str):
             return self._unknown(verifier_id, "The requested title or document content was unavailable.")
         expected_paragraphs = [title]
-        normalized = content.replace("\\r\\n", "\\n").replace("\\r", "\\n")
-        for block in normalized.split("\\n\\n"):
-            lines = [line.rstrip() for line in block.split("\\n")]
-            text = "\\n".join(line for line in lines if line.strip())
+        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+        for block in normalized.split("\n\n"):
+            lines = [line.rstrip() for line in block.split("\n")]
+            text = "\n".join(line for line in lines if line.strip())
             if not text:
                 expected_paragraphs.append("")
                 continue
-            first = text.split("\\n", 1)[0]
+            first = text.split("\n", 1)[0]
             if first.startswith("### "):
                 text = text[4:]
             elif first.startswith("## "):
@@ -374,7 +374,7 @@ class ActionVerifier:
             reader = PdfReader(str(target), strict=True)
             if reader.is_encrypted or not reader.pages:
                 return self._failed(verifier_id, "The PDF is encrypted or contains no pages.", {"path": str(target)})
-            extracted = "\\n".join(page.extract_text() or "" for page in reader.pages)
+            extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
         except Exception as exc:
             return self._failed(verifier_id, f"The PDF could not be independently parsed: {str(exc)[:400]}")
         title = arguments.get("title")
@@ -382,7 +382,7 @@ class ActionVerifier:
         if not isinstance(title, str) or not isinstance(content, str):
             return self._unknown(verifier_id, "The requested PDF title or content was unavailable.")
         normalize = lambda value: " ".join(str(value or "").split())
-        expected = normalize(title + "\\n" + content)
+        expected = normalize(title + "\n" + content)
         observed = normalize(extracted)
         if observed != expected:
             return self._failed(
