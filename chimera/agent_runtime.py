@@ -27,6 +27,7 @@ from .command_sessions import CommandSessionManager
 from .computer_runtime import ComputerSessionManager
 from .model_hub import ModelProfileStore
 from .task_execution import TaskStore, TaskPolicy
+from .task_planning import OutcomeTaskStore
 from .goals import GoalStore
 from .goal_embeddings import OllamaGoalEmbeddingReranker
 from .learning import SkillStore, ExperienceLearningEngine
@@ -363,7 +364,7 @@ class AgentRuntime:
         self.store, self.provider = store, provider
         self.profile_store = profile_store
         self._active_providers = {}
-        self.task_store = TaskStore(store.db_path)
+        self.task_store = OutcomeTaskStore(store.db_path)
         self.goal_store = GoalStore(store.db_path)
         self.goal_embedding_reranker = OllamaGoalEmbeddingReranker()
         self.skill_store = SkillStore(store.db_path.parent / "skills.json")
@@ -815,6 +816,51 @@ class AgentRuntime:
             catalog_tools.extend([
                 {"id": "agent.todo_read", "description": "Read the current task checklist.", "arguments": {}, "permission": "agent.progress"},
                 {"id": "agent.todo_write", "description": "Create or update a checklist. Each item has content and status: pending, in_progress, completed, or blocked.", "arguments": {"todos": [{"content": "string", "status": "pending|in_progress|completed|blocked"}]}, "permission": "agent.progress"},
+                {
+                    "id": "agent.plan_write",
+                    "description": (
+                        "Create or revise the durable dependency graph for a multi-step task. "
+                        "Do this before side effects on complex tasks. Each step needs a stable key, "
+                        "description, exact allowed tool IDs, and dependency keys. The runtime blocks "
+                        "tools outside the one active step. Replanning preserves completed steps only "
+                        "when their definitions are unchanged."
+                    ),
+                    "arguments": {
+                        "rationale": {"type": "string", "optional": True},
+                        "steps": [{
+                            "key": "string",
+                            "description": "string",
+                            "allowed_tools": ["string"],
+                            "depends_on": ["string"],
+                        }],
+                    },
+                    "permission": "agent.progress",
+                },
+                {
+                    "id": "agent.plan_read",
+                    "description": (
+                        "Read the active dependency graph, ready steps, and actual completed tool "
+                        "execution IDs. Call this to select evidence IDs before completing a plan step."
+                    ),
+                    "arguments": {},
+                    "permission": "agent.progress",
+                },
+                {
+                    "id": "agent.plan_step_update",
+                    "description": (
+                        "Move one plan step to in_progress, blocked, skipped, or completed. "
+                        "Only dependency-ready steps can start. A completed step requires a verification "
+                        "note and evidence_step_ids copied from successful tool executions returned by "
+                        "agent.plan_read. A skipped or blocked step requires an explanatory note."
+                    ),
+                    "arguments": {
+                        "step_key": "string",
+                        "status": "in_progress|completed|blocked|skipped",
+                        "evidence_step_ids": {"type": "array", "items": "string", "optional": True},
+                        "note": {"type": "string", "optional": True},
+                    },
+                    "permission": "agent.progress",
+                },
             ])
         for key, value in aliases.items():
             # The Applications page performs live inventory discovery itself.
@@ -876,7 +922,7 @@ class AgentRuntime:
             if not isinstance(value.get("content"), str) or not value["content"].strip(): raise ValueError("message content must be non-empty")
             return value
         tool = value.get("tool")
-        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks"}
+        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read", "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks"}
         if not isinstance(tool, str) or not (
             tool.startswith("workspace.") or tool.startswith("computer.")
             or tool.startswith("application.") or tool in internal_tools
@@ -907,7 +953,7 @@ class AgentRuntime:
                 raise ValueError(f"unregistered action '{action_id}' on application '{app_id}'")
             validate_application_arguments(action, arguments)
             return
-        if operation in {"agent.todo_read", "agent.skill_list"}:
+        if operation in {"agent.todo_read", "agent.plan_read", "agent.skill_list"}:
             if arguments:
                 raise ValueError(f"{operation} does not accept arguments")
             return
@@ -936,6 +982,49 @@ class AgentRuntime:
                 if key in seen:
                     raise ValueError("delegated objectives must be distinct")
                 seen.add(key)
+            return
+        if operation == "agent.plan_write":
+            if set(arguments) - {"steps", "rationale"} or "steps" not in arguments:
+                raise ValueError("agent.plan_write requires steps and optional rationale")
+            rationale = arguments.get("rationale", "")
+            if not isinstance(rationale, str) or len(rationale.strip()) > 800:
+                raise ValueError("plan rationale must be a string of at most 800 characters")
+            from .task_planning import OutcomeTaskStore
+            definitions = OutcomeTaskStore._normalise_definitions(arguments["steps"])
+            from .applications.registry import get_application_registry
+            from .applications.dispatch import application_tool_catalog
+            known_workspace = set(tool_catalog()["operations"])
+            registry = get_application_registry()
+            known_applications = {
+                item["id"] for item in application_tool_catalog(registry)
+            }
+            for step in definitions:
+                for allowed_tool in step["allowed_tools"]:
+                    if allowed_tool.startswith("workspace."):
+                        if allowed_tool.removeprefix("workspace.") not in known_workspace:
+                            raise ValueError(f"plan references unknown workspace tool: {allowed_tool}")
+                    elif allowed_tool.startswith("computer."):
+                        if allowed_tool not in known_workspace:
+                            raise ValueError(f"plan references unknown computer tool: {allowed_tool}")
+                    elif allowed_tool.startswith("application."):
+                        if allowed_tool not in known_applications:
+                            raise ValueError(f"plan references unknown application tool: {allowed_tool}")
+            return
+        if operation == "agent.plan_step_update":
+            allowed = {"step_key", "status", "evidence_step_ids", "note"}
+            if set(arguments) - allowed or not {"step_key", "status"}.issubset(arguments):
+                raise ValueError("agent.plan_step_update requires step_key and status")
+            if not isinstance(arguments.get("step_key"), str) or not isinstance(arguments.get("status"), str):
+                raise ValueError("plan step key and status must be strings")
+            if arguments["status"] not in {"in_progress", "completed", "blocked", "skipped"}:
+                raise ValueError("invalid plan step status")
+            if "evidence_step_ids" in arguments and (
+                not isinstance(arguments["evidence_step_ids"], list)
+                or any(not isinstance(item, str) for item in arguments["evidence_step_ids"])
+            ):
+                raise ValueError("evidence_step_ids must be an array of strings")
+            if "note" in arguments and not isinstance(arguments["note"], str):
+                raise ValueError("plan step note must be a string")
             return
         if operation == "agent.todo_write":
             if set(arguments) != {"todos"}:
@@ -1377,8 +1466,27 @@ class AgentRuntime:
                             for item in snapshot["steps"][-8:]
                         ],
                     }
+                    if snapshot.get("plan") and snapshot["plan"].get("plan"):
+                        plan = snapshot["plan"]["plan"]
+                        compact["dependency_plan"] = {
+                            "plan_id": plan["plan_id"],
+                            "version": plan["version"],
+                            "rationale": plan["rationale"][:500],
+                            "steps": [
+                                {
+                                    "key": item["step_key"],
+                                    "description": item["description"][:240],
+                                    "allowed_tools": item["allowed_tools"],
+                                    "depends_on": item["depends_on"],
+                                    "status": item["status"],
+                                    "evidence_step_ids": item["evidence_step_ids"][:8],
+                                    "note": (item["note"] or "")[:240],
+                                }
+                                for item in plan["steps"][:16]
+                            ],
+                        }
                     context_blocks.append(
-                        "Active durable task state. Continue this task unless the current user message explicitly starts a separate task. Completed actions and their results are historical evidence; do not repeat their side effects. Resolve pending/blocked work or explain the blocker. Do not claim completion while checklist items or action steps remain unresolved:\n"
+                        "Active durable task state. Continue this task unless the current user message explicitly starts a separate task. Completed actions and their results are historical evidence; do not repeat their side effects. Resolve pending/blocked work or explain the blocker. Do not claim completion while checklist items, action steps, or dependency-plan steps remain unresolved. For complex multi-step tasks, create a dependency plan with agent.plan_write before side effects. Start only ready steps with agent.plan_step_update, use only that step's declared tools, then call agent.plan_read and complete it with actual completed evidence IDs. If circumstances change, replan without altering settled steps:\n"
                         + json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
                     )
 
@@ -2264,6 +2372,34 @@ class AgentRuntime:
                 return {"status": "cancelled"}
             self._record(session_id, "model.request.completed", {"turn_id": turn_id, "decision_type": decision["type"]})
             if decision["type"] == "message":
+                active_plan_task_id = self._tasks.get(session_id)
+                if active_plan_task_id:
+                    active_plan = self.task_store.read_plan(active_plan_task_id)
+                    if active_plan.get("plan") and not self.task_store.can_complete(active_plan_task_id):
+                        blockers = self.task_store.completion_blockers(active_plan_task_id)
+                        self.store.add_message(session_id, "tool", json.dumps({
+                            "tool": "agent.plan_read",
+                            "status": "blocked",
+                            "result": {
+                                "reason": "A final answer cannot settle an incomplete dependency plan or unresolved task work.",
+                                "blockers": blockers[:16],
+                                "plan": active_plan["plan"],
+                            },
+                        }, separators=(",", ":")))
+                        self._record(session_id, "task.plan.completion.blocked", {
+                            "task_id": active_plan_task_id,
+                            "blocker_count": len(blockers),
+                            "blockers": [
+                                {
+                                    "kind": item.get("kind"),
+                                    "id": item.get("id"),
+                                    "step_key": item.get("step_key"),
+                                    "status": item.get("status"),
+                                }
+                                for item in blockers[:16]
+                            ],
+                        })
+                        continue
                 assistant = self.store.add_message(session_id, "assistant", decision["content"])
                 with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
                 self._record(session_id, "turn.completed", {"turn_id": turn_id})
@@ -2299,8 +2435,8 @@ class AgentRuntime:
                 max_tools -= 1
                 continue
             is_agent_tool = tool_id in {
-                "agent.todo_read", "agent.todo_write", "agent.skill_list",
-                "agent.skill_read", "agent.delegate_tasks",
+                "agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read",
+                "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks",
             }
             is_app_tool = tool_id.startswith("application.")
             app_connector, app_action = None, None
@@ -2351,6 +2487,10 @@ class AgentRuntime:
                         isinstance(previous, dict)
                         and previous.get("tool") == tool_id
                         and previous.get("arguments") == decision["arguments"]
+                        and not (
+                            isinstance(previous.get("result"), dict)
+                            and previous["result"].get("status") == "blocked_by_plan"
+                        )
                         and (
                             str(previous.get("status") or "").casefold()
                             in {"failed", "blocked", "workspace_required", "uncertain", "background_unavailable", "partial"}
@@ -2464,6 +2604,35 @@ class AgentRuntime:
                 })
                 max_tools -= 1
                 continue
+
+            task_id_for_plan = self._tasks.get(session_id)
+            if not is_agent_tool and task_id_for_plan:
+                plan_context = self.task_store.read_plan(task_id_for_plan)
+                if plan_context.get("plan"):
+                    plan_allowed, plan_reason = self.task_store.plan_tool_allowed(task_id_for_plan, tool_id)
+                    if not plan_allowed:
+                        result_data = {
+                            "status": "blocked_by_plan",
+                            "reason": plan_reason,
+                            "active_plan": plan_context["plan"],
+                        }
+                        self.store.add_message(session_id, "tool", json.dumps({
+                            "invocation_id": invocation,
+                            "tool": tool_id,
+                            "arguments": decision["arguments"],
+                            "result": result_data,
+                            "status": "blocked",
+                            "error": plan_reason,
+                        }, separators=(",", ":")))
+                        self._record(session_id, "tool.plan.blocked", {
+                            "turn_id": turn_id,
+                            "invocation_id": invocation,
+                            "tool": tool_id,
+                            "status": "blocked",
+                            "reason": plan_reason,
+                        })
+                        max_tools -= 1
+                        continue
 
             self._record(session_id, "tool.call.requested", {"turn_id": turn_id, "invocation_id": invocation, "tool": tool_id, "arguments": decision["arguments"]})
             if tool_id.startswith("workspace."):
@@ -2878,10 +3047,40 @@ class AgentRuntime:
                             "data": {"task_id": task_id, "todos": self.task_store.todos(task_id)},
                             "status": "completed", "error": None,
                         })()
-                    else:
+                    elif tool_id == "agent.todo_write":
                         result = type("ProgressResult", (), {
                             "data": {"task_id": task_id, "todos": self.task_store.write_todos(task_id, decision["arguments"]["todos"])},
                             "status": "completed", "error": None,
+                        })()
+                    elif tool_id == "agent.plan_write":
+                        data = self.task_store.write_plan(
+                            task_id,
+                            decision["arguments"]["steps"],
+                            decision["arguments"].get("rationale", ""),
+                        )
+                        result = type("ProgressResult", (), {
+                            "data": data, "status": "completed", "error": None,
+                        })()
+                    elif tool_id == "agent.plan_read":
+                        result = type("ProgressResult", (), {
+                            "data": self.task_store.read_plan(task_id),
+                            "status": "completed", "error": None,
+                        })()
+                    elif tool_id == "agent.plan_step_update":
+                        args = decision["arguments"]
+                        data = self.task_store.update_plan_step(
+                            task_id,
+                            args["step_key"],
+                            args["status"],
+                            evidence_step_ids=args.get("evidence_step_ids"),
+                            note=args.get("note", ""),
+                        )
+                        result = type("ProgressResult", (), {
+                            "data": data, "status": "completed", "error": None,
+                        })()
+                    else:
+                        result = type("ProgressResult", (), {
+                            "data": {}, "status": "failed", "error": "unsupported agent progress tool",
                         })()
             else:
                 result = tools.run(operation, decision["arguments"])
@@ -2975,6 +3174,54 @@ class AgentRuntime:
                 self.task_store.transition(task.task_id, "blocked")
                 self._tasks.pop(session_id, None)
                 return {"status": "blocked", "error": reason, "invocation_id": pending["invocation_id"]}
+
+        # Revalidate the active dependency-plan step at the final execution
+        # boundary. A pending approval is not a durable grant to bypass a
+        # plan that has since been revised or blocked.
+        if approve and task and not str(pending.get("tool") or "").startswith("agent."):
+            plan_allowed, plan_reason = self.task_store.plan_tool_allowed(
+                task.task_id, pending["tool"]
+            )
+            if not plan_allowed:
+                self.store.clear_pending_tool(session_id)
+                result_data = {
+                    "status": "blocked_by_plan",
+                    "reason": plan_reason,
+                    "invocation_id": pending["invocation_id"],
+                }
+                self.store.add_message(session_id, "tool", json.dumps({
+                    "invocation_id": pending["invocation_id"],
+                    "tool": pending["tool"],
+                    "arguments": pending["arguments"],
+                    "result": result_data,
+                    "status": "blocked",
+                    "error": plan_reason,
+                }, separators=(",", ":")))
+                with sqlite3.connect(self.store.db_path) as db:
+                    db.execute(
+                        "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                        (_now(), session_id),
+                    )
+                self._record(session_id, "tool.plan.approval_blocked", {
+                    "invocation_id": pending["invocation_id"],
+                    "tool": pending["tool"],
+                    "status": "blocked",
+                    "reason": plan_reason,
+                })
+                self._record(session_id, "tool.failed", {
+                    "invocation_id": pending["invocation_id"],
+                    "tool": pending["tool"],
+                    "status": "blocked",
+                    "data": result_data,
+                    "error": plan_reason,
+                })
+                self.task_store.transition(task.task_id, "blocked")
+                self._tasks.pop(session_id, None)
+                return {
+                    "status": "blocked",
+                    "error": plan_reason,
+                    "invocation_id": pending["invocation_id"],
+                }
 
         if not approve:
             self.store.clear_pending_tool(session_id)

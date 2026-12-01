@@ -1,0 +1,483 @@
+"""Dependency-aware outcome plans layered over the durable AgentRuntime task store.
+
+Plans are append-only versions. A tool call is permitted only when it belongs
+to the single active plan step and that step's dependencies are settled.
+Completion requires evidence IDs that point to successful tool executions
+recorded against the same durable task.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .task_execution import TaskStore, _now
+
+
+MAX_PLAN_STEPS = 16
+MAX_PLAN_TOOLS_PER_STEP = 8
+MAX_PLAN_EVIDENCE_PER_STEP = 12
+_PLAN_KEY = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_ALLOWED_TOOL_PREFIXES = ("workspace.", "computer.", "application.")
+
+
+class OutcomeTaskStore(TaskStore):
+    """TaskStore with versioned dependency graphs and evidence-gated completion."""
+
+    def __init__(self, db_path: Path):
+        super().__init__(db_path)
+        with sqlite3.connect(self.db_path) as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS agent_task_plans (
+                    plan_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    rationale TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(task_id, version)
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_task_plans_active
+                    ON agent_task_plans(task_id, active, version);
+                CREATE TABLE IF NOT EXISTS agent_task_plan_steps (
+                    plan_step_id TEXT PRIMARY KEY,
+                    plan_id TEXT NOT NULL,
+                    step_key TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    description TEXT NOT NULL,
+                    allowed_tools TEXT NOT NULL,
+                    depends_on TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    evidence_step_ids TEXT NOT NULL,
+                    note TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(plan_id, step_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_task_plan_steps_plan
+                    ON agent_task_plan_steps(plan_id, position);
+                """
+            )
+
+    @staticmethod
+    def _decode_plan_step(row: tuple) -> dict[str, Any]:
+        keys = (
+            "plan_step_id", "step_key", "position", "description",
+            "allowed_tools", "depends_on", "status", "evidence_step_ids",
+            "note", "updated_at",
+        )
+        item = dict(zip(keys, row))
+        for key in ("allowed_tools", "depends_on", "evidence_step_ids"):
+            try:
+                decoded = json.loads(item[key] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                decoded = []
+            item[key] = decoded if isinstance(decoded, list) else []
+        return item
+
+    def _active_plan_row(self, db: sqlite3.Connection, task_id: str):
+        return db.execute(
+            "SELECT plan_id,version,rationale,created_at FROM agent_task_plans "
+            "WHERE task_id=? AND active=1 ORDER BY version DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+
+    def _plan_step_rows(self, db: sqlite3.Connection, plan_id: str):
+        return db.execute(
+            "SELECT plan_step_id,step_key,position,description,allowed_tools,depends_on,"
+            "status,evidence_step_ids,note,updated_at FROM agent_task_plan_steps "
+            "WHERE plan_id=? ORDER BY position",
+            (plan_id,),
+        ).fetchall()
+
+    @staticmethod
+    def _normalise_definitions(steps: Any) -> list[dict[str, Any]]:
+        if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_PLAN_STEPS:
+            raise ValueError(f"plan steps must contain between 1 and {MAX_PLAN_STEPS} items")
+
+        cleaned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for position, item in enumerate(steps, 1):
+            if not isinstance(item, dict) or set(item) != {
+                "key", "description", "allowed_tools", "depends_on"
+            }:
+                raise ValueError(
+                    "each plan step must contain only key, description, allowed_tools, and depends_on"
+                )
+            key = item.get("key")
+            description = item.get("description")
+            tools = item.get("allowed_tools")
+            dependencies = item.get("depends_on")
+            if not isinstance(key, str) or not _PLAN_KEY.fullmatch(key):
+                raise ValueError("plan step keys must match ^[a-z][a-z0-9_-]{0,31}$")
+            if key in seen:
+                raise ValueError(f"duplicate plan step key: {key}")
+            seen.add(key)
+            if not isinstance(description, str) or not description.strip() or len(description.strip()) > 400:
+                raise ValueError("plan step descriptions must contain 1 to 400 characters")
+            if (
+                not isinstance(tools, list)
+                or not 1 <= len(tools) <= MAX_PLAN_TOOLS_PER_STEP
+                or any(not isinstance(tool, str) or not tool.startswith(_ALLOWED_TOOL_PREFIXES) for tool in tools)
+            ):
+                raise ValueError(
+                    f"allowed_tools must contain 1 to {MAX_PLAN_TOOLS_PER_STEP} registered workspace, computer, or application tool IDs"
+                )
+            if len(set(tools)) != len(tools):
+                raise ValueError("allowed_tools cannot contain duplicates")
+            if not isinstance(dependencies, list) or len(dependencies) > MAX_PLAN_STEPS:
+                raise ValueError("depends_on must be an array of known step keys")
+            if any(not isinstance(dep, str) or not _PLAN_KEY.fullmatch(dep) for dep in dependencies):
+                raise ValueError("dependency keys must be valid plan step keys")
+            if len(set(dependencies)) != len(dependencies):
+                raise ValueError(f"step {key} contains duplicate dependencies")
+            if key in dependencies:
+                raise ValueError(f"step {key} cannot depend on itself")
+            cleaned.append({
+                "key": key,
+                "description": description.strip(),
+                "allowed_tools": list(tools),
+                "depends_on": list(dependencies),
+                "position": position,
+            })
+
+        by_key = {item["key"]: item for item in cleaned}
+        for item in cleaned:
+            unknown = set(item["depends_on"]) - set(by_key)
+            if unknown:
+                raise ValueError(f"step {item['key']} depends on unknown steps: {sorted(unknown)}")
+
+        # Kahn's algorithm: reject cycles before touching the database.
+        incoming = {key: set(item["depends_on"]) for key, item in by_key.items()}
+        ready = [key for key, dependencies in incoming.items() if not dependencies]
+        visited = 0
+        while ready:
+            key = ready.pop()
+            visited += 1
+            for other, dependencies in incoming.items():
+                if key in dependencies:
+                    dependencies.remove(key)
+                    if not dependencies:
+                        ready.append(other)
+        if visited != len(cleaned):
+            raise ValueError("plan dependencies contain a cycle")
+        return cleaned
+
+    def write_plan(
+        self,
+        task_id: str,
+        steps: Any,
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        """Create a new append-only plan version, preserving unchanged completed work."""
+        task = self.get(task_id)
+        if task is None:
+            raise KeyError("task not found")
+        if task.status in {"completed", "failed", "cancelled"}:
+            raise ValueError("terminal tasks cannot receive a new plan")
+        if not isinstance(rationale, str) or len(rationale.strip()) > 800:
+            raise ValueError("plan rationale must be a string of at most 800 characters")
+        cleaned = self._normalise_definitions(steps)
+
+        with sqlite3.connect(self.db_path) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            previous = self._active_plan_row(db, task_id)
+            previous_steps: dict[str, dict[str, Any]] = {}
+            previous_plan_id = None
+            if previous:
+                previous_plan_id = previous[0]
+                rows = self._plan_step_rows(db, previous_plan_id)
+                previous_steps = {
+                    item["step_key"]: self._decode_plan_step(item)
+                    for item in rows
+                }
+                if any(item["status"] == "in_progress" for item in previous_steps.values()):
+                    raise ValueError(
+                        "the active plan has a step in progress; settle or block it before replanning"
+                    )
+
+            new_by_key = {item["key"]: item for item in cleaned}
+            for key, old in previous_steps.items():
+                if old["status"] in {"completed", "skipped"}:
+                    new = new_by_key.get(key)
+                    if new is None:
+                        raise ValueError(
+                            f"replanning cannot discard settled step {key}; preserve it unchanged"
+                        )
+                    if (
+                        old["description"] != new["description"]
+                        or old["allowed_tools"] != new["allowed_tools"]
+                        or old["depends_on"] != new["depends_on"]
+                    ):
+                        raise ValueError(
+                            f"replanning cannot change settled step {key}; add new steps around it"
+                        )
+
+            version_row = db.execute(
+                "SELECT COALESCE(MAX(version),0)+1 FROM agent_task_plans WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            version = int(version_row[0])
+            plan_id = uuid.uuid4().hex
+            now = _now()
+            db.execute(
+                "UPDATE agent_task_plans SET active=0 WHERE task_id=? AND active=1",
+                (task_id,),
+            )
+            db.execute(
+                "INSERT INTO agent_task_plans VALUES(?,?,?,?,?,?)",
+                (plan_id, task_id, version, rationale.strip(), 1, now),
+            )
+            for item in cleaned:
+                old = previous_steps.get(item["key"])
+                preserve = bool(
+                    old
+                    and old["status"] in {"completed", "skipped"}
+                    and old["description"] == item["description"]
+                    and old["allowed_tools"] == item["allowed_tools"]
+                    and old["depends_on"] == item["depends_on"]
+                )
+                status = old["status"] if preserve else "pending"
+                evidence = old["evidence_step_ids"] if preserve else []
+                note = old["note"] if preserve else None
+                db.execute(
+                    "INSERT INTO agent_task_plan_steps VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        uuid.uuid4().hex, plan_id, item["key"], item["position"],
+                        item["description"], json.dumps(item["allowed_tools"]),
+                        json.dumps(item["depends_on"]), status,
+                        json.dumps(evidence), note, now,
+                    ),
+                )
+            self._event(db, task_id, "task.plan.created", {
+                "plan_id": plan_id,
+                "version": version,
+                "step_count": len(cleaned),
+                "preserved_completed_steps": sum(
+                    1 for item in cleaned
+                    if previous_steps.get(item["key"], {}).get("status") in {"completed", "skipped"}
+                ),
+                "rationale": rationale.strip()[:800],
+            })
+        return self.read_plan(task_id)
+
+    def read_plan(self, task_id: str) -> dict[str, Any]:
+        """Return the active dependency graph, ready steps, and bounded execution evidence."""
+        if self.get(task_id) is None:
+            raise KeyError("task not found")
+        with sqlite3.connect(self.db_path) as db:
+            plan = self._active_plan_row(db, task_id)
+            if plan is None:
+                return {"task_id": task_id, "plan": None, "ready_steps": [], "execution_evidence": []}
+            rows = self._plan_step_rows(db, plan[0])
+        steps = [self._decode_plan_step(row) for row in rows]
+        by_key = {item["step_key"]: item for item in steps}
+        ready = [
+            item["step_key"] for item in steps
+            if item["status"] in {"pending", "blocked"}
+            and all(by_key[dep]["status"] in {"completed", "skipped"} for dep in item["depends_on"])
+        ]
+        evidence = [
+            {
+                "step_id": item["step_id"],
+                "tool": item["tool"],
+                "status": item["status"],
+                "description": item["description"],
+            }
+            for item in self.steps(task_id)[-30:]
+        ]
+        return {
+            "task_id": task_id,
+            "plan": {
+                "plan_id": plan[0],
+                "version": plan[1],
+                "rationale": plan[2],
+                "created_at": plan[3],
+                "steps": steps,
+            },
+            "ready_steps": ready,
+            "execution_evidence": evidence,
+        }
+
+    def active_plan_step(self, task_id: str) -> dict[str, Any] | None:
+        context = self.read_plan(task_id)
+        plan = context.get("plan")
+        if not plan:
+            return None
+        active = [item for item in plan["steps"] if item["status"] == "in_progress"]
+        return active[0] if len(active) == 1 else None
+
+    def plan_tool_allowed(self, task_id: str, tool_id: str) -> tuple[bool, str]:
+        """Fail closed when a plan exists but the tool is outside its active step."""
+        context = self.read_plan(task_id)
+        plan = context.get("plan")
+        if not plan:
+            return True, "no dependency plan is active"
+        active = [item for item in plan["steps"] if item["status"] == "in_progress"]
+        if len(active) != 1:
+            return False, "a dependency plan is active, but no single plan step is marked in progress"
+        step = active[0]
+        if tool_id not in step["allowed_tools"]:
+            return False, (
+                f"tool {tool_id} is outside active plan step {step['step_key']}; "
+                f"permitted tools are {step['allowed_tools']}"
+            )
+        return True, "tool belongs to the active dependency-ready plan step"
+
+    def update_plan_step(
+        self,
+        task_id: str,
+        step_key: str,
+        status: str,
+        evidence_step_ids: Any = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Advance one plan step, requiring actual completed tool steps as completion evidence."""
+        if self.get(task_id) is None:
+            raise KeyError("task not found")
+        if not isinstance(step_key, str) or not _PLAN_KEY.fullmatch(step_key):
+            raise ValueError("step_key is invalid")
+        if status not in {"in_progress", "completed", "blocked", "skipped"}:
+            raise ValueError("status must be in_progress, completed, blocked, or skipped")
+        if not isinstance(note, str) or len(note.strip()) > 800:
+            raise ValueError("note must be a string of at most 800 characters")
+        evidence_ids = evidence_step_ids if evidence_step_ids is not None else []
+        if not isinstance(evidence_ids, list) or len(evidence_ids) > MAX_PLAN_EVIDENCE_PER_STEP:
+            raise ValueError(f"evidence_step_ids must contain at most {MAX_PLAN_EVIDENCE_PER_STEP} IDs")
+        if any(not isinstance(item, str) or not item.strip() for item in evidence_ids):
+            raise ValueError("evidence_step_ids must contain non-empty tool step IDs")
+        if len(set(evidence_ids)) != len(evidence_ids):
+            raise ValueError("evidence_step_ids cannot contain duplicates")
+        if status in {"blocked", "skipped"} and len(note.strip()) < 8:
+            raise ValueError(f"{status} plan updates require an explanatory note")
+        if status == "completed":
+            if len(note.strip()) < 12:
+                raise ValueError("completed plan steps require a verification note of at least 12 characters")
+            if not evidence_ids:
+                raise ValueError("completed plan steps require IDs of successful tool executions")
+
+        with sqlite3.connect(self.db_path) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            plan = self._active_plan_row(db, task_id)
+            if plan is None:
+                raise ValueError("no active dependency plan exists")
+            rows = self._plan_step_rows(db, plan[0])
+            steps = {item["step_key"]: self._decode_plan_step(item) for item in rows}
+            step = steps.get(step_key)
+            if step is None:
+                raise KeyError(f"unknown plan step: {step_key}")
+            current = step["status"]
+            if current in {"completed", "skipped"}:
+                raise ValueError(f"settled plan step {step_key} is immutable; create a new plan version")
+            if status == "in_progress":
+                if current not in {"pending", "blocked"}:
+                    raise ValueError(f"plan step {step_key} cannot move from {current} to in_progress")
+                unsettled = [
+                    item["step_key"] for item in steps.values()
+                    if item["status"] == "in_progress" and item["step_key"] != step_key
+                ]
+                if unsettled:
+                    raise ValueError(f"plan step {unsettled[0]} is already in progress")
+                unresolved = [
+                    dep for dep in step["depends_on"]
+                    if steps[dep]["status"] not in {"completed", "skipped"}
+                ]
+                if unresolved:
+                    raise ValueError(
+                        f"plan step {step_key} is not ready; dependencies remain: {unresolved}"
+                    )
+            if status == "completed":
+                if current != "in_progress":
+                    raise ValueError("a plan step must be in progress before it can be completed")
+                settled_dependencies = all(
+                    steps[dep]["status"] in {"completed", "skipped"}
+                    for dep in step["depends_on"]
+                )
+                if not settled_dependencies:
+                    raise ValueError("plan step dependencies are not settled")
+
+                actual_steps = {item["step_id"]: item for item in self.steps(task_id)}
+                for evidence_id in evidence_ids:
+                    evidence = actual_steps.get(evidence_id)
+                    if evidence is None:
+                        raise ValueError(f"evidence step {evidence_id} does not belong to this task")
+                    if evidence["status"] != "completed":
+                        raise ValueError(f"evidence step {evidence_id} is not a successful completed tool execution")
+                    if evidence["tool"] not in step["allowed_tools"]:
+                        raise ValueError(
+                            f"evidence tool {evidence['tool']} is not allowed for plan step {step_key}"
+                        )
+            now = _now()
+            db.execute(
+                "UPDATE agent_task_plan_steps SET status=?,evidence_step_ids=?,note=?,updated_at=? "
+                "WHERE plan_id=? AND step_key=?",
+                (
+                    status,
+                    json.dumps(evidence_ids if status == "completed" else []),
+                    note.strip() or None,
+                    now,
+                    plan[0],
+                    step_key,
+                ),
+            )
+            self._event(db, task_id, "task.plan.step.updated", {
+                "plan_id": plan[0],
+                "step_key": step_key,
+                "status": status,
+                "evidence_step_count": len(evidence_ids) if status == "completed" else 0,
+                "note": note.strip()[:800],
+            })
+        return self.read_plan(task_id)
+
+    def plan_blockers(self, task_id: str) -> list[dict[str, Any]]:
+        context = self.read_plan(task_id)
+        plan = context.get("plan")
+        if not plan:
+            return []
+        return [
+            {
+                "kind": "plan_step",
+                "id": item["plan_step_id"],
+                "step_key": item["step_key"],
+                "status": item["status"],
+                "description": item["description"],
+            }
+            for item in plan["steps"]
+            if item["status"] not in {"completed", "skipped"}
+        ]
+
+    def completion_blockers(self, task_id):
+        blockers = super().completion_blockers(task_id)
+        blockers.extend(self.plan_blockers(task_id))
+        return blockers
+
+    def can_complete(self, task_id):
+        return not self.completion_blockers(task_id)
+
+    def context(self, task_id):
+        context = super().context(task_id)
+        if context is not None:
+            context["plan"] = self.read_plan(task_id)
+        return context
+
+    def apply_runtime_event(self, task_id, runtime_event_id, event_type, payload):
+        tool_id = str(payload.get("tool") or "")
+        if tool_id.startswith("agent.plan_"):
+            with sqlite3.connect(self.db_path) as db:
+                if db.execute(
+                    "SELECT 1 FROM agent_task_processed_events WHERE runtime_event_id=?",
+                    (runtime_event_id,),
+                ).fetchone():
+                    return
+                self._event(db, task_id, event_type, payload)
+                db.execute(
+                    "INSERT INTO agent_task_processed_events VALUES(?,?)",
+                    (runtime_event_id, task_id),
+                )
+            return
+        return super().apply_runtime_event(task_id, runtime_event_id, event_type, payload)

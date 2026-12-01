@@ -450,6 +450,8 @@ chimera/
 ├── local_model.py          # Local llama.cpp reasoning and prompt construction
 ├── model_hub.py            # Model profiles and explicit provider selection
 ├── tools.py                # Bounded workspace tools
+├── task_execution.py       # Durable task, checklist and tool-evidence ledger
+├── task_planning.py        # Versioned dependency plans and evidence-gated step transitions
 ├── documents.py            # Word document generation
 ├── pdf_documents.py        # PDF generation and verification
 ├── builtin_capabilities.py # First-party capability inventory
@@ -516,6 +518,15 @@ The long-term direction is to make Chimera a capable, extensible operator for th
 - **A larger ecosystem:** an open connector and capability SDK so developers can teach Chimera new tools without rebuilding the agent.
 
 The goal is not to replace every application. It is to give one agent a useful, governed way to work across them.
+
+
+### Current implementation boundary
+
+The repository already has the local model/runtime foundation, governed workspace and desktop tools, browser and specialist connector foundations, a persistent task ledger, read-only delegated investigations and crash-aware tool recovery. The current executor is still primarily a **single active tool-call loop**. It does not yet provide unrestricted multi-application autonomy, broad parallel DAG execution or independent verification for every application action.
+
+The next orchestration milestone introduces a durable dependency graph and evidence-gated step completion. It is deliberately one active step at a time: this makes dependencies and authority explicit before parallel execution is attempted. The application list above remains the target ecosystem; each connector's actual support must be certified by application/version/action and live acceptance evidence.
+
+See [docs/CHIMERA_NORTH_STAR.md](docs/CHIMERA_NORTH_STAR.md) for the current-vs-target gap analysis and the recommended development sequence.
 
 ---
 
