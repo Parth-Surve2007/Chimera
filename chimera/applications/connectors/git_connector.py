@@ -67,7 +67,7 @@ class GitConnector(BaseApplicationConnector):
                     arguments_schema={
                         "staged": {
                             "type": "boolean",
-                            "required": False,
+                            "optional": True,
                             "default": False,
                         }
                     },
@@ -81,7 +81,7 @@ class GitConnector(BaseApplicationConnector):
                     arguments_schema={
                         "limit": {
                             "type": "integer",
-                            "required": False,
+                            "optional": True,
                             "default": 8,
                         }
                     },
