@@ -145,8 +145,6 @@ def test_embedding_pool_can_run_without_lexical_token_overlap(tmp_path):
 
 
 def test_ollama_embedding_client_uses_only_local_installed_model(monkeypatch):
-    import urllib.request
-
     calls = []
 
     def fake_urlopen(request, timeout):
@@ -157,8 +155,7 @@ def test_ollama_embedding_client_uses_only_local_installed_model(monkeypatch):
         assert payload == {"model": "embeddinggemma", "input": ["query", "document"]}
         return FakeResponse({"embeddings": [[0.1, 0.2], [0.3, 0.4]]})
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    client = OllamaEmbeddingClient()
+    client = OllamaEmbeddingClient(opener=fake_urlopen)
     result = client.embed_many("embeddinggemma", ["query", "document"])
 
     assert result == [[0.1, 0.2], [0.3, 0.4]]
@@ -170,17 +167,14 @@ def test_ollama_embedding_client_uses_only_local_installed_model(monkeypatch):
     assert all(timeout > 0 for _request, timeout in calls)
 
 
-def test_ollama_embedding_client_refuses_missing_model_without_pulling(monkeypatch):
-    import urllib.request
-
+def test_ollama_embedding_client_refuses_missing_model_without_pulling():
     calls = []
 
     def fake_urlopen(request, timeout):
         calls.append(request)
         return FakeResponse({"models": [{"name": "gemma4:31b"}]})
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    client = OllamaEmbeddingClient()
+    client = OllamaEmbeddingClient(opener=fake_urlopen)
 
     with pytest.raises(RuntimeError, match="will not download"):
         client.embed_many("embeddinggemma", ["query"])
