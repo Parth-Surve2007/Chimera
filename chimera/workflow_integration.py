@@ -648,6 +648,7 @@ class AgenticWorkflowOrchestrator:
             raise ValueError("an invocation with a durable completed result cannot be manually reset as not applied")
 
         previous_invocation = step.invocation_id
+        reinspection_status = step.verification_status
         note = operator_note.strip()
         note_digest = hashlib.sha256(note.encode("utf-8")).hexdigest()
         task_step = next(
@@ -704,8 +705,7 @@ class AgenticWorkflowOrchestrator:
                 "decision": decision,
                 "note_sha256": note_digest,
                 "note_length": len(note),
-                "verification_status": step.result_data.get("verification", {}).get("status", "unknown")
-                    if isinstance(step.result_data, dict) else "unknown",
+                "verification_status": reinspection_status,
             },
         })
         return {
