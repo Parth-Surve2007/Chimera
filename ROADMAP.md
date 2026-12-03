@@ -1,6 +1,6 @@
 # Chimera Roadmap
 
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-03
 > **Current integrated phase:** Phase 5.6.1 — Durable Dependency Plans and Tool Gates
 > **Next milestone under development:** Phase 5.6.2 — Independent Action Verification
 >
@@ -196,11 +196,11 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Attach verification outcomes to the exact same-task execution record and expose the latest verification in plan evidence.
 - [x] Require every execution ID used to complete a dependency-plan step to have a latest `verified` result. Unknown and failed results remain blockers.
 - [x] Add format-aware read-back for DOCX package structure and PDF extracted text after document creation.
-- [ ] Independently verify browser download content and destination state after the browser action.
+- [x] Independently reopen browser downloads, reject symlink/reparse-point paths, enforce the 50 MB limit and compare fresh byte-count/SHA-256 evidence.
 - [ ] Add independent desktop application state checks for supported UIA patterns and visual actions.
 - [ ] Add verification recovery flows for interrupted actions and explicit operator reinspection.
 
-**Verification boundary:** this is the first certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output and selected Git operations have independent read-back contracts. Browser downloads, computer input, desktop state and most specialist application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
+**Verification boundary:** this is a first certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations and browser download files have independent read-back contracts. Computer input, desktop state and most specialist application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
 
 **Still planned:** crash reconciliation and bounded parallel scheduling remain separate milestones. Parallel work must have resource/file-conflict barriers, cancellation, per-node approval and no replay after uncertain side effects.
 
@@ -268,7 +268,7 @@ These constraints are non-negotiable at every phase:
 | Ghidra static analysis | ✅ | ✅ | ✅ | 🟡 (needs Ghidra installed) |
 | Experience learning | ✅ | 🟡 | ✅ | 🟡 (proposals, not executable replay) |
 | Cross-capability sequential workflows | ✅ | ✅ | ✅ | 🟡 |
-| Dependency-aware outcome plans | ✅ | ✅ | ✅ | 🟡 (single active step; live workflow acceptance pending) |\n| Independent postcondition verification | ✅ | 🟡 (CI pending) | ✅ | 🟡 (workspace files + Git stage/branch/commit; other actions remain unknown) |
+| Dependency-aware outcome plans | ✅ | ✅ | ✅ | 🟡 (single active step; live workflow acceptance pending) |\n| Independent postcondition verification | ✅ | 🟡 (CI pending) | ✅ | 🟡 (workspace files, DOCX/PDF, selected Git, browser downloads; desktop state and other actions remain unknown) |
 | Read-only delegated investigations | ✅ | ✅ | ✅ | 🟡 (sequential dispatcher; no writes or specialist connectors) |
 | Cross-capability parallel execution | 🔴 | 🔴 | 🟡 | 🔴 |
 | Git connector | ✅ | ✅ | ✅ | 🟡 (workspace-local operations; no remote actions) |
