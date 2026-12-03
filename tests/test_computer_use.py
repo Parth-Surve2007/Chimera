@@ -1057,6 +1057,227 @@ def test_visual_action_manager_requires_fresh_target_and_operator_approval(tmp_p
     }
 
 
+
+def _visual_text_entry_components(before_text, after_transform, *, source="ValuePattern"):
+    class TextUIA(_FakeUIA):
+        def __init__(self):
+            super().__init__()
+            self.text = before_text
+
+        def visual_target(self, hwnd, runtime_id, expected_pid):
+            return {
+                "rectangle": {"left": 10, "top": 20, "right": 210, "bottom": 220},
+                "control_type": "Edit",
+                "patterns": ["Value"],
+                "process_id": expected_pid,
+            }
+
+        def action(self, hwnd, runtime_id, operation, value=None, expected_pid=None, options=None):
+            self.calls.append({
+                "hwnd": hwnd, "runtime_id": runtime_id, "operation": operation,
+                "value": value, "expected_pid": expected_pid, "options": options,
+            })
+            assert operation == "read_text"
+            return {
+                "status": "completed", "verified": True, "backend": "uia",
+                "value": self.text, "source": source, "truncated": False,
+            }
+
+        def focus_element(self, hwnd, runtime_id, expected_pid):
+            return {"status": "completed", "verified": True}
+
+    class VisualNative:
+        def foreground_hwnd(self): return 99
+        def foreground_pid(self): return 4321
+        def focus_window(self, hwnd): assert hwnd == 99
+
+    class VisualInput:
+        def __init__(self, uia):
+            self.uia = uia
+            self.native = VisualNative()
+            self.calls = []
+
+        def _native(self):
+            return self.native
+
+        def execute(self, **kwargs):
+            self.calls.append(kwargs)
+            self.uia.text = after_transform(self.uia.text, kwargs.get("text"))
+            return {
+                "status": "completed", "accepted": True, "verified": True,
+                "backend": "scoped_win32_input", "action": kwargs["action"],
+                "before_sha256": "pixel-before", "after_sha256": "pixel-after",
+                "changed_fraction": 0.2, "events_sent": len(kwargs.get("text") or ""),
+            }
+
+    uia = TextUIA()
+    return uia, VisualInput(uia)
+
+
+def _run_visual_text_entry(manager, reference, monkeypatch, *, before_text, after_transform, source="ValuePattern", text_to_type=" appended"):
+    uia, visual_input = _visual_text_entry_components(
+        before_text, after_transform, source=source,
+    )
+    manager.backend.window_rect = lambda _hwnd: {
+        "left": 0, "top": 0, "right": 800, "bottom": 800,
+    }
+    manager.uia = uia
+    manager.visual_input = visual_input
+    result = manager.act_reference(
+        "agent-session", reference.reference_id, "visual_action",
+        approved=True,
+        options={"action": "type_text", "text": text_to_type},
+    )
+    return result, uia, visual_input
+
+
+def test_visual_type_text_is_verified_by_fresh_uia_readback_without_persisting_text(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    result, uia, _visual_input = _run_visual_text_entry(
+        manager, reference, monkeypatch,
+        before_text="draft body",
+        after_transform=lambda before, text: before + text,
+        text_to_type=" appended",
+    )
+
+    assert result["status"] == "completed"
+    assert result["verified"] is False
+    assert result["pixel_change_observed"] is True
+    assert result["verification"] == "pending_fresh_uia_text_readback"
+    assert result["verification_receipt"]
+    assert "draft body" not in repr(result)
+    assert [call["operation"] for call in uia.calls] == ["read_text"]
+
+    verification = ActionVerifier().verify(
+        "computer.visual_action",
+        {
+            "session_id": "agent-session",
+            "reference_id": reference.reference_id,
+            "action": "type_text",
+            "text": " appended",
+        },
+        {"status": "completed", "data": result},
+        connector=manager,
+        action_id="visual_action",
+        session_id="conversation-1",
+    )
+    assert verification.status == "verified"
+    assert verification.evidence["comparison"] == "fresh_uia_text_readback_exact_insertion"
+    assert "draft body" not in repr(verification.as_dict())
+    assert "appended" not in repr(verification.as_dict())
+
+    replay = ActionVerifier().verify(
+        "computer.visual_action",
+        {
+            "session_id": "agent-session",
+            "reference_id": reference.reference_id,
+            "action": "type_text",
+            "text": " appended",
+        },
+        {"status": "completed", "data": result},
+        connector=manager,
+        action_id="visual_action",
+        session_id="conversation-1",
+    )
+    assert replay.status == "unknown"
+    assert "already consumed" in replay.reason
+
+
+def test_visual_type_text_verification_fails_when_observed_change_is_not_exact(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    result, _uia, _visual_input = _run_visual_text_entry(
+        manager, reference, monkeypatch,
+        before_text="draft body",
+        after_transform=lambda _before, _text: "unexpected replacement",
+        text_to_type=" intended",
+    )
+    assert result["pixel_change_observed"] is True
+    assert result["verified"] is False
+
+    verification = ActionVerifier().verify(
+        "computer.visual_action",
+        {
+            "session_id": "agent-session",
+            "reference_id": reference.reference_id,
+            "action": "type_text",
+            "text": " intended",
+        },
+        {"status": "completed", "data": result},
+        connector=manager,
+        action_id="visual_action",
+        session_id="conversation-1",
+    )
+    assert verification.status == "failed"
+    assert "exactly the requested insertion or replacement" in verification.reason
+
+
+def test_visual_type_text_without_reliable_baseline_remains_unknown(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    result, _uia, _visual_input = _run_visual_text_entry(
+        manager, reference, monkeypatch,
+        before_text="label only",
+        after_transform=lambda before, text: before + text,
+        source="Name",
+        text_to_type=" appended",
+    )
+    assert result["status"] == "completed"
+    assert result["verified"] is False
+    assert result.get("verification_receipt") is None
+
+    verification = ActionVerifier().verify(
+        "computer.visual_action",
+        {
+            "session_id": "agent-session",
+            "reference_id": reference.reference_id,
+            "action": "type_text",
+            "text": " appended",
+        },
+        {"status": "completed", "data": result},
+        connector=manager,
+        action_id="visual_action",
+        session_id="conversation-1",
+    )
+    assert verification.status == "unknown"
+    assert "No readable pre-action text receipt" in verification.reason
+
+
+def test_visual_type_text_verification_supports_exact_selected_text_replacement(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    result, _uia, _visual_input = _run_visual_text_entry(
+        manager, reference, monkeypatch,
+        before_text="Hello world",
+        after_transform=lambda _before, _text: "Hello Chimera",
+        text_to_type="Chimera",
+    )
+    verification = ActionVerifier().verify(
+        "computer.visual_action",
+        {
+            "session_id": "agent-session",
+            "reference_id": reference.reference_id,
+            "action": "type_text",
+            "text": "Chimera",
+        },
+        {"status": "completed", "data": result},
+        connector=manager,
+        action_id="visual_action",
+        session_id="conversation-1",
+    )
+    assert verification.status == "verified"
+    assert verification.evidence["comparison"] == "fresh_uia_text_readback_exact_insertion"
+
+
 def test_visual_action_blocks_noneditable_text_targets(tmp_path, monkeypatch):
     manager = ComputerSessionManager(tmp_path)
     reference = _seed_uia_reference(manager, monkeypatch)
