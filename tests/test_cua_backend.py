@@ -1103,6 +1103,8 @@ def _seed_expected_state_cua_manager(*, precondition_satisfied=False, fresh_snap
 def _expected_save_snapshot(*, selected=True, status="completed", complete=True):
     return {
         "status": status,
+        "pid": 4321,
+        "window_id": 77,
         "snapshot_id": "post-click-snapshot",
         "degraded": False,
         "truncated": False,
