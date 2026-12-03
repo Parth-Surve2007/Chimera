@@ -2659,7 +2659,7 @@ class MainWindow:
             title=ft.Text("CONFIRM THE ACTION WAS NOT APPLIED"),
             content=ft.Column([
                 ft.Text(
-                    "This does not run or retry the original action. It retires the uncertain invocation only after you confirm that you inspected the target and the requested side effect is absent. A later, separate RESUME SAFE STEPS action will create a new invocation and request normal approval again.",
+                    "This does not run or retry the original action. Inspect the exact target, including any partial output, and only confirm when the requested side effect is absent. Chimera will not delete or overwrite partial files. A later, separate RESUME SAFE STEPS action creates a new invocation and requests normal approval again. Only the note hash and length are retained in the audit timeline, not the note text.",
                     color=SECONDARY,
                     size=11,
                 ),
