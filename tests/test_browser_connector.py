@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from chimera.action_verification import ActionVerifier
+
 from chimera.applications.connectors.browser_connector import (
     BrowserConnector,
     _BrowserRuntime,
@@ -84,6 +86,29 @@ class FakeResponse:
     status = 200
 
 
+class FakeDownload:
+    def __init__(self, source: Path, suggested_filename: str = "download.bin"):
+        self.source = Path(source)
+        self.suggested_filename = suggested_filename
+
+    def path(self):
+        return str(self.source)
+
+    def save_as(self, destination):
+        Path(destination).write_bytes(self.source.read_bytes())
+
+
+class FakeDownloadEvent:
+    def __init__(self, download):
+        self.value = download
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback):
+        return False
+
+
 class FakePage:
     def __init__(self, url="https://example.test/"):
         self.url = url
@@ -92,6 +117,7 @@ class FakePage:
         self.body_text = "Untrusted page body"
         self.goto_calls = []
         self.screenshot_calls = []
+        self.download = None
 
     def title(self):
         return self._title
@@ -128,6 +154,10 @@ class FakePage:
         self.goto_calls.append(url)
         self.url = url
         return FakeResponse()
+
+    def expect_download(self, timeout):
+        assert timeout == 20_000
+        return FakeDownloadEvent(self.download)
 
     def screenshot(self, path, **_kwargs):
         self.screenshot_calls.append(path)
@@ -314,6 +344,69 @@ def test_browser_screenshot_requires_approval_and_saves_verified_workspace_file(
     assert completed["bytes"] == len(b"\x89PNG\r\n\x1a\nfake-image-payload")
     assert target.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert completed["independent_verification"] is True
+
+
+def test_browser_download_requires_approval_and_is_independently_verified(tmp_path):
+    connector, page = make_connector(tmp_path)
+    source = tmp_path / "browser-temporary-download.bin"
+    source.write_bytes(b"downloaded payload\\x00\\x01")
+    page.download = FakeDownload(source)
+    locator = FakeLocator()
+    page.locators[("role", "button", "Download report")] = locator
+    arguments = {
+        "page_index": 0,
+        "expected_url": page.url,
+        "selector_kind": "role",
+        "selector": "button:Download report",
+        "relative_path": "downloads/report.bin",
+    }
+
+    with connector.execution_context("session-1", tmp_path):
+        pending = connector.execute_action("download", arguments, approved=False)
+        assert pending["status"] == "awaiting_approval"
+        assert locator.clicked == 0
+        completed = connector.execute_action("download", arguments, approved=True)
+
+    assert completed["status"] == "completed"
+    assert completed["path"] == "downloads/report.bin"
+    assert locator.clicked == 1
+    target = tmp_path / "downloads" / "report.bin"
+    assert target.read_bytes() == source.read_bytes()
+
+    verification = ActionVerifier().verify(
+        "application.browser.download",
+        arguments,
+        {"status": completed["status"], "data": completed},
+        workspace=tmp_path,
+        connector=connector,
+        action_id="download",
+        session_id="session-1",
+    )
+    assert verification.status == "verified"
+    assert verification.verifier_id == "application.browser.download.postcondition"
+    assert verification.evidence["comparison"] == "fresh_workspace_file_readback"
+
+    target.write_bytes(b"tampered after download")
+    tampered = ActionVerifier().verify(
+        "application.browser.download",
+        arguments,
+        {"status": completed["status"], "data": completed},
+        workspace=tmp_path,
+        connector=connector,
+        action_id="download",
+        session_id="session-1",
+    )
+    assert tampered.status == "failed"
+    assert "differs from the size or SHA-256" in tampered.reason
+
+
+def test_browser_verifier_keeps_unsupported_actions_unknown(tmp_path):
+    connector, _page = make_connector(tmp_path)
+    with connector.execution_context("session-1", tmp_path):
+        result = connector.verify_action(
+            "click", {}, {"status": "completed", "data": {"status": "completed"}}
+        )
+    assert result.status == "unknown"
 
 
 def test_browser_manifest_marks_reads_and_mutations_with_distinct_permissions():
