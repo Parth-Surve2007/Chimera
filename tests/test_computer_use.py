@@ -988,6 +988,34 @@ def test_visual_action_is_a_registered_approval_gated_tool(tmp_path, monkeypatch
             raise AssertionError(f"invalid visual action was accepted: {invalid}")
 
 
+
+def test_visual_action_expected_state_schema_is_strict_and_action_scoped():
+    from chimera.agent_runtime import AgentRuntime
+
+    valid = {
+        "session_id": "s",
+        "reference_id": "r",
+        "action": "click",
+        "points": [[0.5, 0.5]],
+        "expected_state": {"property": "selected", "value": True},
+    }
+    assert AgentRuntime._validate_arguments("computer.visual_action", valid) is None
+
+    invalid = [
+        {**valid, "expected_state": {"property": "enabled", "value": True}},
+        {**valid, "expected_state": {"property": "selected", "value": 1}},
+        {**valid, "expected_state": {"property": "selected", "value": True, "extra": 1}},
+        {**valid, "action": "stroke"},
+    ]
+    for payload in invalid:
+        try:
+            AgentRuntime._validate_arguments("computer.visual_action", payload)
+        except ValueError as exc:
+            assert "expected_state" in str(exc)
+        else:
+            raise AssertionError(f"invalid UIA expected-state action was accepted: {payload}")
+
+
 def test_visual_action_manager_requires_fresh_target_and_operator_approval(tmp_path, monkeypatch):
     manager = ComputerSessionManager(tmp_path)
     reference = _seed_uia_reference(manager, monkeypatch)
@@ -1208,24 +1236,17 @@ def test_scoped_uia_keypress_can_verify_exact_selected_state_transition(tmp_path
 def test_scoped_uia_selected_state_mismatch_and_unreadable_readback_fail_closed(tmp_path, monkeypatch):
     from chimera.action_verification import ActionVerifier
 
-    for after_selected, readback_selected, expected_status in [
-        (False, False, "failed"),
-        (True, None, "verified"),
-    ]:
-        manager = ComputerSessionManager(tmp_path)
-        reference = _seed_uia_reference(manager, monkeypatch)
-        delivered, _uia, _input, arguments = _run_visual_selected_state_action(
-            manager, reference, after_selected=after_selected,
-            readback_selected=readback_selected,
-        )
-        if expected_status == "verified":
-            continue
-        result = ActionVerifier().verify(
-            "computer.visual_action", arguments,
-            {"status": "completed", "data": delivered},
-            connector=manager, action_id="visual_action", session_id="conversation-1",
-        )
-        assert result.status == expected_status
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, _input, arguments = _run_visual_selected_state_action(
+        manager, reference, after_selected=False, readback_selected=False,
+    )
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "failed"
 
     manager = ComputerSessionManager(tmp_path)
     reference = _seed_uia_reference(manager, monkeypatch)
