@@ -770,7 +770,7 @@ class AgenticWorkflowOrchestrator:
             "plan_status": plan.status,
             "resume_available": resume_available,
             "replay_performed": False,
-            "note_recorded": False,
+            "note_content_persisted": False,
             "note_sha256": note_digest,
             "next_action": (
                 "Explicitly resume the workflow to create a fresh invocation."
