@@ -2663,6 +2663,41 @@ class ComputerSessionManager:
                             "reason": focus_result.get("reason") or "UI Automation could not focus the observed target",
                             "backend": "uia",
                         }
+                if visual_expected_state is not None:
+                    # Re-read after foregrounding/focusing and immediately before
+                    # input, so preparatory focus changes cannot be credited to
+                    # the requested click or keypress.
+                    try:
+                        fresh_item = self.uia._find(reference.hwnd, reference.runtime_id)
+                        if fresh_item is None:
+                            return {
+                                "status": "blocked", "verified": False,
+                                "reason": "the exact UIA SelectionItem became stale before input; no input was sent",
+                                "backend": "scoped_win32_input",
+                            }
+                        fresh_pid = int(getattr(fresh_item.element_info, "process_id", 0) or 0)
+                        if fresh_pid != identity.pid:
+                            return {
+                                "status": "blocked", "verified": False,
+                                "reason": "the UIA SelectionItem changed process identity before input; no input was sent",
+                                "backend": "scoped_win32_input",
+                            }
+                        fresh_state = self.uia._info(fresh_item, reference.hwnd)
+                        selected_before = fresh_state.get("selected") if isinstance(fresh_state, dict) else None
+                    except Exception:
+                        selected_before = None
+                    if type(selected_before) is not bool:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the exact UIA selected state could not be freshly re-read immediately before input; no input was sent",
+                            "backend": "scoped_win32_input",
+                        }
+                    if selected_before is visual_expected_state["value"]:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the requested selected state already holds after focus preparation; no input was sent",
+                            "backend": "scoped_win32_input",
+                        }
                 input_result = self.visual_input.execute(
                     hwnd=reference.hwnd,
                     expected_pid=identity.pid,
