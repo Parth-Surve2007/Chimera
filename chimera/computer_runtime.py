@@ -2839,7 +2839,11 @@ class ComputerSessionManager:
                     }
                     response.update({
                         "verification_receipt": receipt_id,
-                        "verification": "pending_fresh_uia_state_readback",
+                        "verification": (
+                            "pending_fresh_uia_selection_readback"
+                            if visual_expected_state["property"] == "selected"
+                            else "pending_fresh_uia_toggle_state_readback"
+                        ),
                     })
                 return {**response, "strategy": strategy.get("selected")}
             except Exception as exc:
