@@ -477,6 +477,40 @@ class AgenticWorkflowOrchestrator:
                     action_id=action_id,
                 )
 
+        # Recovery must not duplicate unbounded tool results or connector evidence
+        # into the plan snapshot. Oversized or malformed evidence stays unknown.
+        try:
+            data_json = json.dumps(
+                data, sort_keys=True, ensure_ascii=False,
+                separators=(",", ":"), default=str,
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            data_json = b""
+        if not data_json or len(data_json) > 512 * 1024:
+            verification = VerificationResult(
+                "unknown", "recovery.result_too_large",
+                {"result_bytes": len(data_json)},
+                "The durable action result is malformed or exceeds the bounded recovery record limit.",
+            )
+            data = {}
+
+        try:
+            evidence_json = json.dumps(
+                verification.evidence, sort_keys=True, ensure_ascii=False,
+                separators=(",", ":"), default=str,
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            evidence_json = b""
+        if not evidence_json or len(evidence_json) > 64 * 1024:
+            verification = VerificationResult(
+                "unknown", "recovery.evidence_too_large",
+                {"evidence_bytes": len(evidence_json)},
+                "Independent verification evidence is malformed or exceeds the bounded recovery record limit.",
+            )
+            evidence_json = json.dumps(
+                verification.evidence, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+
         if verification.status == "verified" and completed_event is None:
             # Reconstruct only output facts independently observed from the
             # current target. Never pretend the interrupted tool returned them.
@@ -490,11 +524,7 @@ class AgenticWorkflowOrchestrator:
             data["recovered_postcondition"] = True
 
         verification_payload = verification.as_dict()
-        evidence_json = json.dumps(
-            verification.evidence, sort_keys=True, ensure_ascii=False,
-            separators=(",", ":"), default=str,
-        )
-        evidence_sha256 = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
+        evidence_sha256 = hashlib.sha256(evidence_json).hexdigest()
         evidence_data = {
             "status": "completed" if verification.status == "verified" else "reinspection",
             "data": data,
