@@ -159,7 +159,7 @@ def test_edit_file_verification_reopens_hash_and_patch_postconditions(tmp_path):
     import hashlib
     arguments = {
         "path": "main.py",
-        "expected_sha256": hashlib.sha256(original.encode()).hexdigest(),
+        "expected_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
         "old_text": "VALUE = 1",
         "new_text": "VALUE = 2",
     }
