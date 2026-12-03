@@ -72,7 +72,8 @@ The order matters. Adding dozens of connectors before orchestration and verifica
 - [x] Add independent DOCX package and PDF extracted-text read-back after document creation.
 - [x] Add independent browser-download destination read-back with path, size and SHA-256 checks.
 - [x] Add supported UIA semantic state and approved screenshot-file read-back contracts.
-- [~] Add the first visual-input contract for scoped UIA `type_text`: retain a one-use in-memory baseline and verify the exact changed text span with a fresh UIA read-back (feature branch; CI/live acceptance pending).\n- [ ] Add expected-state contracts for pointer/keyboard gestures, CUA clicks/drawing and specialist connectors; do not treat pixel diffs as semantic proof.
+- [~] Add the first visual-input contract for scoped UIA `type_text`: retain a one-use in-memory baseline and verify the exact changed text span with a fresh UIA read-back (feature branch; CI/live acceptance pending).
+- [ ] Add expected-state contracts for pointer/keyboard gestures, CUA clicks/drawing and specialist connectors; do not treat pixel diffs as semantic proof.
 - [x] Recover interrupted workflow steps through fresh read-only reinspection, append-only evidence hashes, explicit operator confirmation and fresh invocation IDs for any separately resumed action.
 - [ ] Only then schedule independent ready nodes concurrently, with explicit conflict/resource barriers and cancellation.
 
