@@ -1295,3 +1295,82 @@ def test_packaged_notepad_launch_tracks_real_windowsapps_process(tmp_path, monke
     assert len(explorer_calls) == 1
     assert Path(explorer_calls[0][0]).name.casefold() == "explorer.exe"
     assert explorer_calls[0][1] == "shell:AppsFolder\\" + aumid
+
+
+
+def test_desktop_screenshot_verifier_accepts_absolute_paths_inside_workspace(tmp_path, monkeypatch):
+    import hashlib
+    from PIL import Image
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    manager.uia = None
+    target = tmp_path / "absolute.png"
+    Image.new("RGB", (8, 6), (1, 2, 3)).save(target)
+    payload = target.read_bytes()
+    execution = {
+        "status": "completed",
+        "data": {
+            "path": str(target.resolve()),
+            "width": 8,
+            "height": 6,
+            "format": "PNG",
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        },
+    }
+
+    result = ActionVerifier().verify(
+        "computer.screenshot",
+        {"session_id": "agent-session", "hwnd": 99, "path": str(target)},
+        execution,
+        workspace=tmp_path,
+        connector=manager,
+        action_id="screenshot",
+        session_id="conversation-1",
+    )
+    assert result.status == "verified"
+
+
+def test_desktop_screenshot_verifier_rejects_symlinked_output(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import pytest
+    from PIL import Image
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    manager.uia = None
+    external = tmp_path.parent / f"{tmp_path.name}-external.png"
+    Image.new("RGB", (8, 6), (1, 2, 3)).save(external)
+    link = tmp_path / "linked.png"
+    try:
+        os.symlink(external, link)
+    except OSError:
+        pytest.skip("symlink creation is not available on this runner")
+    payload = external.read_bytes()
+    execution = {
+        "status": "completed",
+        "data": {
+            "path": str(external.resolve()),
+            "width": 8,
+            "height": 6,
+            "format": "PNG",
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        },
+    }
+
+    result = ActionVerifier().verify(
+        "computer.screenshot",
+        {"session_id": "agent-session", "hwnd": 99, "path": "linked.png"},
+        execution,
+        workspace=tmp_path,
+        connector=manager,
+        action_id="screenshot",
+        session_id="conversation-1",
+    )
+    assert result.status == "failed"
+    assert "symlink or reparse point" in result.reason
