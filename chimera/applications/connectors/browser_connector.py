@@ -612,6 +612,44 @@ class BrowserConnector(BaseApplicationConnector):
         return target
 
     @staticmethod
+    def _existing_workspace_file(workspace: Path, relative_value: Any) -> Path:
+        """Resolve an existing regular file without traversing links or reparse points."""
+        import ntpath
+        import stat
+
+        if not isinstance(relative_value, str) or not relative_value.strip():
+            raise ValueError("download path must be non-empty workspace-relative text")
+        relative = relative_value.replace("\\\\", "/")
+        drive, _tail = ntpath.splitdrive(relative_value)
+        parts = relative.split("/")
+        if (
+            drive
+            or relative.startswith("/")
+            or Path(relative_value).is_absolute()
+            or any(part in {"", ".", ".."} for part in parts)
+        ):
+            raise ValueError("download path is not a normalized workspace-relative path")
+
+        root = Path(workspace).resolve(strict=True)
+        target = root
+        for index, part in enumerate(parts):
+            target = target / part
+            info = target.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError("download verification refuses symlinked paths")
+            if os.name == "nt" and getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError("download verification refuses Windows reparse points and junctions")
+            if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+                raise ValueError("download path contains a non-directory parent")
+            if index == len(parts) - 1 and not stat.S_ISREG(info.st_mode):
+                raise ValueError("download target is not a regular file")
+
+        resolved = target.resolve(strict=True)
+        if resolved == root or root not in resolved.parents:
+            raise ValueError("download target resolved outside the selected workspace")
+        return resolved
+
+    @staticmethod
     def _locator(page, kind: str, selector: str):
         BrowserConnector._selector_kind(kind)
         if not isinstance(selector, str) or not selector.strip() or len(selector) > 300:
@@ -640,6 +678,102 @@ class BrowserConnector(BaseApplicationConnector):
         if not locator.is_visible():
             raise ValueError("selected page element is not visible")
         return locator
+
+    def verify_action(
+        self,
+        action_id: str,
+        arguments: dict[str, Any],
+        execution: dict[str, Any],
+    ):
+        """Independently reopen a downloaded file and compare its observed bytes."""
+        from ...action_verification import VerificationResult
+
+        verifier_id = f"application.browser.{action_id}.postcondition"
+        if action_id != "download":
+            return VerificationResult(
+                "unknown", verifier_id, {"action": action_id},
+                "No independent browser postcondition contract exists for this action.",
+            )
+        if not isinstance(execution, dict) or execution.get("status") != "completed":
+            return VerificationResult(
+                "unknown", verifier_id, {},
+                "The browser download did not return a completed execution result.",
+            )
+
+        data = execution.get("data") if isinstance(execution.get("data"), dict) else {}
+        relative_value = arguments.get("relative_path") if isinstance(arguments, dict) else None
+        if not isinstance(relative_value, str) or not relative_value.strip():
+            return VerificationResult("unknown", verifier_id, {}, "The requested download path was unavailable.")
+        requested_relative = relative_value.replace("\\\\", "/")
+        reported_relative = data.get("path")
+        if reported_relative != requested_relative:
+            return VerificationResult(
+                "failed", verifier_id,
+                {"requested_path": requested_relative, "reported_path": reported_relative},
+                "The browser action's reported destination does not match the requested workspace path.",
+            )
+
+        try:
+            _session_id, workspace = self._session()
+            target = self._existing_workspace_file(workspace, relative_value)
+            actual = target.read_bytes()
+        except FileNotFoundError:
+            return VerificationResult(
+                "failed", verifier_id, {"path": requested_relative},
+                "The downloaded file is missing during independent read-back.",
+            )
+        except (ValueError, TypeError) as exc:
+            return VerificationResult(
+                "failed", verifier_id, {"path": requested_relative},
+                f"The downloaded file failed workspace path validation: {str(exc)[:400]}",
+            )
+        except OSError as exc:
+            return VerificationResult(
+                "unknown", verifier_id, {"path": requested_relative},
+                f"The downloaded file could not be independently reopened: {str(exc)[:400]}",
+            )
+
+        observed_bytes = len(actual)
+        observed_sha256 = hashlib.sha256(actual).hexdigest()
+        expected_bytes = data.get("bytes")
+        expected_sha256 = data.get("sha256")
+        if observed_bytes > _MAX_DOWNLOAD_BYTES:
+            return VerificationResult(
+                "failed", verifier_id,
+                {"path": requested_relative, "observed_bytes": observed_bytes},
+                "The observed download exceeds the connector's 50 MB limit.",
+            )
+        if type(expected_bytes) is not int or not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
+            return VerificationResult(
+                "unknown", verifier_id, {"path": requested_relative},
+                "The download execution did not retain valid byte-count and SHA-256 evidence.",
+            )
+        if any(character not in "0123456789abcdef" for character in expected_sha256.lower()):
+            return VerificationResult(
+                "unknown", verifier_id, {"path": requested_relative},
+                "The download execution retained a malformed SHA-256 value.",
+            )
+        if observed_bytes != expected_bytes or observed_sha256.lower() != expected_sha256.lower():
+            return VerificationResult(
+                "failed", verifier_id,
+                {
+                    "path": requested_relative,
+                    "expected_bytes": expected_bytes,
+                    "observed_bytes": observed_bytes,
+                    "expected_sha256": expected_sha256.lower(),
+                    "observed_sha256": observed_sha256,
+                },
+                "The saved download differs from the size or SHA-256 captured by the browser action.",
+            )
+        return VerificationResult(
+            "verified", verifier_id,
+            {
+                "path": requested_relative,
+                "bytes": observed_bytes,
+                "sha256": observed_sha256,
+                "comparison": "fresh_workspace_file_readback",
+            },
+        )
 
     def execute_action(self, action_id: str, arguments: dict[str, Any], approved: bool = False) -> dict[str, Any]:
         # Playwright's synchronous objects must only be used on the thread that
