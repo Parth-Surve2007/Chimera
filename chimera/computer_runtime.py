@@ -1449,21 +1449,27 @@ class ComputerSessionManager:
                 payload = b"".join(chunks)
                 from PIL import Image
                 buffer = io.BytesIO(payload)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", Image.DecompressionBombWarning)
-                    with Image.open(buffer) as picture:
-                        actual_format = str(picture.format or "").upper()
-                        actual_width, actual_height = picture.size
-                        if (
-                            actual_width <= 0 or actual_height <= 0
-                            or actual_width > 10000 or actual_height > 10000
-                            or actual_width * actual_height > 40_000_000
-                        ):
-                            return failed("The saved screenshot dimensions exceed the verification bounds.")
-                        picture.verify()
-                    buffer.seek(0)
-                    with Image.open(buffer) as picture:
-                        picture.load()
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", Image.DecompressionBombWarning)
+                        with Image.open(buffer) as picture:
+                            actual_format = str(picture.format or "").upper()
+                            actual_width, actual_height = picture.size
+                            if (
+                                actual_width <= 0 or actual_height <= 0
+                                or actual_width > 10000 or actual_height > 10000
+                                or actual_width * actual_height > 40_000_000
+                            ):
+                                return failed("The saved screenshot dimensions exceed the verification bounds.")
+                            picture.verify()
+                        buffer.seek(0)
+                        with Image.open(buffer) as picture:
+                            picture.load()
+                except (Image.UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning, OSError, ValueError, SyntaxError) as exc:
+                    return failed(
+                        f"The saved screenshot is not a valid supported image: {type(exc).__name__}: {str(exc)[:300]}",
+                        {"hwnd": hwnd, "pid": identity.pid},
+                    )
                 actual_hash = digest.hexdigest()
                 if (
                     byte_count != expected_size
