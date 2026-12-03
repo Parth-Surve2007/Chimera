@@ -2581,6 +2581,38 @@ class ComputerSessionManager:
                     }
                 action = (options or {}).get("action")
                 text_before = None
+                visual_expected_state = None
+                selected_before = None
+                if "expected_state" in (options or {}):
+                    try:
+                        visual_expected_state = self.validate_visual_expected_state(
+                            (options or {}).get("expected_state")
+                        )
+                    except (TypeError, ValueError) as exc:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": f"invalid visual expected_state: {exc}",
+                            "backend": "scoped_win32_input",
+                        }
+                    if action not in {"click", "double_click", "press_key"}:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "selected-state verification is supported only for click, double_click and press_key",
+                            "backend": "scoped_win32_input",
+                        }
+                    selected_before = target.get("selected")
+                    if type(selected_before) is not bool:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the exact UIA target does not expose a reliable SelectionItem state; no input was sent",
+                            "backend": "scoped_win32_input",
+                        }
+                    if selected_before is visual_expected_state["value"]:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the requested selected state already holds; no input was sent",
+                            "backend": "scoped_win32_input",
+                        }
                 if action == "type_text":
                     control_type = str(target.get("control_type") or "").casefold()
                     patterns = " ".join(str(item) for item in target.get("patterns", [])).casefold()
@@ -2696,7 +2728,53 @@ class ComputerSessionManager:
                             "verification": "pending_fresh_uia_text_readback",
                         })
                     return {**response, "strategy": strategy.get("selected")}
-                return {**input_result, "strategy": strategy.get("selected")}
+
+                response = dict(input_result) if isinstance(input_result, dict) else {
+                    "status": "failed", "accepted": False,
+                    "reason": "scoped input backend returned an invalid result",
+                }
+                response["pixel_change_observed"] = bool(response.get("verified"))
+                response["verified"] = False
+                response["verification"] = "unknown_no_semantic_postcondition"
+                if (
+                    visual_expected_state is not None
+                    and response.get("status") == "completed"
+                    and response.get("accepted") is True
+                    and type(selected_before) is bool
+                ):
+                    now = time.monotonic()
+                    for stale_id, stale in list(self._visual_state_receipts.items()):
+                        if stale.get("expires_at", 0) <= now:
+                            self._visual_state_receipts.pop(stale_id, None)
+                    while len(self._visual_state_receipts) >= 64:
+                        oldest_id = min(
+                            self._visual_state_receipts,
+                            key=lambda key: self._visual_state_receipts[key].get("created_at", 0),
+                        )
+                        self._visual_state_receipts.pop(oldest_id, None)
+                    receipt_id = uuid.uuid4().hex
+                    self._visual_state_receipts[receipt_id] = {
+                        "session_id": reference.session_id,
+                        "owner_session_id": identity.owner_session_id,
+                        "reference_id": reference.reference_id,
+                        "generation": reference.generation,
+                        "hwnd": reference.hwnd,
+                        "runtime_id": reference.runtime_id,
+                        "pid": identity.pid,
+                        "action": action,
+                        "expected_state": visual_expected_state,
+                        "before_selected": selected_before,
+                        "request_sha256": self._visual_state_request_digest(
+                            options or {}, visual_expected_state,
+                        ),
+                        "created_at": now,
+                        "expires_at": now + 30.0,
+                    }
+                    response.update({
+                        "verification_receipt": receipt_id,
+                        "verification": "pending_fresh_uia_selection_readback",
+                    })
+                return {**response, "strategy": strategy.get("selected")}
             except Exception as exc:
                 return {"status": "failed", "verified": False, "backend": "scoped_win32_input", "reason": str(exc)}
         strategy = self.choose_interaction(
