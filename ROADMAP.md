@@ -1,8 +1,8 @@
 # Chimera Roadmap
 
 > **Last updated:** 2026-12-03
-> **Current integrated phase:** Phase 5.6.1 — Durable Dependency Plans and Tool Gates
-> **Next milestone under development:** Phase 5.6.2 — Independent Action Verification (scoped UIA text-entry increment)
+> **Current integrated phase:** Phase 5.6.2 — Independent Action Verification (partial integrated scope)
+> **Next milestone under development:** Phase 5.6.2 extension — Scoped UIA text-entry verification
 >
 > See [docs/CHIMERA_NORTH_STAR.md](docs/CHIMERA_NORTH_STAR.md) for the current-vs-target capability gap analysis.
 
