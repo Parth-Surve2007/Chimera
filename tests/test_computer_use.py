@@ -1,3 +1,6 @@
+import hashlib
+from pathlib import Path
+
 from chimera.computer_use import WindowsComputerUse
 from chimera.computer_runtime import ComputerBackendSelector, ComputerSessionManager, ProfileStore
 from chimera.tools import tool_catalog
@@ -223,6 +226,136 @@ class _FakeUIA:
         })
         return {"status": "completed", "verified": True, "backend": "uia", "value": value}
 
+
+
+
+def test_screenshot_action_records_bounded_image_fingerprint(tmp_path, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+    from PIL import Image, ImageGrab
+
+    computer = WindowsComputerUse(tmp_path)
+
+    def get_window_rect(hwnd, pointer):
+        assert hwnd == 99
+        rect = ctypes.cast(pointer, ctypes.POINTER(wintypes.RECT)).contents
+        rect.left, rect.top, rect.right, rect.bottom = 1, 2, 17, 12
+        return 1
+
+    computer.user32 = SimpleNamespace(GetWindowRect=get_window_rect)
+    monkeypatch.setattr(ImageGrab, "grab", lambda bounds: Image.new("RGB", (16, 10), (20, 40, 60)))
+
+    result = computer.screenshot(99, Path("screens/snapshot.png"), approved=True)
+
+    target = tmp_path / "screens" / "snapshot.png"
+    payload = target.read_bytes()
+    assert result["status"] == "completed"
+    assert result["path"] == str(target.resolve())
+    assert result["width"] == 16 and result["height"] == 10
+    assert result["format"] == "PNG"
+    assert result["size_bytes"] == len(payload)
+    assert result["sha256"] == hashlib.sha256(payload).hexdigest()
+
+
+def test_desktop_screenshot_is_independently_reopened_and_tampering_detected(tmp_path, monkeypatch):
+    import hashlib
+    from PIL import Image
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    manager.uia = None
+    target = tmp_path / "screens" / "snapshot.png"
+    target.parent.mkdir()
+    Image.new("RGB", (24, 12), (10, 20, 30)).save(target)
+    payload = target.read_bytes()
+    fingerprint = {
+        "status": "completed",
+        "path": str(target.resolve()),
+        "width": 24,
+        "height": 12,
+        "format": "PNG",
+        "size_bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    arguments = {"session_id": "agent-session", "hwnd": 99, "path": "screens/snapshot.png"}
+    execution = {"status": "completed", "data": {"items": fingerprint}}
+
+    verified = ActionVerifier().verify(
+        "computer.screenshot", arguments, execution,
+        workspace=tmp_path, connector=manager,
+        action_id="screenshot", session_id="conversation-1",
+    )
+    assert verified.status == "verified"
+    assert verified.evidence["comparison"] == "fresh_bounded_image_file_readback"
+    assert verified.evidence["sha256"] == fingerprint["sha256"]
+
+    Image.new("RGB", (24, 12), (90, 80, 70)).save(target)
+    changed = ActionVerifier().verify(
+        "computer.screenshot", arguments, execution,
+        workspace=tmp_path, connector=manager,
+        action_id="screenshot", session_id="conversation-1",
+    )
+    assert changed.status == "failed"
+    assert "does not match its action-time" in changed.reason
+
+
+def test_desktop_screenshot_verifier_rejects_path_escape_and_invalid_images(tmp_path, monkeypatch):
+    import hashlib
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    manager.uia = None
+    target = tmp_path / "invalid.png"
+    target.write_bytes(b"not an image")
+    payload = target.read_bytes()
+    fingerprint = {
+        "status": "completed", "path": str(target.resolve()),
+        "width": 1, "height": 1, "format": "PNG",
+        "size_bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    verifier = ActionVerifier()
+    execution = {"status": "completed", "data": fingerprint}
+
+    escaped = verifier.verify(
+        "computer.screenshot",
+        {"session_id": "agent-session", "hwnd": 99, "path": "../invalid.png"},
+        execution, workspace=tmp_path, connector=manager,
+        action_id="screenshot", session_id="conversation-1",
+    )
+    assert escaped.status == "failed"
+    assert "workspace-relative" in escaped.reason
+
+    invalid = verifier.verify(
+        "computer.screenshot",
+        {"session_id": "agent-session", "hwnd": 99, "path": "invalid.png"},
+        execution, workspace=tmp_path, connector=manager,
+        action_id="screenshot", session_id="conversation-1",
+    )
+    assert invalid.status == "failed"
+    assert "valid supported image" in invalid.reason
+
+
+def test_desktop_screenshot_verifier_keeps_unknown_without_action_fingerprint(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    manager.uia = None
+    target = tmp_path / "screens" / "snapshot.png"
+    target.parent.mkdir()
+    target.write_bytes(b"some payload")
+    result = ActionVerifier().verify(
+        "computer.screenshot",
+        {"session_id": "agent-session", "hwnd": 99, "path": "screens/snapshot.png"},
+        {"status": "completed", "data": {"path": str(target), "width": 1, "height": 1}},
+        workspace=tmp_path, connector=manager,
+        action_id="screenshot", session_id="conversation-1",
+    )
+    assert result.status == "unknown"
+    assert "complete byte and image fingerprint" in result.reason
 
 def test_computer_inspect_elements_is_compared_with_a_fresh_uia_tree(tmp_path, monkeypatch):
     from chimera.action_verification import ActionVerifier
@@ -1162,3 +1295,82 @@ def test_packaged_notepad_launch_tracks_real_windowsapps_process(tmp_path, monke
     assert len(explorer_calls) == 1
     assert Path(explorer_calls[0][0]).name.casefold() == "explorer.exe"
     assert explorer_calls[0][1] == "shell:AppsFolder\\" + aumid
+
+
+
+def test_desktop_screenshot_verifier_accepts_absolute_paths_inside_workspace(tmp_path, monkeypatch):
+    import hashlib
+    from PIL import Image
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    manager.uia = None
+    target = tmp_path / "absolute.png"
+    Image.new("RGB", (8, 6), (1, 2, 3)).save(target)
+    payload = target.read_bytes()
+    execution = {
+        "status": "completed",
+        "data": {
+            "path": str(target.resolve()),
+            "width": 8,
+            "height": 6,
+            "format": "PNG",
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        },
+    }
+
+    result = ActionVerifier().verify(
+        "computer.screenshot",
+        {"session_id": "agent-session", "hwnd": 99, "path": str(target)},
+        execution,
+        workspace=tmp_path,
+        connector=manager,
+        action_id="screenshot",
+        session_id="conversation-1",
+    )
+    assert result.status == "verified"
+
+
+def test_desktop_screenshot_verifier_rejects_symlinked_output(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import pytest
+    from PIL import Image
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    manager.uia = None
+    external = tmp_path.parent / f"{tmp_path.name}-external.png"
+    Image.new("RGB", (8, 6), (1, 2, 3)).save(external)
+    link = tmp_path / "linked.png"
+    try:
+        os.symlink(external, link)
+    except OSError:
+        pytest.skip("symlink creation is not available on this runner")
+    payload = external.read_bytes()
+    execution = {
+        "status": "completed",
+        "data": {
+            "path": str(external.resolve()),
+            "width": 8,
+            "height": 6,
+            "format": "PNG",
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        },
+    }
+
+    result = ActionVerifier().verify(
+        "computer.screenshot",
+        {"session_id": "agent-session", "hwnd": 99, "path": "linked.png"},
+        execution,
+        workspace=tmp_path,
+        connector=manager,
+        action_id="screenshot",
+        session_id="conversation-1",
+    )
+    assert result.status == "failed"
+    assert "symlink or reparse point" in result.reason

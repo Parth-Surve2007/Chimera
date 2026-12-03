@@ -38,7 +38,7 @@ The long-term application surface includes office tools, IDEs, browsers, enginee
 | Dependency planning | Main now has versioned DAGs, ready-step calculation, exact tool allowlists, dependency gates, safe replanning and same-task evidence. | It is a first orchestration primitive. The runtime still executes one model-selected tool at a time; broad parallel scheduling is not implemented. |
 | Delegation | Bounded sub-agent investigations restricted to the same workspace and read-only Plan Mode. | Child tasks are dispatched sequentially today. They cannot execute writes or specialist connectors, so this is not yet general parallel cross-capability work. |
 | Tool governance | Manifest-backed connectors, mode policy, exact approval pauses, workspace scoping and process-aware desktop authorization. | Policy needs to scale into project capability profiles and conflict-aware scheduling across long-running plans. |
-| Verification | Fresh workspace read-backs cover file/artifact create, edit, read, inspect and listing; DOCX OOXML and PDF text are reopened after document creation; selected Git mutations and observations are independently re-inspected; browser download files are reopened and checked against recorded size/hash evidence. Plan evidence retains verifier identity, result and bounded evidence. | This is a narrow first slice. Desktop state, computer input and most specialist connector actions still lack independent contracts and remain unknown. |
+| Verification | Fresh workspace read-backs cover file/artifact create, edit, read, inspect and listing; DOCX OOXML and PDF text are reopened after document creation; selected Git mutations and observations are independently re-inspected; browser downloads and approved desktop screenshots are reopened and checked against bounded path/size/hash evidence; supported UIA trees and semantic control states are freshly re-read. Plan evidence retains verifier identity, result and bounded evidence. | This is still a narrow first slice. Visual input, CUA gestures and most specialist connector actions lack independent contracts and remain unknown. |
 | Application ecosystem | File tools, browser foundation, Git, Docker sandbox, Python/Node REPL, Windows UIA, Blender foundation, Ghidra and REA. | Most named applications remain unimplemented or only partially supported. Twenty-plus certified connectors is a future target, not current coverage. |
 | Learning | Sanitized skill proposals, validation, operator promotion, version history and review locks. | Safe replay still needs stronger end-to-end evaluation and evidence-based postcondition checks. |
 | Background context | Metadata-only workspace watcher with durable event notifications. | Autonomous change analysis is intentionally not enabled. It needs explicit per-watch consent, serialized inference and local-only routing. |
@@ -50,7 +50,7 @@ The current code supports **sequential read-only delegated investigations**, not
 - Sequential read-only delegation: implemented foundation.
 - Cross-capability parallel DAG execution: not implemented.
 - Dependency-aware plan persistence and execution gating: integrated; one active plan step at a time.
-- Independent postcondition verification: workspace-file, DOCX/PDF creation, selected Git action families and browser download read-back are implemented on the current development branch; durable recovery handles a crash between the action journal and verification record. Cross-platform CI and live application acceptance are pending.
+- Independent postcondition verification: workspace-file, DOCX/PDF creation, selected Git action families, browser download read-back, supported UIA semantic state and approved screenshot integrity checks are merged. Full Linux/Windows CI and portable Windows packaging have passed for the latest merged verification increment. Live Windows application acceptance remains separate.
 - Universal outcome verification: incomplete.
 
 ---
@@ -71,11 +71,12 @@ The order matters. Adding dozens of connectors before orchestration and verifica
 - [x] Persist verifier identity, outcome and evidence against the exact task execution; plan completion accepts only evidence whose latest verification is `verified`.
 - [x] Add independent DOCX package and PDF extracted-text read-back after document creation.
 - [x] Add independent browser-download destination read-back with path, size and SHA-256 checks.
-- [ ] Extend contracts to desktop application state and specialist connectors.
+- [x] Add supported UIA semantic state and approved screenshot-file read-back contracts.
+- [ ] Extend contracts to visual input, CUA gestures and specialist connectors.
 - [ ] Recover interrupted plans and expose safe operator reinspection without replaying uncertain side effects.
 - [ ] Only then schedule independent ready nodes concurrently, with explicit conflict/resource barriers and cancellation.
 
-The first verifier slice deliberately separates action execution from postcondition status. A completed tool action can have verification `verified`, `failed` or `unknown`. Unsupported action families remain unknown. The dependency-plan executor is still conservative: one active step at a time, not a parallel DAG scheduler.
+The verifier deliberately separates action execution from postcondition status. A completed tool action can have verification `verified`, `failed` or `unknown`. Unsupported action families remain unknown. Screenshot verification reopens a bounded image file and compares its fingerprint to capture-time metadata; it does not prove that the screenshot visually depicts the intended user outcome. The dependency-plan executor is still conservative: one active step at a time, not a parallel DAG scheduler.
 
 ### Phase 5.7 — Certified application ecosystem
 
