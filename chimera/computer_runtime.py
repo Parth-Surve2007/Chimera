@@ -7,6 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from typing import Any
 from .computer_use import WindowsComputerUse
 from .interaction import (BrowserBackendDescriptor, GroundedInputBackend,
                           InteractionStrategyEngine, UIABackendDescriptor,
@@ -710,11 +711,14 @@ class WindowsUIABackend:
                     "backend": "uia", "before": before,
                 }
 
-            return {
+            result = {
                 "status": "completed" if verified else "uncertain",
                 "verified": verified, "backend": "uia", "operation": operation,
                 "before": before, "after": self._info(item, hwnd), "value": observed,
             }
+            if operation == "toggle":
+                result["before_value"] = int(before_state)
+            return result
         except Exception as exc:
             return {
                 "status": "failed", "verified": False, "backend": "uia",
@@ -1268,6 +1272,419 @@ class ComputerSessionManager:
         if element.get("rectangle") and not element.get("offscreen", False):
             actions.append("visual_action")
         return actions
+
+    def verify_action(
+        self,
+        action_id: str,
+        arguments: dict,
+        execution: dict,
+        *,
+        owner_session_id: str | None = None,
+    ):
+        """Independently re-open a UIA target and verify bounded semantic postconditions."""
+        import hashlib
+        import json
+        import math
+        from .action_verification import VerificationResult
+
+        verifier_id = f"computer.{action_id}.postcondition"
+        if not isinstance(arguments, dict) or not isinstance(execution, dict):
+            return VerificationResult(
+                "unknown", verifier_id, {},
+                "Desktop verification requires object-shaped arguments and execution data.",
+            )
+        if execution.get("status") != "completed":
+            return VerificationResult(
+                "unknown", verifier_id, {},
+                "Desktop verification is only attempted after a completed execution.",
+            )
+
+        data = execution.get("data")
+        if not isinstance(data, dict):
+            data = {}
+        if isinstance(data.get("items"), dict):
+            data = data["items"]
+
+        app_session_id = arguments.get("session_id")
+        identity = self.sessions.get(app_session_id) if isinstance(app_session_id, str) else None
+        if identity is None:
+            return VerificationResult(
+                "unknown", verifier_id, {},
+                "The authorized desktop session is no longer available.",
+            )
+        if owner_session_id is None or identity.owner_session_id != owner_session_id:
+            return VerificationResult(
+                "unknown", verifier_id, {"authorized_session_id": app_session_id},
+                "The desktop session does not belong to the conversation requesting verification.",
+            )
+        if not self._identity_is_current(identity):
+            return VerificationResult(
+                "unknown", verifier_id, {"pid": identity.pid},
+                "The authorized process identity is no longer current.",
+            )
+        if self.uia is None:
+            return VerificationResult(
+                "unknown", verifier_id, {"pid": identity.pid},
+                "UI Automation is unavailable; no independent semantic read-back is possible.",
+            )
+
+        def failed(reason: str, evidence: dict | None = None):
+            return VerificationResult("failed", verifier_id, evidence or {}, reason)
+
+        def unknown(reason: str, evidence: dict | None = None):
+            return VerificationResult("unknown", verifier_id, evidence or {}, reason)
+
+        def digest(value: Any) -> str:
+            raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+        def close_number(left: Any, right: Any) -> bool:
+            try:
+                a, b = float(left), float(right)
+            except (TypeError, ValueError):
+                return False
+            return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= max(1e-7, abs(b) * 1e-7)
+
+        # Observations receive a second UIA tree traversal without replacing the
+        # current observation generation or invalidating the references it issued.
+        if action_id == "inspect_elements":
+            observation = self.observations.get(app_session_id, (0, None))[1]
+            if observation is None:
+                return unknown("The original desktop observation is no longer retained.")
+            if (
+                data.get("observation_id") != observation.observation_id
+                or data.get("generation") != observation.generation
+                or data.get("session_id") != app_session_id
+            ):
+                return failed(
+                    "The returned desktop observation does not match the manager's recorded observation.",
+                    {"generation": observation.generation},
+                )
+            if data.get("backend") != "uia" or observation.backend != "uia":
+                return unknown(
+                    "Independent semantic verification is only supported for UIA observations.",
+                    {"backend": data.get("backend")},
+                )
+            selected = observation.windows[0] if observation.windows else None
+            if not isinstance(selected, dict):
+                return unknown("The original observation did not identify a target window.")
+            hwnd = selected.get("hwnd")
+            if type(hwnd) is not int or hwnd <= 0:
+                return failed("The original observation contains an invalid target HWND.")
+            if identity.authorized_hwnds and hwnd not in identity.authorized_hwnds:
+                return failed("The observed HWND is outside the launch-approved window set.")
+            try:
+                if self.backend.window_process_id(hwnd) != identity.pid:
+                    return failed("The observed HWND no longer belongs to the authorized process.")
+                depth = arguments.get("depth", 3)
+                limit = arguments.get("limit", 250)
+                fresh = self.uia.elements(hwnd, depth=depth, limit=limit)
+            except Exception as exc:
+                return unknown(f"Fresh UIA tree inspection failed: {str(exc)[:400]}", {"hwnd": hwnd})
+            fresh = [
+                item for item in fresh
+                if isinstance(item, dict) and item.get("runtime_id")
+            ]
+            observed = [
+                item for item in observation.elements
+                if isinstance(item, dict) and item.get("runtime_id")
+            ]
+            fields = (
+                "runtime_id", "process_id", "automation_id", "class_name",
+                "control_type", "name", "rectangle", "enabled", "offscreen", "patterns",
+            )
+            def signature(items):
+                return [
+                    {field: item.get(field) for field in fields}
+                    for item in items
+                ]
+            returned_elements = data.get("elements")
+            if not isinstance(returned_elements, list):
+                return failed("The desktop tool result did not retain its observed element list.")
+            returned_signature = signature(returned_elements)
+            before_signature = signature(observed)
+            fresh_signature = signature(fresh)
+            if returned_signature != before_signature:
+                return failed(
+                    "The desktop tool result differs from the manager's recorded observation.",
+                    {
+                        "observation_id": observation.observation_id,
+                        "returned_sha256": digest(returned_signature),
+                        "recorded_sha256": digest(before_signature),
+                    },
+                )
+            if before_signature != fresh_signature:
+                return failed(
+                    "The UIA element tree changed between the original observation and independent read-back.",
+                    {
+                        "hwnd": hwnd,
+                        "generation": observation.generation,
+                        "original_element_count": len(observed),
+                        "fresh_element_count": len(fresh),
+                        "original_sha256": digest(before_signature),
+                        "fresh_sha256": digest(fresh_signature),
+                    },
+                )
+            return VerificationResult(
+                "verified", verifier_id,
+                {
+                    "hwnd": hwnd,
+                    "pid": identity.pid,
+                    "generation": observation.generation,
+                    "observation_id": observation.observation_id,
+                    "element_count": len(fresh),
+                    "tree_sha256": digest(fresh_signature),
+                    "comparison": "fresh_uia_tree_readback",
+                },
+            )
+
+        reference_id = arguments.get("reference_id")
+        reference = self.references.get(reference_id) if isinstance(reference_id, str) else None
+        if reference is None or reference.session_id != app_session_id:
+            return unknown("The original UIA element reference is unavailable or belongs to another session.")
+        try:
+            self.validate_reference(reference)
+        except (KeyError, ValueError, RuntimeError, PermissionError) as exc:
+            return unknown(f"The UIA element reference is no longer safe to inspect: {str(exc)[:300]}")
+
+        if self.backend.window_process_id(reference.hwnd) != identity.pid:
+            return failed("The target HWND no longer belongs to the authorized process.")
+        if not callable(getattr(self.uia, "_find", None)):
+            return unknown("The active UIA provider does not expose fresh element resolution.")
+
+        canonical = {
+            "toggle_element": "toggle",
+            "select_element": "select_item",
+            "expand_element": "expand",
+            "collapse_element": "collapse",
+            "scroll_element": "scroll",
+        }.get(action_id, action_id)
+        read_operations = {"read_text", "get_range_value", "read_grid"}
+        mutation_operations = {
+            "set_value", "set_range_value", "toggle", "select_item",
+            "expand", "collapse", "scroll", "scroll_into_view",
+        }
+        if canonical not in read_operations | mutation_operations:
+            return unknown(
+                "This desktop action does not yet have an independent postcondition contract.",
+                {"action": action_id, "hwnd": reference.hwnd},
+            )
+        if canonical in read_operations and not callable(getattr(self.uia, "action", None)):
+            return unknown("The active UIA provider does not expose independent read-only pattern queries.")
+
+        try:
+            if canonical in read_operations:
+                fresh = self.uia.action(
+                    reference.hwnd, reference.runtime_id, canonical,
+                    expected_pid=identity.pid, options={},
+                )
+                if not isinstance(fresh, dict) or fresh.get("status") != "completed":
+                    return unknown(
+                        "The target could not be independently read through UI Automation.",
+                        {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
+                    )
+                if canonical == "read_text":
+                    expected = data.get("value")
+                    observed = fresh.get("value")
+                    if not isinstance(expected, str) or not isinstance(observed, str):
+                        return unknown("The original or fresh text observation was unavailable.")
+                    if expected != observed:
+                        return failed(
+                            "The target text changed between the action and independent read-back.",
+                            {
+                                "hwnd": reference.hwnd,
+                                "content_sha256": digest(observed),
+                                "reported_sha256": digest(expected),
+                                "observed_length": len(observed),
+                            },
+                        )
+                    return VerificationResult(
+                        "verified", verifier_id,
+                        {
+                            "hwnd": reference.hwnd,
+                            "runtime_id": reference.runtime_id,
+                            "content_sha256": digest(observed),
+                            "text_length": len(observed),
+                            "comparison": "fresh_uia_textpattern_readback",
+                        },
+                    )
+                if canonical == "get_range_value":
+                    for key in ("value", "minimum", "maximum"):
+                        if not close_number(fresh.get(key), data.get(key)):
+                            return failed(
+                                f"The range control's {key} changed between the action and independent read-back.",
+                                {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "field": key},
+                            )
+                    return VerificationResult(
+                        "verified", verifier_id,
+                        {
+                            "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                            "value": float(fresh["value"]),
+                            "minimum": float(fresh["minimum"]),
+                            "maximum": float(fresh["maximum"]),
+                            "comparison": "fresh_uia_rangevalue_readback",
+                        },
+                    )
+                expected_rows = data.get("rows")
+                if (
+                    fresh.get("rows") != expected_rows
+                    or fresh.get("row_count") != data.get("row_count")
+                    or fresh.get("column_count") != data.get("column_count")
+                ):
+                    return failed(
+                        "The grid contents or dimensions changed between the action and independent read-back.",
+                        {
+                            "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                            "reported_grid_sha256": digest(expected_rows),
+                            "fresh_grid_sha256": digest(fresh.get("rows")),
+                        },
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {
+                        "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                        "rows": fresh.get("row_count"),
+                        "columns": fresh.get("column_count"),
+                        "grid_sha256": digest(fresh.get("rows")),
+                        "comparison": "fresh_uia_grid_readback",
+                    },
+                )
+
+            item = self.uia._find(reference.hwnd, reference.runtime_id)
+            if item is None:
+                return failed("The UIA element no longer exists during independent postcondition inspection.")
+            element_pid = int(getattr(item.element_info, "process_id", 0) or 0)
+            if element_pid != identity.pid:
+                return failed("The independently resolved UIA element belongs to a different process.")
+
+            if canonical == "set_value":
+                expected = arguments.get("value")
+                if not isinstance(expected, str):
+                    return unknown("The requested UIA value was unavailable.")
+                observed = str(item.iface_value.CurrentValue)
+                if observed != expected:
+                    return failed(
+                        "The UIA ValuePattern does not contain the requested value after the action.",
+                        {
+                            "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                            "expected_sha256": digest(expected), "observed_sha256": digest(observed),
+                            "observed_length": len(observed),
+                        },
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {
+                        "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                        "value_sha256": digest(observed), "value_length": len(observed),
+                        "comparison": "fresh_uia_valuepattern_readback",
+                    },
+                )
+
+            if canonical == "set_range_value":
+                expected = arguments.get("value")
+                if isinstance(expected, bool) or not isinstance(expected, (int, float)) or not math.isfinite(float(expected)):
+                    return unknown("The requested UIA range value was invalid or unavailable.")
+                pattern = item.iface_range_value
+                observed = float(pattern.CurrentValue)
+                if not close_number(observed, expected):
+                    return failed(
+                        "The UIA RangeValuePattern does not contain the requested value after the action.",
+                        {
+                            "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                            "expected_value": float(expected), "observed_value": observed,
+                        },
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {
+                        "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                        "value": observed,
+                        "minimum": float(pattern.CurrentMinimum),
+                        "maximum": float(pattern.CurrentMaximum),
+                        "comparison": "fresh_uia_rangevalue_readback",
+                    },
+                )
+
+            if canonical == "toggle":
+                before_value = data.get("before_value")
+                if type(before_value) is not int:
+                    return unknown("The toggle action did not retain its pre-action state.")
+                observed = int(item.iface_toggle.CurrentToggleState)
+                if observed != int(data.get("value", -1)) or observed == before_value:
+                    return failed(
+                        "The UIA TogglePattern state does not independently confirm the requested transition.",
+                        {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "before": before_value, "observed": observed},
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {
+                        "hwnd": reference.hwnd, "runtime_id": reference.runtime_id,
+                        "before": before_value, "after": observed,
+                        "comparison": "fresh_uia_togglepattern_readback",
+                    },
+                )
+
+            if canonical == "select_item":
+                observed = bool(item.iface_selection_item.CurrentIsSelected)
+                if not observed:
+                    return failed("The UIA SelectionItemPattern does not report the item as selected.")
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "selected": True, "comparison": "fresh_uia_selectionitem_readback"},
+                )
+
+            if canonical in {"expand", "collapse"}:
+                expected_state = 1 if canonical == "expand" else 0
+                observed = int(item.iface_expand_collapse.CurrentExpandCollapseState)
+                if observed != expected_state:
+                    return failed(
+                        f"The UIA ExpandCollapsePattern did not reach the {canonical} state.",
+                        {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "expected_state": expected_state, "observed_state": observed},
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "state": observed, "comparison": "fresh_uia_expandcollapse_readback"},
+                )
+
+            if canonical == "scroll":
+                before_position = data.get("scroll_before")
+                after_position = data.get("scroll_after")
+                if not isinstance(before_position, dict) or not isinstance(after_position, dict):
+                    return unknown("The scroll action did not retain its before/after position evidence.")
+                pattern = item.iface_scroll
+                observed = {
+                    "horizontal": float(pattern.CurrentHorizontalScrollPercent),
+                    "vertical": float(pattern.CurrentVerticalScrollPercent),
+                }
+                if (
+                    not close_number(observed["horizontal"], after_position.get("horizontal"))
+                    or not close_number(observed["vertical"], after_position.get("vertical"))
+                    or before_position == after_position
+                ):
+                    return failed(
+                        "The fresh UIA ScrollPattern position does not confirm the recorded scroll transition.",
+                        {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "observed_position": observed},
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "position": observed, "comparison": "fresh_uia_scrollpattern_readback"},
+                )
+
+            after = self.uia._info(item, reference.hwnd)
+            if not isinstance(after, dict) or after.get("offscreen") is not False:
+                return failed(
+                    "The independently observed UIA target is still offscreen after ScrollIntoView.",
+                    {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
+                )
+            return VerificationResult(
+                "verified", verifier_id,
+                {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id, "offscreen": False, "comparison": "fresh_uia_scrollitem_readback"},
+            )
+        except Exception as exc:
+            return unknown(
+                f"Independent UIA postcondition inspection failed: {type(exc).__name__}: {str(exc)[:350]}",
+                {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
+            )
 
     def inspect_visual_target(
         self,

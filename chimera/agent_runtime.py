@@ -2167,6 +2167,9 @@ class AgentRuntime:
         action_id: str | None = None,
     ):
         """Independently inspect an action's postcondition without changing execution status."""
+        if tool_id.startswith("computer."):
+            connector = self.computer
+            action_id = tool_id.removeprefix("computer.")
         output_dir = (
             self._artifact_output_dir(workspace, session_id)
             if workspace is not None and workspace.is_dir()

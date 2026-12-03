@@ -76,6 +76,40 @@ class ActionVerifier:
                 artifact_output,
             )
 
+        if tool_id.startswith("computer.") and connector is not None:
+            verifier_id = f"computer.{action_id or 'unknown'}.postcondition"
+            verifier = getattr(connector, "verify_action", None) if connector is not None else None
+            if not callable(verifier) or not action_id:
+                return VerificationResult(
+                    "unknown", verifier_id, {"tool": tool_id},
+                    "No independent desktop postcondition contract is registered for this action.",
+                )
+            try:
+                outcome = verifier(
+                    action_id, arguments, execution, owner_session_id=session_id
+                )
+                if isinstance(outcome, VerificationResult):
+                    return outcome
+                if isinstance(outcome, dict):
+                    status = str(outcome.get("status", "unknown"))
+                    if status not in {"verified", "failed", "unknown"}:
+                        status = "unknown"
+                    return VerificationResult(
+                        status,
+                        str(outcome.get("verifier_id", verifier_id)),
+                        outcome.get("evidence") if isinstance(outcome.get("evidence"), dict) else {},
+                        outcome.get("reason"),
+                    )
+                return VerificationResult(
+                    "unknown", "computer.invalid_contract_result", {"tool": tool_id},
+                    "The desktop verifier returned an unsupported result.",
+                )
+            except Exception as exc:
+                return VerificationResult(
+                    "unknown", f"{verifier_id}.error", {},
+                    f"Independent desktop inspection failed: {str(exc)[:500]}",
+                )
+
         if tool_id.startswith("application.") and connector is not None:
             verifier = getattr(connector, "verify_action", None)
             if not callable(verifier) or not action_id:
