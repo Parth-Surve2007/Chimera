@@ -743,6 +743,8 @@ class ComputerSessionManager:
         # One-use, in-memory baselines for independently verifying scoped UIA text entry.
         # Raw text never leaves this process-local receipt store.
         self._visual_text_receipts: dict[str, dict[str, Any]] = {}
+        # CUA click receipts bind a verified transition to one exact delivered click.
+        self._cua_click_receipts: dict[str, dict[str, Any]] = {}
         self.profile_store = ProfileStore(profile_store_path or application_profile_path())
         self.profile_store_error = None
         try:
@@ -941,20 +943,86 @@ class ComputerSessionManager:
         except Exception:
             return False
 
+    @staticmethod
+    def _cua_click_request_digest(
+        app_session_id: str, window_id: int, snapshot_ref: str,
+        element_token: str | None, x: float | None, y: float | None,
+        foreground: bool, button: str, count: int, expected_state: dict,
+    ) -> str:
+        import hashlib
+        payload = {
+            "session_id": app_session_id,
+            "window_id": window_id,
+            "snapshot_ref": snapshot_ref,
+            "element_token": element_token,
+            "x": x,
+            "y": y,
+            "foreground": bool(foreground),
+            "button": button,
+            "count": count,
+            "expected_state": expected_state,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
     def cua_click(
         self, app_session_id: str, owner_session_id: str, window_id: int,
         snapshot_ref: str, *, element_token: str | None = None,
         x: float | None = None, y: float | None = None,
         foreground: bool = False, button: str = "left", count: int = 1,
+        expected_state: dict | None = None,
     ) -> dict:
         try:
             identity = self._cua_authorized_identity(app_session_id, owner_session_id)
             self._validate_cua_window_identity(identity, window_id)
-            return self.cua.click(
+            normalized_expected_state = (
+                CuaDriverBackend.validate_expected_state(expected_state)
+                if expected_state is not None else None
+            )
+            result = self.cua.click(
                 owner_session_id, identity.pid, window_id, snapshot_ref,
                 element_token=element_token, x=x, y=y, foreground=foreground,
-                button=button, count=count,
+                button=button, count=count, expected_state=normalized_expected_state,
             )
+            baseline_satisfied = result.pop("_expected_state_precondition_satisfied", None)
+            source_snapshot_id = result.pop("_source_snapshot_id", None)
+            if result.get("status") == "completed" and normalized_expected_state is not None:
+                now = time.monotonic()
+                for stale_id, stale in list(self._cua_click_receipts.items()):
+                    if stale.get("expires_at", 0) <= now:
+                        self._cua_click_receipts.pop(stale_id, None)
+                while len(self._cua_click_receipts) >= 64:
+                    oldest_id = min(
+                        self._cua_click_receipts,
+                        key=lambda key: self._cua_click_receipts[key].get("created_at", 0),
+                    )
+                    self._cua_click_receipts.pop(oldest_id, None)
+                receipt_id = uuid.uuid4().hex
+                self._cua_click_receipts[receipt_id] = {
+                    "session_id": app_session_id,
+                    "owner_session_id": owner_session_id,
+                    "pid": identity.pid,
+                    "window_id": window_id,
+                    "snapshot_ref": snapshot_ref,
+                    "source_snapshot_id": source_snapshot_id,
+                    "expected_state": normalized_expected_state,
+                    "precondition_satisfied": baseline_satisfied,
+                    "request_sha256": self._cua_click_request_digest(
+                        app_session_id, window_id, snapshot_ref, element_token,
+                        x, y, foreground, button, count, normalized_expected_state,
+                    ),
+                    "created_at": now,
+                    "expires_at": now + 30.0,
+                }
+                result.update({
+                    "verification_receipt": receipt_id,
+                    "verification": "pending_fresh_cua_accessibility_readback",
+                    "verified": False,
+                })
+            return result
         except Exception as exc:
             return {"status": "blocked", "verified": False,
                     "reason": f"{type(exc).__name__}: {exc}"}
@@ -1331,6 +1399,12 @@ class ComputerSessionManager:
 
         def unknown(reason: str, evidence: dict | None = None):
             return VerificationResult("unknown", verifier_id, evidence or {}, reason)
+
+        if action_id in {"cua_click", "cua_click_foreground"}:
+            return self._verify_cua_click_expected_state(
+                arguments, data, identity, owner_session_id, verifier_id,
+                foreground=action_id == "cua_click_foreground",
+            )
 
         if action_id == "screenshot":
             import io
@@ -1904,6 +1978,143 @@ class ComputerSessionManager:
                 {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
             )
 
+
+    def _verify_cua_click_expected_state(
+        self,
+        arguments: dict,
+        data: dict,
+        identity: ApplicationIdentity,
+        owner_session_id: str,
+        verifier_id: str,
+        *,
+        foreground: bool,
+    ):
+        """Re-open the exact authorized CUA window and verify a requested state transition."""
+        import hashlib
+        from .action_verification import VerificationResult
+
+        def unknown(reason: str, evidence: dict | None = None):
+            return VerificationResult("unknown", verifier_id, evidence or {}, reason)
+
+        def failed(reason: str, evidence: dict | None = None):
+            return VerificationResult("failed", verifier_id, evidence or {}, reason)
+
+        receipt_id = data.get("verification_receipt")
+        expected_state = arguments.get("expected_state")
+        if not isinstance(receipt_id, str) or not receipt_id:
+            return unknown(
+                "No one-use expected-state receipt was retained; CUA click delivery alone is not verified."
+            )
+        receipt = self._cua_click_receipts.pop(receipt_id, None)
+        if not isinstance(receipt, dict):
+            return unknown("The one-use CUA click verification receipt is unavailable or already consumed.")
+
+        expires_at = receipt.get("expires_at")
+        if (
+            isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
+            or expires_at <= time.monotonic()
+        ):
+            return unknown("The one-use CUA click verification receipt expired before read-back.")
+
+        try:
+            normalized_expected = CuaDriverBackend.validate_expected_state(expected_state)
+        except (TypeError, ValueError) as exc:
+            return unknown(f"The recorded CUA expected-state assertion is invalid: {str(exc)[:240]}")
+
+        app_session_id = arguments.get("session_id")
+        window_id = arguments.get("window_id")
+        snapshot_ref = arguments.get("snapshot_ref")
+        element_token = arguments.get("element_token")
+        x = arguments.get("x")
+        y = arguments.get("y")
+        button = arguments.get("button", "left")
+        count = arguments.get("count", 1)
+        if (
+            app_session_id != receipt.get("session_id")
+            or owner_session_id != receipt.get("owner_session_id")
+            or identity.pid != receipt.get("pid")
+            or window_id != receipt.get("window_id")
+            or snapshot_ref != receipt.get("snapshot_ref")
+            or normalized_expected != receipt.get("expected_state")
+            or receipt.get("request_sha256") != self._cua_click_request_digest(
+                app_session_id, window_id, snapshot_ref, element_token, x, y,
+                foreground, button, count, normalized_expected,
+            )
+        ):
+            return unknown("The CUA verification receipt does not match this exact approved click request.")
+
+        if not isinstance(receipt.get("source_snapshot_id"), str) or not receipt["source_snapshot_id"]:
+            return unknown("The click receipt did not retain the source snapshot identity.")
+        precondition_satisfied = receipt.get("precondition_satisfied")
+        if type(precondition_satisfied) is not bool:
+            return unknown("The pre-action CUA snapshot could not establish whether the expected state already held.")
+
+        try:
+            self._validate_cua_window_identity(identity, window_id)
+            fresh = self.cua.inspect_window(
+                owner_session_id, identity.pid, window_id, include_screenshot=False,
+            )
+        except Exception as exc:
+            return unknown(
+                f"Fresh CUA accessibility inspection failed: {type(exc).__name__}: {str(exc)[:300]}",
+                {"pid": identity.pid, "window_id": window_id},
+            )
+        if not isinstance(fresh, dict) or fresh.get("status") != "completed":
+            return unknown(
+                "The exact authorized CUA window did not return a complete fresh accessibility snapshot.",
+                {"pid": identity.pid, "window_id": window_id},
+            )
+        if fresh.get("pid") != identity.pid or fresh.get("window_id") != window_id:
+            return unknown(
+                "The fresh CUA observation does not identify the exact authorized process and window.",
+                {"pid": identity.pid, "window_id": window_id},
+            )
+        fresh_snapshot_id = fresh.get("snapshot_id")
+        if (
+            not isinstance(fresh_snapshot_id, str) or not fresh_snapshot_id
+            or fresh_snapshot_id == receipt["source_snapshot_id"]
+        ):
+            return unknown("CUA did not provide a distinct fresh post-click snapshot.")
+
+        after_satisfied, details = CuaDriverBackend.evaluate_expected_state(
+            fresh, normalized_expected,
+        )
+        evidence = {
+            "pid": identity.pid,
+            "window_id": window_id,
+            "source_snapshot_sha256": hashlib.sha256(
+                receipt["source_snapshot_id"].encode("utf-8")
+            ).hexdigest(),
+            "post_snapshot_sha256": hashlib.sha256(fresh_snapshot_id.encode("utf-8")).hexdigest(),
+            "expected_state_sha256": hashlib.sha256(json.dumps(
+                normalized_expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")).hexdigest(),
+            "precondition_satisfied": precondition_satisfied,
+            "postcondition_satisfied": after_satisfied,
+            "match_count": details.get("match_count"),
+            "comparison": "fresh_cua_accessibility_tree_expected_state_transition",
+        }
+        if details.get("reason"):
+            evidence["inspection_note"] = details["reason"][:240]
+        if precondition_satisfied is True:
+            return failed(
+                "The expected UI state already held before the click, so this action cannot be credited with producing the transition.",
+                evidence,
+            )
+        if after_satisfied is None:
+            return unknown(
+                "The fresh CUA accessibility snapshot could not evaluate the exact expected state.",
+                evidence,
+            )
+        if after_satisfied is False:
+            return failed(
+                "The fresh CUA accessibility snapshot does not show the explicitly requested post-click state.",
+                evidence,
+            )
+        return VerificationResult(
+            "verified", verifier_id, evidence,
+            "A fresh complete CUA accessibility snapshot confirms the requested state transition.",
+        )
 
     def _verify_visual_text_entry(
         self,

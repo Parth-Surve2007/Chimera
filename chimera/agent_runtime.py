@@ -1069,8 +1069,8 @@ class AgentRuntime:
             "computer.cua_list_windows": {"session_id": str},
             "computer.cua_inspect_window": {"session_id": str, "window_id": int},
             "computer.cua_capture_window": {"session_id": str, "window_id": int, "question": str},
-            "computer.cua_click": {"session_id": str, "window_id": int, "snapshot_ref": str, "element_token": str, "x": (int, float), "y": (int, float), "button": str, "count": int},
-            "computer.cua_click_foreground": {"session_id": str, "window_id": int, "snapshot_ref": str, "element_token": str, "x": (int, float), "y": (int, float), "button": str, "count": int},
+            "computer.cua_click": {"session_id": str, "window_id": int, "snapshot_ref": str, "element_token": str, "x": (int, float), "y": (int, float), "button": str, "count": int, "expected_state": dict},
+            "computer.cua_click_foreground": {"session_id": str, "window_id": int, "snapshot_ref": str, "element_token": str, "x": (int, float), "y": (int, float), "button": str, "count": int, "expected_state": dict},
             "computer.cua_draw_path": {"session_id": str, "window_id": int, "snapshot_ref": str, "canvas_element_token": str, "strokes": list, "duration_ms": int, "steps": int},
             "computer.cua_draw_path_foreground": {"session_id": str, "window_id": int, "snapshot_ref": str, "canvas_element_token": str, "strokes": list, "duration_ms": int, "steps": int},
             "computer.inspect_window": {"session_id": str},
@@ -1149,6 +1149,12 @@ class AgentRuntime:
             if missing:
                 raise ValueError(f"missing required arguments for {operation}: {sorted(missing)}")
         if operation in {"computer.cua_click", "computer.cua_click_foreground"}:
+            if "expected_state" in arguments:
+                from .cua_backend import CuaDriverBackend
+                try:
+                    CuaDriverBackend.validate_expected_state(arguments["expected_state"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid expected_state: {exc}") from exc
             has_token = "element_token" in arguments
             has_x, has_y = "x" in arguments, "y" in arguments
             if has_token == (has_x or has_y):
@@ -3493,6 +3499,7 @@ class AgentRuntime:
                     foreground=operation == "computer.cua_click_foreground",
                     button=args.get("button", "left"),
                     count=args.get("count", 1),
+                    expected_state=args.get("expected_state"),
                 )
             elif operation in {"computer.cua_draw_path", "computer.cua_draw_path_foreground"}:
                 result_data = self.computer.cua_draw_path(

@@ -111,7 +111,7 @@ class FakeDriver:
     def __init__(
         self, *, refuse_background=False, refuse_background_draw=False,
         unverifiable_background_draw=False, partial_background_draw=False,
-        fail_background_drag_number=None,
+        fail_background_drag_number=None, click_state_transition=False,
     ):
         self.refuse_background = refuse_background
         self.refuse_background_draw = refuse_background_draw
@@ -124,6 +124,8 @@ class FakeDriver:
         self.shutdown_called = False
         self.snapshot_number = 0
         self.after_draw = 0
+        self.click_state_transition = click_state_transition
+        self.click_selected = False
 
     async def list_apps(self, _request):
         return SimpleNamespace(apps=[
@@ -163,6 +165,25 @@ class FakeDriver:
             min=None,
             max=None,
         )
+        elements = [element]
+        if self.click_state_transition:
+            elements.append(SimpleNamespace(
+                element_index=2,
+                element_token=f"s{number:08x}:2",
+                role="button",
+                depth=1,
+                label="Save",
+                value=None,
+                value_description=None,
+                enabled=True,
+                selected=self.click_selected,
+                in_web_content=False,
+                actions=["click"],
+                parent_index=0,
+                frame=SimpleNamespace(x=220.0, y=120.0, w=20.0, h=20.0),
+                min=None,
+                max=None,
+            ))
         screenshot = _png_bytes(self.after_draw) if request.values["include_screenshot"] else None
         images = []
         if screenshot is not None:
@@ -177,10 +198,10 @@ class FakeDriver:
             app_name="Paint",
             window_title="Untitled - Paint",
             tree_markdown="Window\n  Canvas: Drawing Canvas",
-            elements=[element],
-            element_count=1,
-            total_element_count=1,
-            returned_element_count=1,
+            elements=elements,
+            element_count=len(elements),
+            total_element_count=len(elements),
+            returned_element_count=len(elements),
             filtered_element_count=0,
             elements_complete=True,
             degraded=False,
@@ -206,6 +227,8 @@ class FakeDriver:
         self.click_inputs.append(request.values)
         if request.values["delivery_mode"] is DeliveryMode.BACKGROUND and self.refuse_background:
             raise FakeToolRefusal()
+        if self.click_state_transition:
+            self.click_selected = True
         return SimpleNamespace(
             effect=Effect.CONFIRMED,
             route=Route.ACCESSIBILITY,
@@ -300,10 +323,110 @@ def test_cua_snapshot_is_bound_to_exact_conversation_process_window_and_token():
             "conversation-a", 4321, 77, snapshot_ref,
             element_token=element_token,
         )
-        assert result["status"] == "action_returned"
+        assert result["status"] == "completed"
         assert result["verified"] is False
         assert result["snapshot_invalidated"] is True
         assert driver.click_inputs[0]["delivery_mode"] is DeliveryMode.BACKGROUND
+    finally:
+        backend.close()
+
+
+
+def test_cua_click_records_expected_state_transition_from_fresh_accessibility_snapshots():
+    driver = FakeDriver(click_state_transition=True)
+    backend = _backend(driver)
+    expected = {
+        "kind": "element_property",
+        "role": "button",
+        "label": "Save",
+        "property": "selected",
+        "value": True,
+    }
+    try:
+        before = backend.inspect_window("conversation-a", 4321, 77)
+        save_token = before["elements"][1]["element_token"]
+        clicked = backend.click(
+            "conversation-a", 4321, 77, before["snapshot_ref"],
+            element_token=save_token, expected_state=expected,
+        )
+        assert clicked["status"] == "completed"
+        assert clicked["verified"] is False
+        assert clicked["_expected_state_precondition_satisfied"] is False
+        assert clicked["_source_snapshot_id"] == before["snapshot_id"]
+
+        after = backend.inspect_window("conversation-a", 4321, 77)
+        satisfied, details = CuaDriverBackend.evaluate_expected_state(after, expected)
+        assert satisfied is True
+        assert details["match_count"] == 1
+        assert after["snapshot_id"] != before["snapshot_id"]
+    finally:
+        backend.close()
+
+
+def test_cua_expected_state_requires_complete_unambiguous_exact_accessibility_assertion():
+    valid = {
+        "kind": "element_property",
+        "role": "button",
+        "label": "Save",
+        "property": "selected",
+        "value": True,
+    }
+    assert CuaDriverBackend.validate_expected_state(valid) == valid
+
+    invalid = [
+        {**valid, "property": "value"},
+        {**valid, "value": 1},
+        {**valid, "extra": "ignored"},
+        {"kind": "element_present", "role": "button", "label": " "},
+        {"kind": "element_absent", "role": "button", "label": "Save", "value": False},
+    ]
+    for assertion in invalid:
+        with pytest.raises(ValueError):
+            CuaDriverBackend.validate_expected_state(assertion)
+
+    incomplete = {
+        "status": "completed",
+        "degraded": False,
+        "truncated": False,
+        "elements_complete": False,
+        "element_count": 1,
+        "total_element_count": 1,
+        "elements": [{"role": "button", "label": "Save", "selected": True}],
+    }
+    satisfied, details = CuaDriverBackend.evaluate_expected_state(incomplete, valid)
+    assert satisfied is None
+    assert "incomplete" in details["reason"]
+
+    ambiguous = {
+        **incomplete,
+        "elements_complete": True,
+        "elements": [
+            {"role": "button", "label": "Save", "selected": True},
+            {"role": "button", "label": "Save", "selected": True},
+        ],
+        "element_count": 2,
+        "total_element_count": 2,
+    }
+    satisfied, details = CuaDriverBackend.evaluate_expected_state(ambiguous, valid)
+    assert satisfied is None
+    assert "exactly one" in details["reason"]
+
+
+def test_cua_click_rejects_invalid_expected_state_before_input_delivery():
+    driver = FakeDriver(click_state_transition=True)
+    backend = _backend(driver)
+    try:
+        before = backend.inspect_window("conversation-a", 4321, 77)
+        rejected = backend.click(
+            "conversation-a", 4321, 77, before["snapshot_ref"],
+            element_token=before["elements"][1]["element_token"],
+            expected_state={
+                "kind": "element_property", "role": "button", "label": "Save",
+                "property": "value", "value": True,
+            },
+        )
+        assert rejected["status"] == "blocked"
+        assert driver.click_inputs == []
     finally:
         backend.close()
 
@@ -344,7 +467,7 @@ def test_cua_background_refusal_never_auto_escalates_and_requires_fresh_approved
             "conversation-a", 4321, 77, fresh["snapshot_ref"],
             element_token=fresh_token, foreground=True,
         )
-        assert foreground["status"] == "action_returned"
+        assert foreground["status"] == "completed"
         assert foreground["foreground_escalation_used"] is True
         assert len(driver.click_inputs) == 2
         assert driver.click_inputs[1]["delivery_mode"] is DeliveryMode.FOREGROUND
@@ -371,7 +494,8 @@ def test_cua_coordinates_require_valid_screenshot_and_remain_window_local():
             "conversation-a", 4321, 77, captured["snapshot_ref"],
             x=30, y=30,
         )
-        assert accepted["status"] == "action_returned"
+        assert accepted["status"] == "completed"
+        assert accepted["verified"] is False
         position = driver.click_inputs[0]["position"]
         assert position["kind"] == "coordinates"
         assert position["x"] == 30
@@ -730,6 +854,23 @@ def test_agent_runtime_validates_cua_click_forms_before_permission_prompt():
         "computer.cua_click", valid_pixels,
     ) is None
 
+    valid_expected = {
+        **valid_token,
+        "expected_state": {
+            "kind": "element_property", "role": "button", "label": "Save",
+            "property": "selected", "value": True,
+        },
+    }
+    assert AgentRuntime._validate_arguments("computer.cua_click", valid_expected) is None
+    for expected_state in [
+        {"kind": "element_property", "role": "button", "label": "Save", "property": "value", "value": True},
+        {"kind": "element_present", "role": "button", "label": "Save", "unknown": True},
+    ]:
+        with pytest.raises(ValueError, match="expected_state"):
+            AgentRuntime._validate_arguments(
+                "computer.cua_click", {**valid_token, "expected_state": expected_state},
+            )
+
     invalid = [
         {key: value for key, value in valid_token.items() if key != "element_token"},
         {**valid_token, "x": 1, "y": 2},
@@ -914,6 +1055,218 @@ def test_manager_restricts_cua_windows_to_launch_approved_hwnd_set():
     assert rejected_draw["status"] == "blocked"
     assert manager.cua.click_calls == []
     assert manager.cua.draw_calls == []
+
+
+
+def _seed_expected_state_cua_manager(*, precondition_satisfied=False, fresh_snapshot=None):
+    from types import SimpleNamespace
+    from chimera.computer_runtime import ComputerSessionManager
+
+    class FakeWindowsBackend:
+        def window_process_id(self, hwnd):
+            return 4321 if hwnd == 77 else None
+
+    class FakeCua:
+        def __init__(self):
+            self.inspect_calls = []
+
+        def click(self, *args, **kwargs):
+            return {
+                "status": "completed",
+                "verified": False,
+                "_expected_state_precondition_satisfied": precondition_satisfied,
+                "_source_snapshot_id": "source-snapshot",
+            }
+
+        def inspect_window(self, owner, pid, window_id, *, include_screenshot=False):
+            self.inspect_calls.append((owner, pid, window_id, include_screenshot))
+            return fresh_snapshot
+
+    manager = ComputerSessionManager.__new__(ComputerSessionManager)
+    manager.backend = FakeWindowsBackend()
+    manager.cua = FakeCua()
+    manager._cua_click_receipts = {}
+    identity = SimpleNamespace(
+        pid=4321,
+        executable="C:/Windows/mspaint.exe",
+        owner_session_id="conversation-a",
+        session_id="app-session",
+        authorized_hwnds=(77,),
+    )
+    manager.sessions = {"app-session": identity}
+    manager._identity_is_current = lambda _identity: True
+    manager._cua_authorized_identity = lambda _app, _owner: identity
+    manager.fresh_test_snapshot = fresh_snapshot
+    return manager
+
+
+def _expected_save_snapshot(*, selected=True, status="completed", complete=True):
+    return {
+        "status": status,
+        "pid": 4321,
+        "window_id": 77,
+        "snapshot_id": "post-click-snapshot",
+        "degraded": False,
+        "truncated": False,
+        "elements_complete": complete,
+        "element_count": 1,
+        "total_element_count": 1,
+        "elements": [{
+            "role": "button",
+            "label": "Save",
+            "enabled": True,
+            "selected": selected,
+        }],
+    }
+
+
+def test_cua_click_verifier_requires_fresh_transition_and_consumes_receipt():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {
+        "kind": "element_property", "role": "button", "label": "Save",
+        "property": "selected", "value": True,
+    }
+    manager = _seed_expected_state_cua_manager(fresh_snapshot=_expected_save_snapshot())
+    arguments = {
+        "session_id": "app-session", "window_id": 77,
+        "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        "expected_state": expected,
+    }
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token", expected_state=expected,
+    )
+    assert delivered["status"] == "completed"
+    assert delivered["verified"] is False
+    assert delivered["verification"] == "pending_fresh_cua_accessibility_readback"
+    assert "_source_snapshot_id" not in delivered
+    assert "_expected_state_precondition_satisfied" not in delivered
+
+    verifier = ActionVerifier()
+    result = verifier.verify(
+        "computer.cua_click", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "verified"
+    assert result.evidence["comparison"] == "fresh_cua_accessibility_tree_expected_state_transition"
+    assert result.evidence["precondition_satisfied"] is False
+    assert result.evidence["postcondition_satisfied"] is True
+    assert manager.cua.inspect_calls == [("conversation-a", 4321, 77, False)]
+
+    replay = verifier.verify(
+        "computer.cua_click", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert replay.status == "unknown"
+    assert "already consumed" in replay.reason
+
+
+def test_cua_click_verifier_rejects_state_that_already_held_before_click():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "button", "label": "Save"}
+    manager = _seed_expected_state_cua_manager(
+        precondition_satisfied=True,
+        fresh_snapshot=_expected_save_snapshot(),
+    )
+    arguments = {
+        "session_id": "app-session", "window_id": 77,
+        "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        "expected_state": expected,
+    }
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token", expected_state=expected,
+    )
+    result = ActionVerifier().verify(
+        "computer.cua_click", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "failed"
+    assert "already held before the click" in result.reason
+
+
+def test_cua_click_verifier_keeps_mismatched_or_incomplete_post_state_unverified():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "dialog", "label": "Export"}
+    for fresh_snapshot, expected_status in [
+        (_expected_save_snapshot(), "failed"),
+        (_expected_save_snapshot(status="degraded"), "unknown"),
+        (_expected_save_snapshot(complete=False), "unknown"),
+    ]:
+        manager = _seed_expected_state_cua_manager(fresh_snapshot=fresh_snapshot)
+        arguments = {
+            "session_id": "app-session", "window_id": 77,
+            "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+            "expected_state": expected,
+        }
+        delivered = manager.cua_click(
+            "app-session", "conversation-a", 77, "pre-click-ref",
+            element_token="save-token", expected_state=expected,
+        )
+        result = ActionVerifier().verify(
+            "computer.cua_click", arguments,
+            {"status": "completed", "data": delivered},
+            connector=manager, action_id="cua_click", session_id="conversation-a",
+        )
+        assert result.status == expected_status
+
+
+def test_cua_click_without_explicit_expected_state_remains_unknown():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "dialog", "label": "Export"}
+    manager = _seed_expected_state_cua_manager(fresh_snapshot=_expected_save_snapshot())
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token",
+    )
+    assert delivered["status"] == "completed"
+    assert "verification_receipt" not in delivered
+
+    result = ActionVerifier().verify(
+        "computer.cua_click",
+        {
+            "session_id": "app-session", "window_id": 77,
+            "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        },
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "unknown"
+    assert "expected-state receipt" in result.reason
+    assert manager.cua.inspect_calls == []
+
+
+def test_cua_click_receipt_is_bound_to_exact_expected_state_and_window():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "dialog", "label": "Export"}
+    manager = _seed_expected_state_cua_manager(fresh_snapshot=_expected_save_snapshot())
+    arguments = {
+        "session_id": "app-session", "window_id": 77,
+        "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        "expected_state": expected,
+    }
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token", expected_state=expected,
+    )
+    altered = {**arguments, "expected_state": {
+        "kind": "element_present", "role": "dialog", "label": "Different Dialog",
+    }}
+    result = ActionVerifier().verify(
+        "computer.cua_click", altered,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "unknown"
+    assert "exact approved click request" in result.reason
 
 
 def test_cua_drag_structured_background_refusal_is_parsed_from_tool_result_content():
