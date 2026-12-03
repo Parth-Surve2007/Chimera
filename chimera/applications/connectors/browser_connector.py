@@ -619,7 +619,7 @@ class BrowserConnector(BaseApplicationConnector):
 
         if not isinstance(relative_value, str) or not relative_value.strip():
             raise ValueError("download path must be non-empty workspace-relative text")
-        relative = relative_value.replace("\\\\", "/")
+        relative = relative_value.replace("\\", "/")
         drive, _tail = ntpath.splitdrive(relative_value)
         parts = relative.split("/")
         if (
@@ -704,7 +704,7 @@ class BrowserConnector(BaseApplicationConnector):
         relative_value = arguments.get("relative_path") if isinstance(arguments, dict) else None
         if not isinstance(relative_value, str) or not relative_value.strip():
             return VerificationResult("unknown", verifier_id, {}, "The requested download path was unavailable.")
-        requested_relative = relative_value.replace("\\\\", "/")
+        requested_relative = relative_value.replace("\\", "/")
         reported_relative = data.get("path")
         if reported_relative != requested_relative:
             return VerificationResult(
@@ -716,7 +716,15 @@ class BrowserConnector(BaseApplicationConnector):
         try:
             _session_id, workspace = self._session()
             target = self._existing_workspace_file(workspace, relative_value)
-            actual = target.read_bytes()
+            disk_size = target.stat().st_size
+            if disk_size > _MAX_DOWNLOAD_BYTES:
+                return VerificationResult(
+                    "failed", verifier_id,
+                    {"path": requested_relative, "observed_bytes": disk_size},
+                    "The observed download exceeds the connector's 50 MB limit.",
+                )
+            with target.open("rb") as stream:
+                actual = stream.read(_MAX_DOWNLOAD_BYTES + 1)
         except FileNotFoundError:
             return VerificationResult(
                 "failed", verifier_id, {"path": requested_relative},
@@ -734,15 +742,21 @@ class BrowserConnector(BaseApplicationConnector):
             )
 
         observed_bytes = len(actual)
-        observed_sha256 = hashlib.sha256(actual).hexdigest()
-        expected_bytes = data.get("bytes")
-        expected_sha256 = data.get("sha256")
         if observed_bytes > _MAX_DOWNLOAD_BYTES:
             return VerificationResult(
                 "failed", verifier_id,
                 {"path": requested_relative, "observed_bytes": observed_bytes},
                 "The observed download exceeds the connector's 50 MB limit.",
             )
+        if observed_bytes != disk_size:
+            return VerificationResult(
+                "unknown", verifier_id,
+                {"path": requested_relative, "observed_bytes": observed_bytes, "stat_bytes": disk_size},
+                "The download changed while independent read-back was in progress.",
+            )
+        observed_sha256 = hashlib.sha256(actual).hexdigest()
+        expected_bytes = data.get("bytes")
+        expected_sha256 = data.get("sha256")
         if type(expected_bytes) is not int or not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
             return VerificationResult(
                 "unknown", verifier_id, {"path": requested_relative},
