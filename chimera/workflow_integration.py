@@ -501,7 +501,9 @@ class AgenticWorkflowOrchestrator:
             "verification": verification_payload,
             "reinspection": {
                 "source": source,
+                "invocation_id": step.invocation_id,
                 "replay_performed": False,
+                "reinspected_at": _now(),
                 "started_event_sequence": start_event.sequence,
                 "completed_event_sequence": completed_event.sequence if completed_event else None,
             },
@@ -636,6 +638,16 @@ class AgenticWorkflowOrchestrator:
             raise ValueError("workflow step has no unresolved invocation to retire")
         if not isinstance(step.result_data, dict) or not isinstance(step.result_data.get("reinspection"), dict):
             raise ValueError("run reinspect_recovery_step before recording an operator decision")
+        reinspection = step.result_data["reinspection"]
+        if reinspection.get("invocation_id") != step.invocation_id:
+            raise ValueError("the saved reinspection belongs to a different invocation")
+        try:
+            reinspected_at = datetime.fromisoformat(str(reinspection.get("reinspected_at")))
+        except (TypeError, ValueError):
+            raise ValueError("the saved reinspection has no valid timestamp")
+        age_seconds = (datetime.now(timezone.utc) - reinspected_at.astimezone(timezone.utc)).total_seconds()
+        if not 0 <= age_seconds <= 600:
+            raise ValueError("the target inspection is older than ten minutes; re-inspect before deciding")
         if step.verification_status not in {"failed", "unknown"}:
             raise ValueError("only failed or unknown reinspection results can be referred for operator review")
 
