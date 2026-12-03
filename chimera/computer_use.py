@@ -659,7 +659,11 @@ class WindowsComputerUse:
             if not self.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
                 return {"status": "failed", "reason": "Windows could not resolve the requested window rectangle"}
             image = ImageGrab.grab((rect.left, rect.top, rect.right, rect.bottom))
-            if image.width <= 0 or image.height <= 0 or image.width * image.height > 40_000_000:
+            if (
+                image.width <= 0 or image.height <= 0
+                or image.width > 10000 or image.height > 10000
+                or image.width * image.height > 40_000_000
+            ):
                 return {"status": "failed", "reason": "captured screenshot dimensions are outside the supported bounds"}
             target.parent.mkdir(parents=True, exist_ok=True)
             image.save(target)
@@ -683,6 +687,9 @@ class WindowsComputerUse:
                 return {"status": "failed", "reason": "saved screenshot changed while its fingerprint was being recorded"}
             with Image.open(target) as saved_image:
                 image_format = str(saved_image.format or "").upper()
+            if image_format not in {"PNG", "JPEG", "BMP", "WEBP", "TIFF"}:
+                target.unlink(missing_ok=True)
+                return {"status": "failed", "reason": "saved screenshot format is outside the supported verification formats"}
             return {
                 "status": "completed",
                 "path": str(target),
