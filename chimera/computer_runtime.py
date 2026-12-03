@@ -1344,8 +1344,10 @@ class ComputerSessionManager:
             normalized = requested.replace("\\", "/")
             win_path = PureWindowsPath(requested)
             posix_path = PurePosixPath(normalized)
+            native_requested = Path(requested).expanduser()
+            absolute_requested = native_requested.is_absolute()
             parts = posix_path.parts
-            if (
+            if not absolute_requested and (
                 win_path.drive or win_path.is_absolute() or posix_path.is_absolute()
                 or not parts or any(part in {"", ".", ".."} for part in parts)
             ):
@@ -1385,6 +1387,16 @@ class ComputerSessionManager:
                 base = Path(workspace).expanduser().resolve(strict=True)
                 if not base.is_dir():
                     return unknown("The selected screenshot workspace is not an existing directory.")
+                if absolute_requested:
+                    lexical_target = Path(os.path.abspath(native_requested))
+                    try:
+                        parts = lexical_target.relative_to(base).parts
+                    except ValueError:
+                        return failed("The absolute screenshot target is outside the selected workspace.")
+                    if not parts:
+                        return failed("The screenshot target must be a file inside the selected workspace.")
+                if not parts or any(part in {"", ".", ".."} for part in parts):
+                    return failed("The screenshot target path is not a safe workspace-relative path.")
                 target = base.joinpath(*parts)
                 cursor = base
                 for index, part in enumerate(parts):
