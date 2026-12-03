@@ -1114,3 +1114,69 @@ def test_operator_recovery_decision_requires_a_specific_note_and_decision(test_e
             decision="retry_anyway",
             operator_note="I inspected the target and confirmed no output exists.",
         )
+
+
+
+def test_operator_recovery_decision_requires_reinspection_within_ten_minutes(test_env):
+    from datetime import datetime, timedelta, timezone
+
+    arguments = {"path": "stale-inspection.txt", "content": "Fresh inspection required."}
+    _session_id, _task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, "wf-reinspect-stale"
+    )
+    orchestrator.recover_interrupted_workflows()
+    orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    saved.steps[0].result_data["reinspection"]["reinspected_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=11)
+    ).isoformat()
+    orchestrator.plan_store.save_plan(saved)
+
+    with pytest.raises(ValueError, match="older than ten minutes"):
+        orchestrator.record_recovery_inspection(
+            plan.plan_id,
+            plan.steps[0].step_id,
+            decision="confirm_not_applied",
+            operator_note="I inspected the exact output path and confirmed the file is absent.",
+        )
+
+
+def test_reinspection_keeps_oversized_verifier_evidence_unknown(test_env, monkeypatch):
+    from chimera.action_verification import VerificationResult
+
+    arguments = {"path": "evidence-cap.txt", "content": "Evidence cap"}
+    target = test_env["workspace"] / "evidence-cap.txt"
+    target.write_text(arguments["content"], encoding="utf-8")
+    session_id, _task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, "wf-reinspect-large-evidence"
+    )
+    test_env["runtime"]._record(session_id, "tool.completed", {
+        "invocation_id": "wf-reinspect-large-evidence",
+        "tool": "workspace.create_file",
+        "status": "completed",
+        "data": {},
+        "error": None,
+    })
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    saved.status = "recovery_required"
+    saved.steps[0].execution_state = StepState.RECOVERY_REQUIRED
+    orchestrator.plan_store.save_plan(saved)
+    monkeypatch.setattr(
+        test_env["runtime"],
+        "_verify_action_result",
+        lambda *args, **kwargs: VerificationResult(
+            "verified", "test.oversized",
+            {"large": "x" * (70 * 1024)},
+        ),
+    )
+
+    result = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    stored = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert result["status"] == "unknown"
+    assert stored.status == "recovery_required"
+    assert stored.steps[0].execution_state == StepState.RECOVERY_REQUIRED
+    assert stored.steps[0].verification_status == "unknown"
+    assert stored.steps[0].result_data["verification"]["verifier_id"] == "recovery.evidence_too_large"
+    assert len(json.dumps(stored.steps[0].result_data)) < 10_000
