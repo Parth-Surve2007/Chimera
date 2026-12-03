@@ -1005,6 +1005,8 @@ def test_visual_action_expected_state_schema_is_strict_and_action_scoped():
         {**valid, "expected_state": {"property": "enabled", "value": True}},
         {**valid, "expected_state": {"property": "selected", "value": 1}},
         {**valid, "expected_state": {"property": "selected", "value": True, "extra": 1}},
+        {**valid, "expected_state": {"property": "toggle_state", "value": True}},
+        {**valid, "expected_state": {"property": "toggle_state", "value": 3}},
         {**valid, "action": "stroke"},
     ]
     for payload in invalid:
@@ -1089,7 +1091,10 @@ def test_visual_action_manager_requires_fresh_target_and_operator_approval(tmp_p
 
 
 
-def _visual_selected_state_components(*, before_selected=False, after_selected=True, readback_selected=None, focus_selects=False):
+def _visual_selected_state_components(
+    *, before_selected=False, after_selected=True, readback_selected=None, focus_selects=False,
+    before_toggle_state=0, after_toggle_state=1, readback_toggle_state=None, focus_toggle_to=None,
+):
     from types import SimpleNamespace
 
     class SelectedUIA(_FakeUIA):
@@ -1097,6 +1102,8 @@ def _visual_selected_state_components(*, before_selected=False, after_selected=T
             super().__init__()
             self.selected = before_selected
             self.readback_selected = readback_selected
+            self.toggle_state = before_toggle_state
+            self.readback_toggle_state = readback_toggle_state
 
         def visual_target(self, hwnd, runtime_id, expected_pid):
             return {
@@ -1105,11 +1112,14 @@ def _visual_selected_state_components(*, before_selected=False, after_selected=T
                 "patterns": ["SelectionItem"],
                 "process_id": expected_pid,
                 "selected": self.selected,
+                "toggle_state": self.toggle_state,
             }
 
         def focus_element(self, hwnd, runtime_id, expected_pid):
             if focus_selects:
                 self.selected = True
+            if focus_toggle_to is not None:
+                self.toggle_state = focus_toggle_to
             return {"status": "completed", "verified": True}
 
         def _find(self, hwnd, runtime_id):
@@ -1117,7 +1127,8 @@ def _visual_selected_state_components(*, before_selected=False, after_selected=T
 
         def _info(self, item, parent=None):
             selected = self.selected if self.readback_selected is None else self.readback_selected
-            return {"selected": selected}
+            toggle_state = self.toggle_state if self.readback_toggle_state is None else self.readback_toggle_state
+            return {"selected": selected, "toggle_state": toggle_state}
 
     class VisualNative:
         def foreground_hwnd(self): return 99
@@ -1136,6 +1147,7 @@ def _visual_selected_state_components(*, before_selected=False, after_selected=T
         def execute(self, **kwargs):
             self.calls.append(kwargs)
             self.uia.selected = after_selected
+            self.uia.toggle_state = after_toggle_state
             return {
                 "status": "completed", "accepted": True, "verified": True,
                 "backend": "scoped_win32_input", "action": kwargs["action"],
@@ -1151,12 +1163,18 @@ def _run_visual_selected_state_action(
     manager, reference, *, action="click", before_selected=False,
     after_selected=True, readback_selected=None, expected_value=True,
     include_expected_state=True, key=None, focus_selects=False,
+    expected_property="selected", before_toggle_state=0, after_toggle_state=1,
+    readback_toggle_state=None, focus_toggle_to=None,
 ):
     uia, visual_input = _visual_selected_state_components(
         before_selected=before_selected,
         after_selected=after_selected,
         readback_selected=readback_selected,
         focus_selects=focus_selects,
+        before_toggle_state=before_toggle_state,
+        after_toggle_state=after_toggle_state,
+        readback_toggle_state=readback_toggle_state,
+        focus_toggle_to=focus_toggle_to,
     )
     manager.backend.window_rect = lambda _hwnd: {
         "left": 0, "top": 0, "right": 800, "bottom": 800,
@@ -1172,7 +1190,7 @@ def _run_visual_selected_state_action(
     }
     if include_expected_state:
         arguments["expected_state"] = {
-            "property": "selected",
+            "property": expected_property,
             "value": expected_value,
         }
     result = manager.act_reference(
@@ -1283,6 +1301,120 @@ def test_scoped_uia_keypress_rechecks_selected_state_after_focus_preparation(tmp
     reference = _seed_uia_reference(manager, monkeypatch)
     delivered, _uia, visual_input, _arguments = _run_visual_selected_state_action(
         manager, reference, action="press_key", key="SPACE", focus_selects=True,
+    )
+    assert delivered["status"] == "blocked"
+    assert "after focus preparation" in delivered["reason"]
+    assert visual_input.calls == []
+
+
+def test_scoped_uia_toggle_state_click_verifies_fresh_togglepattern_transition(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, arguments = _run_visual_selected_state_action(
+        manager, reference, action="click",
+        expected_property="toggle_state", expected_value=1,
+        before_toggle_state=0, after_toggle_state=1,
+    )
+    assert delivered["status"] == "completed"
+    assert delivered["verified"] is False
+    assert delivered["verification"] == "pending_fresh_uia_toggle_state_readback"
+    assert visual_input.calls[0]["action"] == "click"
+
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "verified"
+    assert result.evidence["property"] == "toggle_state"
+    assert result.evidence["before_state"] == 0
+    assert result.evidence["after_state"] == 1
+    assert result.evidence["comparison"] == "fresh_uia_pattern_state_transition"
+
+
+def test_scoped_uia_toggle_state_keypress_can_turn_toggle_off(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, _input, arguments = _run_visual_selected_state_action(
+        manager, reference, action="press_key", key="SPACE",
+        expected_property="toggle_state", expected_value=0,
+        before_toggle_state=1, after_toggle_state=0,
+    )
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "verified"
+    assert result.evidence["before_state"] == 1
+    assert result.evidence["after_state"] == 0
+
+
+def test_scoped_uia_toggle_state_supports_indeterminate_to_on_transition(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, _input, arguments = _run_visual_selected_state_action(
+        manager, reference, action="double_click",
+        expected_property="toggle_state", expected_value=1,
+        before_toggle_state=2, after_toggle_state=1,
+    )
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "verified"
+
+
+def test_scoped_uia_toggle_state_mismatch_and_unavailable_pattern_fail_closed(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, _input, arguments = _run_visual_selected_state_action(
+        manager, reference, expected_property="toggle_state", expected_value=1,
+        before_toggle_state=0, after_toggle_state=0, readback_toggle_state=0,
+    )
+    mismatch = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert mismatch.status == "failed"
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, _arguments = _run_visual_selected_state_action(
+        manager, reference, expected_property="toggle_state", expected_value=1,
+        before_toggle_state=None, after_toggle_state=1,
+    )
+    assert delivered["status"] == "blocked"
+    assert "TogglePattern" in delivered["reason"]
+    assert visual_input.calls == []
+
+
+def test_scoped_uia_toggle_state_already_satisfied_or_changed_by_focus_blocks_input(tmp_path, monkeypatch):
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, _arguments = _run_visual_selected_state_action(
+        manager, reference, expected_property="toggle_state", expected_value=1,
+        before_toggle_state=1, after_toggle_state=0,
+    )
+    assert delivered["status"] == "blocked"
+    assert visual_input.calls == []
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, _arguments = _run_visual_selected_state_action(
+        manager, reference, action="press_key", key="SPACE",
+        expected_property="toggle_state", expected_value=1,
+        before_toggle_state=0, after_toggle_state=0, focus_toggle_to=1,
     )
     assert delivered["status"] == "blocked"
     assert "after focus preparation" in delivered["reason"]
