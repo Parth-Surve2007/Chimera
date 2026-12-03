@@ -1924,26 +1924,34 @@ class ComputerSessionManager:
         def failed(reason: str, evidence: dict | None = None):
             return VerificationResult("failed", verifier_id, evidence or {}, reason)
 
-        if arguments.get("action") != "type_text":
-            return unknown(
-                "Visual pointer, key and drawing gestures do not yet have semantic postcondition contracts.",
-                {"action": arguments.get("action"), "hwnd": reference.hwnd},
-            )
-
         receipt_id = data.get("verification_receipt")
         if not isinstance(receipt_id, str) or not receipt_id:
+            if arguments.get("action") != "type_text":
+                return unknown(
+                    "Visual pointer, key and drawing gestures do not yet have semantic postcondition contracts.",
+                    {"action": arguments.get("action"), "hwnd": reference.hwnd},
+                )
             return unknown(
                 "No readable pre-action text receipt was retained; the visual text action cannot be independently verified.",
                 {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
             )
 
         # Consume before inspecting anything else. A receipt is never reusable,
-        # including on malformed arguments or a failed read-back.
+        # including on malformed arguments, an altered action type, or failed read-back.
         receipt = self._visual_text_receipts.pop(receipt_id, None)
         if not isinstance(receipt, dict):
             return unknown("The one-use visual text verification receipt is unavailable or already consumed.")
+        if arguments.get("action") != "type_text":
+            return unknown(
+                "Visual pointer, key and drawing gestures do not yet have semantic postcondition contracts.",
+                {"action": arguments.get("action"), "hwnd": reference.hwnd},
+            )
 
-        if receipt.get("expires_at", 0) <= time.monotonic():
+        expires_at = receipt.get("expires_at")
+        if (
+            isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
+            or expires_at <= time.monotonic()
+        ):
             return unknown("The one-use visual text verification receipt expired before read-back.")
         expected_text = arguments.get("text")
         if (
@@ -2204,7 +2212,6 @@ class ComputerSessionManager:
                         "reason": strategy.get("reason"),
                         "selected_backend": strategy.get("selected"),
                     }
-                action = (options or {}).get("action")
                 action = (options or {}).get("action")
                 text_before = None
                 if action == "type_text":
