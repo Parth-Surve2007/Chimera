@@ -73,7 +73,8 @@ The order matters. Adding dozens of connectors before orchestration and verifica
 - [x] Add independent browser-download destination read-back with path, size and SHA-256 checks.
 - [x] Add supported UIA semantic state and approved screenshot-file read-back contracts.
 - [x] Add the first visual-input contract for scoped UIA `type_text`: retain a one-use in-memory baseline and verify the exact changed text span with a fresh UIA read-back. Evidence contains hashes/lengths only; process restart or receipt expiry leaves the result unknown.
-- [x] Add the first CUA click expected-state contract: exact accessibility role/label appearance/disappearance or an `enabled`/`selected` boolean transition, checked against a distinct fresh complete tree and a one-use click receipt.\n- [ ] Add expected-state contracts for pointer/keyboard gestures, CUA drawing and specialist connectors; never treat pixel diffs as semantic proof.
+- [x] Add the first CUA click expected-state contract: exact accessibility role/label appearance/disappearance or an `enabled`/`selected` boolean transition, checked against a distinct fresh complete tree and a one-use click receipt.
+- [ ] Add expected-state contracts for pointer/keyboard gestures, CUA drawing and specialist connectors; never treat pixel diffs as semantic proof.
 - [x] Recover interrupted workflow steps through fresh read-only reinspection, append-only evidence hashes, explicit operator confirmation and fresh invocation IDs for any separately resumed action.
 - [ ] Only then schedule independent ready nodes concurrently, with explicit conflict/resource barriers and cancellation.
 
