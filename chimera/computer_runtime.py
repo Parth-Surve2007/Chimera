@@ -740,6 +740,9 @@ class ComputerSessionManager:
         self.sessions = {}
         self.observations = {}
         self.references = {}
+        # One-use, in-memory baselines for independently verifying scoped UIA text entry.
+        # Raw text never leaves this process-local receipt store.
+        self._visual_text_receipts: dict[str, dict[str, Any]] = {}
         self.profile_store = ProfileStore(profile_store_path or application_profile_path())
         self.profile_store_error = None
         try:
@@ -1660,6 +1663,10 @@ class ComputerSessionManager:
 
         if self.backend.window_process_id(reference.hwnd) != identity.pid:
             return failed("The target HWND no longer belongs to the authorized process.")
+        if action_id == "visual_action":
+            return self._verify_visual_text_entry(
+                arguments, data, reference, identity, owner_session_id, verifier_id,
+            )
         if not callable(getattr(self.uia, "_find", None)):
             return unknown("The active UIA provider does not expose fresh element resolution.")
 
@@ -1897,6 +1904,131 @@ class ComputerSessionManager:
                 {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
             )
 
+
+    def _verify_visual_text_entry(
+        self,
+        arguments: dict,
+        data: dict,
+        reference: ElementReference,
+        identity: ApplicationIdentity,
+        owner_session_id: str,
+        verifier_id: str,
+    ):
+        """Verify scoped text injection through a fresh UIA read, never pixel diffs."""
+        import hashlib
+        from .action_verification import VerificationResult
+
+        def unknown(reason: str, evidence: dict | None = None):
+            return VerificationResult("unknown", verifier_id, evidence or {}, reason)
+
+        def failed(reason: str, evidence: dict | None = None):
+            return VerificationResult("failed", verifier_id, evidence or {}, reason)
+
+        if arguments.get("action") != "type_text":
+            return unknown(
+                "Visual pointer, key and drawing gestures do not yet have semantic postcondition contracts.",
+                {"action": arguments.get("action"), "hwnd": reference.hwnd},
+            )
+
+        receipt_id = data.get("verification_receipt")
+        if not isinstance(receipt_id, str) or not receipt_id:
+            return unknown(
+                "No readable pre-action text receipt was retained; the visual text action cannot be independently verified.",
+                {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
+            )
+
+        # Consume before inspecting anything else. A receipt is never reusable,
+        # including on malformed arguments or a failed read-back.
+        receipt = self._visual_text_receipts.pop(receipt_id, None)
+        if not isinstance(receipt, dict):
+            return unknown("The one-use visual text verification receipt is unavailable or already consumed.")
+
+        if receipt.get("expires_at", 0) <= time.monotonic():
+            return unknown("The one-use visual text verification receipt expired before read-back.")
+        expected_text = arguments.get("text")
+        if (
+            not isinstance(expected_text, str) or not expected_text
+            or expected_text != receipt.get("requested_text")
+            or receipt.get("session_id") != arguments.get("session_id")
+            or receipt.get("owner_session_id") != owner_session_id
+            or receipt.get("reference_id") != reference.reference_id
+            or receipt.get("hwnd") != reference.hwnd
+            or receipt.get("runtime_id") != reference.runtime_id
+            or receipt.get("pid") != identity.pid
+            or receipt.get("generation") != reference.generation
+            or identity.owner_session_id != owner_session_id
+        ):
+            return unknown("The text receipt does not match this exact authorized UIA target and request.")
+
+        reader = getattr(self.uia, "action", None)
+        if not callable(reader):
+            return unknown("The active UIA provider cannot independently read the target text.")
+        try:
+            fresh = reader(
+                reference.hwnd, reference.runtime_id, "read_text",
+                expected_pid=identity.pid, options={},
+            )
+        except Exception as exc:
+            return unknown(
+                f"Fresh UIA text read-back failed: {type(exc).__name__}: {str(exc)[:300]}",
+                {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
+            )
+        if (
+            not isinstance(fresh, dict)
+            or fresh.get("status") != "completed"
+            or fresh.get("source") not in {"TextPattern", "WindowText", "ValuePattern"}
+            or fresh.get("truncated") is not False
+            or not isinstance(fresh.get("value"), str)
+            or len(fresh.get("value", "")) > 12000
+        ):
+            return unknown(
+                "Fresh UIA text was unavailable, truncated, or sourced only from a control label.",
+                {"hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
+            )
+
+        before = receipt.get("before_text")
+        after = fresh["value"]
+        if not isinstance(before, str):
+            return unknown("The one-use receipt did not contain a complete pre-action text observation.")
+        # Model a single contiguous replacement/insertion. This covers append,
+        # insertion at a caret, and selected-text replacement while rejecting
+        # unrelated or multi-region changes.
+        prefix = 0
+        prefix_limit = min(len(before), len(after))
+        while prefix < prefix_limit and before[prefix] == after[prefix]:
+            prefix += 1
+        suffix = 0
+        suffix_limit = min(len(before) - prefix, len(after) - prefix)
+        while (
+            suffix < suffix_limit
+            and before[len(before) - 1 - suffix] == after[len(after) - 1 - suffix]
+        ):
+            suffix += 1
+        inserted_end = len(after) - suffix if suffix else len(after)
+        observed_change = after[prefix:inserted_end]
+        evidence = {
+            "hwnd": reference.hwnd,
+            "pid": identity.pid,
+            "runtime_id": reference.runtime_id,
+            "before_sha256": hashlib.sha256(before.encode("utf-8")).hexdigest(),
+            "after_sha256": hashlib.sha256(after.encode("utf-8")).hexdigest(),
+            "requested_sha256": hashlib.sha256(expected_text.encode("utf-8")).hexdigest(),
+            "before_length": len(before),
+            "after_length": len(after),
+            "requested_length": len(expected_text),
+            "observed_change_length": len(observed_change),
+            "comparison": "fresh_uia_text_readback_exact_insertion",
+        }
+        if observed_change != expected_text:
+            return failed(
+                "Fresh UIA text read-back did not contain exactly the requested insertion or replacement.",
+                evidence,
+            )
+        return VerificationResult(
+            "verified", verifier_id, evidence,
+            "The exact requested text was observed through a fresh UIA read-back.",
+        )
+
     def inspect_visual_target(
         self,
         session_id: str,
@@ -2073,6 +2205,8 @@ class ComputerSessionManager:
                         "selected_backend": strategy.get("selected"),
                     }
                 action = (options or {}).get("action")
+                action = (options or {}).get("action")
+                text_before = None
                 if action == "type_text":
                     control_type = str(target.get("control_type") or "").casefold()
                     patterns = " ".join(str(item) for item in target.get("patterns", [])).casefold()
@@ -2082,6 +2216,21 @@ class ComputerSessionManager:
                             "reason": "type_text is limited to observed editable UI Automation controls",
                             "backend": "scoped_win32_input",
                         }
+                    reader = getattr(self.uia, "action", None)
+                    if callable(reader):
+                        baseline = reader(
+                            reference.hwnd, reference.runtime_id, "read_text",
+                            expected_pid=identity.pid, options={},
+                        )
+                        if (
+                            isinstance(baseline, dict)
+                            and baseline.get("status") == "completed"
+                            and baseline.get("source") in {"TextPattern", "WindowText", "ValuePattern"}
+                            and baseline.get("truncated") is False
+                            and isinstance(baseline.get("value"), str)
+                            and len(baseline["value"]) <= 12000
+                        ):
+                            text_before = baseline["value"]
                 native = self.visual_input._native()
                 if native.foreground_hwnd() != reference.hwnd or native.foreground_pid() != identity.pid:
                     try:
@@ -2121,6 +2270,55 @@ class ComputerSessionManager:
                     scroll_steps=(options or {}).get("steps", 3),
                     approved=True,
                 )
+                if action == "type_text":
+                    import hashlib
+
+                    response = dict(input_result) if isinstance(input_result, dict) else {
+                        "status": "failed", "accepted": False,
+                        "reason": "scoped input backend returned an invalid result",
+                    }
+                    response["pixel_change_observed"] = bool(response.get("verified"))
+                    response["verified"] = False
+                    response["verification"] = "unknown_baseline_unavailable"
+                    requested_text = (options or {}).get("text")
+                    if (
+                        response.get("status") == "completed"
+                        and response.get("accepted") is True
+                        and isinstance(text_before, str)
+                        and isinstance(requested_text, str)
+                        and requested_text
+                    ):
+                        now = time.monotonic()
+                        for stale_id, stale in list(self._visual_text_receipts.items()):
+                            if stale.get("expires_at", 0) <= now:
+                                self._visual_text_receipts.pop(stale_id, None)
+                        while len(self._visual_text_receipts) >= 64:
+                            oldest_id = min(
+                                self._visual_text_receipts,
+                                key=lambda key: self._visual_text_receipts[key].get("created_at", 0),
+                            )
+                            self._visual_text_receipts.pop(oldest_id, None)
+                        receipt_id = uuid.uuid4().hex
+                        self._visual_text_receipts[receipt_id] = {
+                            "session_id": reference.session_id,
+                            "owner_session_id": identity.owner_session_id,
+                            "reference_id": reference.reference_id,
+                            "generation": reference.generation,
+                            "hwnd": reference.hwnd,
+                            "runtime_id": reference.runtime_id,
+                            "pid": identity.pid,
+                            "before_text": text_before,
+                            "requested_text": requested_text,
+                            "created_at": now,
+                            "expires_at": now + 30.0,
+                        }
+                        response.update({
+                            "verification_receipt": receipt_id,
+                            "pre_action_text_sha256": hashlib.sha256(text_before.encode("utf-8")).hexdigest(),
+                            "pre_action_text_length": len(text_before),
+                            "verification": "pending_fresh_uia_text_readback",
+                        })
+                    return {**response, "strategy": strategy.get("selected")}
                 return {**input_result, "strategy": strategy.get("selected")}
             except Exception as exc:
                 return {"status": "failed", "verified": False, "backend": "scoped_win32_input", "reason": str(exc)}
