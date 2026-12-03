@@ -1,8 +1,8 @@
 # Chimera Roadmap
 
-> **Last updated:** 2026-12-01
-> **Current integrated phase:** Phase 5.5.0 — Development Workflow Integration
-> **Next milestone under review:** Phase 5.6.1 — Dependency-Aware Outcome Plans
+> **Last updated:** 2026-12-03
+> **Current integrated phase:** Phase 5.6.1 — Durable Dependency Plans and Tool Gates
+> **Next milestone under development:** Phase 5.6.2 — Independent Action Verification
 >
 > See [docs/CHIMERA_NORTH_STAR.md](docs/CHIMERA_NORTH_STAR.md) for the current-vs-target capability gap analysis.
 
@@ -179,17 +179,30 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 
 **Theme: Outcome-Centered Agent Orchestration**
 
-### Phase 5.6.1 — Durable Dependency Plans and Tool Gates
+### ✅ Phase 5.6.1 — Durable Dependency Plans and Tool Gates
 
-- [x] Add versioned, SQLite-persisted dependency-plan graphs tied to durable tasks (current implementation branch; CI pending).
+- [x] Add versioned, SQLite-persisted dependency-plan graphs tied to durable tasks.
 - [x] Gate non-planning tool calls against the one active plan step and its exact declared tool allowlist; dependency-ready steps only.
 - [x] Require same-task successful tool-execution IDs and a verification note before a plan step can be completed.
 - [x] Preserve unchanged completed/skipped steps across append-only replans; refuse edits or removal of settled steps.
-- [ ] Add action-family verification contracts for files, documents, browser downloads, Git mutations and desktop application state.
-- [ ] Reconcile interrupted plan steps and approvals after restart without replaying uncertain side effects.
-- [ ] Add bounded parallel scheduling for independent dependency-ready steps, with resource/file-conflict barriers, cancellation and per-node approval.
 
-**Execution boundary:** the current plan executor intentionally allows one active step at a time. It is not yet a parallel DAG scheduler, and tool completion evidence is not a substitute for independent postcondition verification.
+**Execution boundary:** the plan executor intentionally allows one active step at a time. It is not a parallel DAG scheduler.
+
+### 🟡 Phase 5.6.2 — Independent Action Verification
+
+- [x] Introduce a structured verification result with distinct `verified`, `failed` and `unknown` states, verifier identity and bounded evidence.
+- [x] Independently reopen and compare workspace file creation, artifact creation, text reads, metadata reads, file listings and atomic text edits.
+- [x] Independently inspect Git index state after staging, branch refs/current branch after branch creation, and stored commit objects/messages after commits.
+- [x] Attach verification outcomes to the exact same-task execution record and expose the latest verification in plan evidence.
+- [x] Require every execution ID used to complete a dependency-plan step to have a latest `verified` result. Unknown and failed results remain blockers.
+- [x] Add format-aware read-back for DOCX package structure and PDF extracted text after document creation.
+- [x] Independently reopen browser downloads, reject symlink/reparse-point paths, enforce the 50 MB limit and compare fresh byte-count/SHA-256 evidence.
+- [ ] Add independent desktop application state checks for supported UIA patterns and visual actions.
+- [ ] Add verification recovery flows for interrupted actions and explicit operator reinspection.
+
+**Verification boundary:** this is a first certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations and browser download files have independent read-back contracts. Computer input, desktop state and most specialist application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
+
+**Still planned:** crash reconciliation and bounded parallel scheduling remain separate milestones. Parallel work must have resource/file-conflict barriers, cancellation, per-node approval and no replay after uncertain side effects.
 
 ---
 
@@ -255,7 +268,7 @@ These constraints are non-negotiable at every phase:
 | Ghidra static analysis | ✅ | ✅ | ✅ | 🟡 (needs Ghidra installed) |
 | Experience learning | ✅ | 🟡 | ✅ | 🟡 (proposals, not executable replay) |
 | Cross-capability sequential workflows | ✅ | ✅ | ✅ | 🟡 |
-| Dependency-aware outcome plans | ✅ | 🟡 (CI pending) | ✅ | 🟡 (single active step; live workflow acceptance pending) |
+| Dependency-aware outcome plans | ✅ | ✅ | ✅ | 🟡 (single active step; live workflow acceptance pending) |\n| Independent postcondition verification | ✅ | 🟡 (CI pending) | ✅ | 🟡 (workspace files, DOCX/PDF, selected Git, browser downloads; desktop state and other actions remain unknown) |
 | Read-only delegated investigations | ✅ | ✅ | ✅ | 🟡 (sequential dispatcher; no writes or specialist connectors) |
 | Cross-capability parallel execution | 🔴 | 🔴 | 🟡 | 🔴 |
 | Git connector | ✅ | ✅ | ✅ | 🟡 (workspace-local operations; no remote actions) |

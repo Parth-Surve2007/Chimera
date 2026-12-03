@@ -31,13 +31,19 @@ def _create_task(store, tmp_path):
     return task_id
 
 
-def _completed_evidence(store, task_id, tool="workspace.list_files"):
+def _completed_evidence(store, task_id, tool="workspace.list_files", verification_status="verified"):
     step_id = store.add_step(task_id, "Observed the selected project", tool, {})
     store.step_transition(
         step_id,
         "completed",
         result={"status": "completed", "files": ["main.py"]},
     )
+    store.record_verification(task_id, step_id, {
+        "status": verification_status,
+        "verifier_id": "tests.synthetic_independent_inspection",
+        "evidence": {"observed": "main.py"},
+        "reason": None if verification_status == "verified" else "synthetic inspection did not prove the postcondition",
+    })
     return step_id
 
 
@@ -108,6 +114,103 @@ def test_dependencies_and_evidence_gate_plan_completion(tmp_path):
         note="The final report artifact was created and its output was verified.",
     )
     assert store.can_complete(task_id) is True
+
+
+def test_plan_completion_requires_latest_independent_verification(tmp_path):
+    store = OutcomeTaskStore(tmp_path / "tasks.db")
+    task_id = _create_task(store, tmp_path)
+    store.write_plan(task_id, _steps())
+    store.update_plan_step(task_id, "inspect", "in_progress")
+
+    step_id = store.add_step(task_id, "List selected project files", "workspace.list_files", {})
+    store.step_transition(step_id, "completed", result={"files": ["main.py"]})
+
+    with pytest.raises(ValueError, match="lacks independent verification"):
+        store.update_plan_step(
+            task_id,
+            "inspect",
+            "completed",
+            evidence_step_ids=[step_id],
+            note="The project listing was complete and inspected.",
+        )
+
+    store.record_verification(task_id, step_id, {
+        "status": "unknown",
+        "verifier_id": "tests.inconclusive",
+        "evidence": {"reason": "comparison unavailable"},
+        "reason": "The observation could not be compared.",
+    })
+    with pytest.raises(ValueError, match="latest status: unknown"):
+        store.update_plan_step(
+            task_id,
+            "inspect",
+            "completed",
+            evidence_step_ids=[step_id],
+            note="The project listing was complete and inspected.",
+        )
+
+    store.record_verification(task_id, step_id, {
+        "status": "verified",
+        "verifier_id": "tests.fresh_readback",
+        "evidence": {"file_list": ["main.py"]},
+    })
+    completed = store.update_plan_step(
+        task_id,
+        "inspect",
+        "completed",
+        evidence_step_ids=[step_id],
+        note="The project listing was complete and independently inspected.",
+    )
+    assert completed["plan"]["steps"][0]["status"] == "completed"
+    evidence = next(item for item in completed["execution_evidence"] if item["step_id"] == step_id)
+    assert evidence["verification"]["status"] == "verified"
+
+
+def test_read_plan_recovers_verification_after_journal_crash_window(tmp_path):
+    store = OutcomeTaskStore(tmp_path / "tasks.db")
+    task_id = _create_task(store, tmp_path)
+    store.write_plan(task_id, _steps())
+    store.update_plan_step(task_id, "inspect", "in_progress")
+    step_id = store.add_step(task_id, "List selected project files", "workspace.list_files", {})
+    store.step_transition(
+        step_id,
+        "completed",
+        result={"status": "completed", "files": ["main.py"]},
+        invocation_id="invocation-crash-window",
+    )
+    payload = {
+        "tool": "workspace.list_files",
+        "invocation_id": "invocation-crash-window",
+        "status": "completed",
+        "verification": {
+            "status": "verified",
+            "verifier_id": "tests.recovered_readback",
+            "evidence": {"files": ["main.py"]},
+        },
+    }
+    with __import__("sqlite3").connect(store.db_path) as db:
+        store._event(db, task_id, "tool.completed", payload)
+        db.execute(
+            "INSERT INTO agent_task_processed_events VALUES(?,?)",
+            ("runtime-event-already-processed", task_id),
+        )
+
+    # Simulate restart: runtime event was journalled, but verifier persistence
+    # had not happened yet when the process exited.
+    first = store.read_plan(task_id)
+    evidence = next(item for item in first["execution_evidence"] if item["step_id"] == step_id)
+    assert evidence["verification"]["status"] == "verified"
+    first_id = evidence["verification"]["verification_id"]
+
+    # Re-reading after recovery is idempotent and does not append duplicates.
+    second = store.read_plan(task_id)
+    recovered = next(item for item in second["execution_evidence"] if item["step_id"] == step_id)
+    assert recovered["verification"]["verification_id"] == first_id
+    with __import__("sqlite3").connect(store.db_path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM agent_task_verifications WHERE source_event_id IS NOT NULL"
+        ).fetchone()[0]
+    assert count == 1
 
 
 def test_plan_rejects_unknown_dependencies_cycles_and_invalid_tools(tmp_path):

@@ -1,6 +1,6 @@
 # Chimera North Star and Capability Gap Analysis
 
-**Review date:** 2026-12-01  
+**Review date:** 2026-12-03  
 **Repository:** Parth-Surve2007/Chimera  
 **Scope:** Compare the current implementation with the product ambition described in README.md.
 
@@ -35,10 +35,10 @@ The long-term application surface includes office tools, IDEs, browsers, enginee
 | Local intelligence | Provider abstraction, explicit model selection, local inference, tool schemas and no silent hosted fallback. | Model-specific planning quality, efficient routing and multimodal reliability still need real-model acceptance, not only protocol tests. |
 | Persistent runtime | SQLite conversations, messages, events, resumable tasks, approval pauses and execution history. | A unified outcome plan and reliable general-purpose replanning are only now being introduced. |
 | Task tracking | Durable checklist, action-step journal, blocked/failed states and crash recovery. | A checklist is not a dependency graph and does not itself prove a desired outcome. |
-| Dependency planning | The current development branch adds versioned DAGs, ready-step calculation, tool allowlists, dependency gates and evidence-backed step completion. | It is a first orchestration primitive. The runtime still executes one model-selected tool at a time; broad parallel scheduling is not implemented. |
+| Dependency planning | Main now has versioned DAGs, ready-step calculation, exact tool allowlists, dependency gates, safe replanning and same-task evidence. | It is a first orchestration primitive. The runtime still executes one model-selected tool at a time; broad parallel scheduling is not implemented. |
 | Delegation | Bounded sub-agent investigations restricted to the same workspace and read-only Plan Mode. | Child tasks are dispatched sequentially today. They cannot execute writes or specialist connectors, so this is not yet general parallel cross-capability work. |
 | Tool governance | Manifest-backed connectors, mode policy, exact approval pauses, workspace scoping and process-aware desktop authorization. | Policy needs to scale into project capability profiles and conflict-aware scheduling across long-running plans. |
-| Verification | Some independent checks exist, including PDF reopening/text verification, file and process observations, and evidence-aware task/goal states. | There is no universal postcondition contract for every connector action or artifact type. Verification coverage is uneven. |
+| Verification | Fresh workspace read-backs cover file/artifact create, edit, read, inspect and listing; DOCX OOXML and PDF text are reopened after document creation; selected Git mutations and observations are independently re-inspected; browser download files are reopened and checked against recorded size/hash evidence. Plan evidence retains verifier identity, result and bounded evidence. | This is a narrow first slice. Desktop state, computer input and most specialist connector actions still lack independent contracts and remain unknown. |
 | Application ecosystem | File tools, browser foundation, Git, Docker sandbox, Python/Node REPL, Windows UIA, Blender foundation, Ghidra and REA. | Most named applications remain unimplemented or only partially supported. Twenty-plus certified connectors is a future target, not current coverage. |
 | Learning | Sanitized skill proposals, validation, operator promotion, version history and review locks. | Safe replay still needs stronger end-to-end evaluation and evidence-based postcondition checks. |
 | Background context | Metadata-only workspace watcher with durable event notifications. | Autonomous change analysis is intentionally not enabled. It needs explicit per-watch consent, serialized inference and local-only routing. |
@@ -49,7 +49,8 @@ The current code supports **sequential read-only delegated investigations**, not
 
 - Sequential read-only delegation: implemented foundation.
 - Cross-capability parallel DAG execution: not implemented.
-- Dependency-aware plan persistence and execution gating: initial implementation under review.
+- Dependency-aware plan persistence and execution gating: integrated; one active plan step at a time.
+- Independent postcondition verification: workspace-file, DOCX/PDF creation, selected Git action families and browser download read-back are implemented on the current development branch; durable recovery handles a crash between the action journal and verification record. Cross-platform CI and live application acceptance are pending.
 - Universal outcome verification: incomplete.
 
 ---
@@ -62,15 +63,19 @@ The order matters. Adding dozens of connectors before orchestration and verifica
 
 **First priority.**
 
-- Persist versioned dependency graphs tied to durable tasks.
-- Gate real tool calls against the one active plan step and that step's declared capabilities.
-- Make step completion require successful tool evidence from the same task.
-- Support safe replanning while preserving settled steps.
-- Add generalized postconditions for files, documents, browser downloads, Git changes and desktop application state.
-- Recover interrupted plans without replaying uncertain side effects.
-- Only then schedule independent ready nodes concurrently, with explicit conflict/resource barriers and cancellation.
+- [x] Persist versioned dependency graphs tied to durable tasks.
+- [x] Gate real tool calls against the one active plan step and that step's declared capabilities.
+- [x] Require same-task execution evidence and safe replanning that preserves settled work.
+- [x] Add independent filesystem postconditions for file creation, artifact creation, text reads, metadata reads, listings and atomic edits.
+- [x] Add fresh Git-state postconditions for staged paths, branch creation and local commits.
+- [x] Persist verifier identity, outcome and evidence against the exact task execution; plan completion accepts only evidence whose latest verification is `verified`.
+- [x] Add independent DOCX package and PDF extracted-text read-back after document creation.
+- [x] Add independent browser-download destination read-back with path, size and SHA-256 checks.
+- [ ] Extend contracts to desktop application state and specialist connectors.
+- [ ] Recover interrupted plans and expose safe operator reinspection without replaying uncertain side effects.
+- [ ] Only then schedule independent ready nodes concurrently, with explicit conflict/resource barriers and cancellation.
 
-The initial dependency-plan implementation is intentionally conservative: one active plan step at a time. This adds a durable plan contract without pretending the executor is already parallel.
+The first verifier slice deliberately separates action execution from postcondition status. A completed tool action can have verification `verified`, `failed` or `unknown`. Unsupported action families remain unknown. The dependency-plan executor is still conservative: one active step at a time, not a parallel DAG scheduler.
 
 ### Phase 5.7 — Certified application ecosystem
 
