@@ -510,6 +510,16 @@ class AgenticWorkflowOrchestrator:
             evidence_json = json.dumps(
                 verification.evidence, sort_keys=True, separators=(",", ":")
             ).encode("utf-8")
+        else:
+            # The persisted plan and TaskStore use strict JSON serialization.
+            # Normalize connector evidence here so both stores receive the
+            # exact same bounded, JSON-safe evidence object.
+            verification = VerificationResult(
+                verification.status,
+                verification.verifier_id,
+                json.loads(evidence_json.decode("utf-8")),
+                verification.reason,
+            )
 
         if verification.status == "verified" and completed_event is None:
             # Reconstruct only output facts independently observed from the
