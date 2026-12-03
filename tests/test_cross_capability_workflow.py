@@ -1188,21 +1188,19 @@ def test_reinspection_recovers_private_artifact_with_its_exact_destination(test_
         "name": "recovered-report.md",
         "content": "# Recovery\n\nThis artifact already exists.",
     }
-    session_id = "artifact-recovery-session"
-    target = (
-        test_env["workspace"]
-        / ".chimera-agent-artifacts"
-        / session_id
-        / arguments["name"]
-    )
-    target.parent.mkdir(parents=True)
-    target.write_text(arguments["content"], encoding="utf-8")
-
     runtime = test_env["runtime"]
     task_store = test_env["task_store"]
     agent_session_id = runtime.create_session(
         workspace=test_env["workspace"], mode="build"
     )
+    target = (
+        test_env["workspace"]
+        / ".chimera-agent-artifacts"
+        / agent_session_id
+        / arguments["name"]
+    )
+    target.parent.mkdir(parents=True)
+    target.write_text(arguments["content"], encoding="utf-8")
     task_id = task_store.create(agent_session_id, "Recover a private artifact", mode="build")
     task_store.transition(task_id, "running")
     invocation_id = "wf-reinspect-private-artifact"
