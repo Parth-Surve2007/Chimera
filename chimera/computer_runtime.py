@@ -2218,10 +2218,13 @@ class ComputerSessionManager:
                         }
                     reader = getattr(self.uia, "action", None)
                     if callable(reader):
-                        baseline = reader(
-                            reference.hwnd, reference.runtime_id, "read_text",
-                            expected_pid=identity.pid, options={},
-                        )
+                        try:
+                            baseline = reader(
+                                reference.hwnd, reference.runtime_id, "read_text",
+                                expected_pid=identity.pid, options={},
+                            )
+                        except Exception:
+                            baseline = None
                         if (
                             isinstance(baseline, dict)
                             and baseline.get("status") == "completed"
