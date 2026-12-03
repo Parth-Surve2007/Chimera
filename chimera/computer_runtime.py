@@ -2064,6 +2064,11 @@ class ComputerSessionManager:
                 "The exact authorized CUA window did not return a complete fresh accessibility snapshot.",
                 {"pid": identity.pid, "window_id": window_id},
             )
+        if fresh.get("pid") != identity.pid or fresh.get("window_id") != window_id:
+            return unknown(
+                "The fresh CUA observation does not identify the exact authorized process and window.",
+                {"pid": identity.pid, "window_id": window_id},
+            )
         fresh_snapshot_id = fresh.get("snapshot_id")
         if (
             not isinstance(fresh_snapshot_id, str) or not fresh_snapshot_id
