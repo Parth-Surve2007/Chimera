@@ -1280,8 +1280,9 @@ class ComputerSessionManager:
         execution: dict,
         *,
         owner_session_id: str | None = None,
+        workspace: Path | None = None,
     ):
-        """Independently re-open a UIA target and verify bounded semantic postconditions."""
+        """Independently re-open desktop evidence and verify bounded postconditions."""
         import hashlib
         import json
         import math
@@ -1322,17 +1323,199 @@ class ComputerSessionManager:
                 "unknown", verifier_id, {"pid": identity.pid},
                 "The authorized process identity is no longer current.",
             )
-        if self.uia is None:
-            return VerificationResult(
-                "unknown", verifier_id, {"pid": identity.pid},
-                "UI Automation is unavailable; no independent semantic read-back is possible.",
-            )
-
         def failed(reason: str, evidence: dict | None = None):
             return VerificationResult("failed", verifier_id, evidence or {}, reason)
 
         def unknown(reason: str, evidence: dict | None = None):
             return VerificationResult("unknown", verifier_id, evidence or {}, reason)
+
+        if action_id == "screenshot":
+            import io
+            import os
+            import stat
+            import warnings
+            from pathlib import PurePosixPath, PureWindowsPath
+
+            if workspace is None:
+                return unknown("The selected workspace is unavailable for screenshot read-back.")
+            requested = arguments.get("path")
+            if not isinstance(requested, str) or not requested.strip() or len(requested) > 1024:
+                return unknown("The screenshot action did not retain a valid workspace-relative path.")
+            normalized = requested.replace("\\", "/")
+            win_path = PureWindowsPath(requested)
+            posix_path = PurePosixPath(normalized)
+            parts = posix_path.parts
+            if (
+                win_path.drive or win_path.is_absolute() or posix_path.is_absolute()
+                or not parts or any(part in {"", ".", ".."} for part in parts)
+            ):
+                return failed("The screenshot target path is not a safe workspace-relative path.")
+            hwnd = arguments.get("hwnd")
+            if type(hwnd) is not int or hwnd <= 0:
+                return failed("The screenshot action did not identify a valid authorized HWND.")
+            try:
+                self.validate_window(app_session_id, hwnd)
+            except (KeyError, ValueError, RuntimeError, PermissionError, OSError) as exc:
+                return unknown(
+                    f"The authorized screenshot window could not be independently revalidated: {str(exc)[:300]}",
+                    {"hwnd": hwnd, "pid": identity.pid},
+                )
+
+            required_fingerprint = ("size_bytes", "sha256", "width", "height", "format")
+            if any(key not in data for key in required_fingerprint):
+                return unknown("The screenshot action did not retain a complete byte and image fingerprint.")
+            expected_size = data.get("size_bytes")
+            expected_hash = data.get("sha256")
+            expected_width = data.get("width")
+            expected_height = data.get("height")
+            expected_format = data.get("format")
+            if (
+                type(expected_size) is not int or not 1 <= expected_size <= 64 * 1024 * 1024
+                or not isinstance(expected_hash, str) or len(expected_hash) != 64
+                or any(character not in "0123456789abcdef" for character in expected_hash.casefold())
+                or type(expected_width) is not int or not 1 <= expected_width <= 10000
+                or type(expected_height) is not int or not 1 <= expected_height <= 10000
+                or expected_width * expected_height > 40_000_000
+                or not isinstance(expected_format, str)
+                or expected_format.upper() not in {"PNG", "JPEG", "BMP", "WEBP", "TIFF"}
+            ):
+                return unknown("The screenshot action fingerprint is malformed or outside the supported bounds.")
+
+            try:
+                base = Path(workspace).expanduser().resolve(strict=True)
+                if not base.is_dir():
+                    return unknown("The selected screenshot workspace is not an existing directory.")
+                target = base.joinpath(*parts)
+                cursor = base
+                for index, part in enumerate(parts):
+                    cursor = cursor / part
+                    item_stat = cursor.lstat()
+                    attributes = int(getattr(item_stat, "st_file_attributes", 0) or 0)
+                    if stat.S_ISLNK(item_stat.st_mode) or attributes & 0x400:
+                        return failed("The screenshot path contains a symlink or reparse point.")
+                    if index < len(parts) - 1 and not stat.S_ISDIR(item_stat.st_mode):
+                        return failed("A screenshot parent path component is not a directory.")
+                target = target.resolve(strict=True)
+                if target != base and base not in target.parents:
+                    return failed("The resolved screenshot file escapes the selected workspace.")
+                reported_path = data.get("path")
+                if not isinstance(reported_path, str):
+                    return failed("The screenshot action did not report the saved output path.")
+                reported_target = Path(reported_path).expanduser().resolve(strict=True)
+                if os.path.normcase(str(reported_target)) != os.path.normcase(str(target)):
+                    return failed("The saved screenshot path differs from the approved workspace target.")
+                initial_stat = target.lstat()
+                if not stat.S_ISREG(initial_stat.st_mode):
+                    return failed("The saved screenshot is not a regular file.")
+                if int(initial_stat.st_size) != expected_size:
+                    return failed("The saved screenshot byte count differs from the action-time fingerprint.")
+                if initial_stat.st_size > 64 * 1024 * 1024:
+                    return failed("The saved screenshot exceeds the 64 MiB verification limit.")
+
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(str(target), flags)
+                try:
+                    opened_stat = os.fstat(descriptor)
+                    attributes = int(getattr(opened_stat, "st_file_attributes", 0) or 0)
+                    if (
+                        not stat.S_ISREG(opened_stat.st_mode)
+                        or attributes & 0x400
+                        or opened_stat.st_size != initial_stat.st_size
+                    ):
+                        return failed("The opened screenshot changed identity or is not a regular file.")
+                    chunks = []
+                    digest = hashlib.sha256()
+                    byte_count = 0
+                    with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                        while True:
+                            chunk = stream.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            byte_count += len(chunk)
+                            if byte_count > 64 * 1024 * 1024:
+                                return failed("The screenshot exceeded the bounded read limit.")
+                            digest.update(chunk)
+                            chunks.append(chunk)
+                    final_stat = target.lstat()
+                    if (
+                        final_stat.st_dev != opened_stat.st_dev
+                        or final_stat.st_ino != opened_stat.st_ino
+                        or byte_count != opened_stat.st_size
+                    ):
+                        return failed("The screenshot path changed while independent read-back was in progress.")
+                finally:
+                    os.close(descriptor)
+
+                payload = b"".join(chunks)
+                from PIL import Image
+                buffer = io.BytesIO(payload)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", Image.DecompressionBombWarning)
+                    with Image.open(buffer) as picture:
+                        actual_format = str(picture.format or "").upper()
+                        actual_width, actual_height = picture.size
+                        if (
+                            actual_width <= 0 or actual_height <= 0
+                            or actual_width > 10000 or actual_height > 10000
+                            or actual_width * actual_height > 40_000_000
+                        ):
+                            return failed("The saved screenshot dimensions exceed the verification bounds.")
+                        picture.verify()
+                    buffer.seek(0)
+                    with Image.open(buffer) as picture:
+                        picture.load()
+                actual_hash = digest.hexdigest()
+                if (
+                    byte_count != expected_size
+                    or actual_hash != expected_hash.casefold()
+                    or actual_width != expected_width
+                    or actual_height != expected_height
+                    or actual_format != expected_format.upper()
+                ):
+                    return failed(
+                        "The saved screenshot does not match its action-time byte and image fingerprint.",
+                        {
+                            "hwnd": hwnd,
+                            "pid": identity.pid,
+                            "observed_bytes": byte_count,
+                            "observed_sha256": actual_hash,
+                            "observed_width": actual_width,
+                            "observed_height": actual_height,
+                            "observed_format": actual_format,
+                        },
+                    )
+                return VerificationResult(
+                    "verified", verifier_id,
+                    {
+                        "hwnd": hwnd,
+                        "pid": identity.pid,
+                        "relative_path": "/".join(parts),
+                        "bytes": byte_count,
+                        "sha256": actual_hash,
+                        "width": actual_width,
+                        "height": actual_height,
+                        "format": actual_format,
+                        "comparison": "fresh_bounded_image_file_readback",
+                    },
+                )
+            except FileNotFoundError:
+                return failed("The saved screenshot is missing during independent read-back.", {"hwnd": hwnd})
+            except (OSError, ValueError, TypeError) as exc:
+                return unknown(
+                    f"Independent screenshot inspection failed: {type(exc).__name__}: {str(exc)[:350]}",
+                    {"hwnd": hwnd, "pid": identity.pid},
+                )
+            except Exception as exc:
+                return failed(
+                    f"The saved screenshot is not a valid supported image: {type(exc).__name__}: {str(exc)[:300]}",
+                    {"hwnd": hwnd, "pid": identity.pid},
+                )
+
+        if self.uia is None:
+            return unknown(
+                "UI Automation is unavailable; no independent semantic read-back is possible.",
+                {"pid": identity.pid},
+            )
 
         def digest(value: Any) -> str:
             raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
