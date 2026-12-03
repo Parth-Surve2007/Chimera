@@ -331,6 +331,106 @@ def test_cua_snapshot_is_bound_to_exact_conversation_process_window_and_token():
         backend.close()
 
 
+
+def test_cua_click_records_expected_state_transition_from_fresh_accessibility_snapshots():
+    driver = FakeDriver(click_state_transition=True)
+    backend = _backend(driver)
+    expected = {
+        "kind": "element_property",
+        "role": "button",
+        "label": "Save",
+        "property": "selected",
+        "value": True,
+    }
+    try:
+        before = backend.inspect_window("conversation-a", 4321, 77)
+        save_token = before["elements"][1]["element_token"]
+        clicked = backend.click(
+            "conversation-a", 4321, 77, before["snapshot_ref"],
+            element_token=save_token, expected_state=expected,
+        )
+        assert clicked["status"] == "completed"
+        assert clicked["verified"] is False
+        assert clicked["_expected_state_precondition_satisfied"] is False
+        assert clicked["_source_snapshot_id"] == before["snapshot_id"]
+
+        after = backend.inspect_window("conversation-a", 4321, 77)
+        satisfied, details = CuaDriverBackend.evaluate_expected_state(after, expected)
+        assert satisfied is True
+        assert details["match_count"] == 1
+        assert after["snapshot_id"] != before["snapshot_id"]
+    finally:
+        backend.close()
+
+
+def test_cua_expected_state_requires_complete_unambiguous_exact_accessibility_assertion():
+    valid = {
+        "kind": "element_property",
+        "role": "button",
+        "label": "Save",
+        "property": "selected",
+        "value": True,
+    }
+    assert CuaDriverBackend.validate_expected_state(valid) == valid
+
+    invalid = [
+        {**valid, "property": "value"},
+        {**valid, "value": 1},
+        {**valid, "extra": "ignored"},
+        {"kind": "element_present", "role": "button", "label": " "},
+        {"kind": "element_absent", "role": "button", "label": "Save", "value": False},
+    ]
+    for assertion in invalid:
+        with pytest.raises(ValueError):
+            CuaDriverBackend.validate_expected_state(assertion)
+
+    incomplete = {
+        "status": "completed",
+        "degraded": False,
+        "truncated": False,
+        "elements_complete": False,
+        "element_count": 1,
+        "total_element_count": 1,
+        "elements": [{"role": "button", "label": "Save", "selected": True}],
+    }
+    satisfied, details = CuaDriverBackend.evaluate_expected_state(incomplete, valid)
+    assert satisfied is None
+    assert "incomplete" in details["reason"]
+
+    ambiguous = {
+        **incomplete,
+        "elements_complete": True,
+        "elements": [
+            {"role": "button", "label": "Save", "selected": True},
+            {"role": "button", "label": "Save", "selected": True},
+        ],
+        "element_count": 2,
+        "total_element_count": 2,
+    }
+    satisfied, details = CuaDriverBackend.evaluate_expected_state(ambiguous, valid)
+    assert satisfied is None
+    assert "exactly one" in details["reason"]
+
+
+def test_cua_click_rejects_invalid_expected_state_before_input_delivery():
+    driver = FakeDriver(click_state_transition=True)
+    backend = _backend(driver)
+    try:
+        before = backend.inspect_window("conversation-a", 4321, 77)
+        rejected = backend.click(
+            "conversation-a", 4321, 77, before["snapshot_ref"],
+            element_token=before["elements"][1]["element_token"],
+            expected_state={
+                "kind": "element_property", "role": "button", "label": "Save",
+                "property": "value", "value": True,
+            },
+        )
+        assert rejected["status"] == "blocked"
+        assert driver.click_inputs == []
+    finally:
+        backend.close()
+
+
 def test_cua_background_refusal_never_auto_escalates_and_requires_fresh_approved_retry():
     driver = FakeDriver(refuse_background=True)
     backend = _backend(driver)
@@ -752,6 +852,23 @@ def test_agent_runtime_validates_cua_click_forms_before_permission_prompt():
     assert AgentRuntime._validate_arguments(
         "computer.cua_click", valid_pixels,
     ) is None
+
+    valid_expected = {
+        **valid_token,
+        "expected_state": {
+            "kind": "element_property", "role": "button", "label": "Save",
+            "property": "selected", "value": True,
+        },
+    }
+    assert AgentRuntime._validate_arguments("computer.cua_click", valid_expected) is None
+    for expected_state in [
+        {"kind": "element_property", "role": "button", "label": "Save", "property": "value", "value": True},
+        {"kind": "element_present", "role": "button", "label": "Save", "unknown": True},
+    ]:
+        with pytest.raises(ValueError, match="expected_state"):
+            AgentRuntime._validate_arguments(
+                "computer.cua_click", {**valid_token, "expected_state": expected_state},
+            )
 
     invalid = [
         {key: value for key, value in valid_token.items() if key != "element_token"},
