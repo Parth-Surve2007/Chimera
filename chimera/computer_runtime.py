@@ -426,10 +426,14 @@ class WindowsUIABackend:
                 value = getattr(item, name)
                 return bool(value() if callable(value) else value)
             except Exception: return default
+        try:
+            selected = bool(item.iface_selection_item.CurrentIsSelected)
+        except Exception:
+            selected = None
         try: name = item.window_text()
         except Exception: name = ""
         runtime_id = getattr(info, "runtime_id", None)
-        return {"backend": "uia", "runtime_id": str(runtime_id) if runtime_id is not None else None, "parent": parent, "name": name, "automation_id": info.automation_id, "class_name": info.class_name, "control_type": info.control_type, "process_id": info.process_id, "rectangle": bounds, "enabled": safe_bool("is_enabled"), "offscreen": safe_bool("is_offscreen"), "focused": safe_bool("has_focus"), "patterns": patterns}
+        return {"backend": "uia", "runtime_id": str(runtime_id) if runtime_id is not None else None, "parent": parent, "name": name, "automation_id": info.automation_id, "class_name": info.class_name, "control_type": info.control_type, "process_id": info.process_id, "rectangle": bounds, "enabled": safe_bool("is_enabled"), "offscreen": safe_bool("is_offscreen"), "focused": safe_bool("has_focus"), "selected": selected, "patterns": patterns}
     def elements(self, hwnd: int, depth=3, limit=250):
         root = self.desktop.window(handle=hwnd); result=[]; pending=[(root,0)]
         while pending and len(result)<limit:
@@ -467,6 +471,7 @@ class WindowsUIABackend:
             "patterns": info.get("patterns", []),
             "name": info.get("name", ""),
             "process_id": int(info.get("process_id") or 0),
+            "selected": info.get("selected"),
         }
 
     def focus_element(self, hwnd: int, runtime_id: str, expected_pid: int) -> dict:
@@ -743,6 +748,8 @@ class ComputerSessionManager:
         # One-use, in-memory baselines for independently verifying scoped UIA text entry.
         # Raw text never leaves this process-local receipt store.
         self._visual_text_receipts: dict[str, dict[str, Any]] = {}
+        # Process-local, one-use read-back receipts for scoped UIA pointer/key inputs.
+        self._visual_state_receipts: dict[str, dict[str, Any]] = {}
         # CUA click receipts bind a verified transition to one exact delivered click.
         self._cua_click_receipts: dict[str, dict[str, Any]] = {}
         self.profile_store = ProfileStore(profile_store_path or application_profile_path())
