@@ -367,7 +367,7 @@ class WorkspaceTools:
                 target = self._path(name, self.output)
                 if target.exists(): raise ValueError("artifact already exists; refusing to overwrite")
                 self.output.mkdir(parents=True, exist_ok=True)
-                with target.open("x", encoding="utf-8") as stream: stream.write(content)
+                with target.open("x", encoding="utf-8", newline="") as stream: stream.write(content)
                 return OperationResult(operation_id, "completed", {"artifact": str(target), "bytes": len(content.encode("utf-8"))})
 
             if operation_id == "create_file":
