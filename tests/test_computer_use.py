@@ -224,6 +224,81 @@ class _FakeUIA:
         return {"status": "completed", "verified": True, "backend": "uia", "value": value}
 
 
+def test_computer_inspect_elements_is_compared_with_a_fresh_uia_tree(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+    from chimera.computer_runtime import ComputerObservation
+
+    manager = ComputerSessionManager(tmp_path)
+    _seed_uia_reference(manager, monkeypatch)
+    element = {
+        "backend": "uia",
+        "runtime_id": "runtime-42",
+        "parent": 99,
+        "name": "Save",
+        "automation_id": "saveButton",
+        "class_name": "Button",
+        "control_type": "Button",
+        "process_id": 4321,
+        "rectangle": {"left": 10, "top": 10, "right": 80, "bottom": 40},
+        "enabled": True,
+        "offscreen": False,
+        "focused": False,
+        "patterns": ["Invoke"],
+    }
+    previous = manager.observations["agent-session"][1]
+    observation = ComputerObservation(
+        observation_id="observation-uia-1",
+        session_id="agent-session",
+        generation=3,
+        created_at=previous.created_at,
+        backend="uia",
+        application={},
+        windows=[{"hwnd": 99, "pid": 4321}],
+        elements=[element],
+    )
+    manager.observations["agent-session"] = (3, observation)
+
+    class FreshTree:
+        def __init__(self):
+            self.elements_result = [dict(element)]
+
+        def elements(self, hwnd, depth, limit):
+            assert (hwnd, depth, limit) == (99, 3, 250)
+            return [dict(item) for item in self.elements_result]
+
+    manager.uia = FreshTree()
+    arguments = {"session_id": "agent-session", "depth": 3, "limit": 250}
+    execution = {
+        "status": "completed",
+        "data": {
+            "items": {
+                "observation_id": observation.observation_id,
+                "session_id": observation.session_id,
+                "generation": observation.generation,
+                "backend": "uia",
+                "selected_window": observation.windows[0],
+                "elements": [dict(element, reference_id="ref", session_id="agent-session", observation_generation=3)],
+                "element_count": 1,
+            }
+        },
+    }
+
+    verified = ActionVerifier().verify(
+        "computer.inspect_elements", arguments, execution,
+        connector=manager, action_id="inspect_elements", session_id="conversation-1",
+    )
+    assert verified.status == "verified"
+    assert verified.evidence["comparison"] == "fresh_uia_tree_readback"
+
+    manager.uia.elements_result[0]["name"] = "Different control"
+    changed = ActionVerifier().verify(
+        "computer.inspect_elements", arguments, execution,
+        connector=manager, action_id="inspect_elements", session_id="conversation-1",
+    )
+    assert changed.status == "failed"
+    assert "tree changed" in changed.reason
+
+
 def test_computer_uia_set_value_gets_fresh_independent_verification(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from chimera.agent_runtime import AgentRuntime
