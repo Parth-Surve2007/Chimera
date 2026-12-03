@@ -1180,3 +1180,58 @@ def test_reinspection_keeps_oversized_verifier_evidence_unknown(test_env, monkey
     assert stored.steps[0].verification_status == "unknown"
     assert stored.steps[0].result_data["verification"]["verifier_id"] == "recovery.evidence_too_large"
     assert len(json.dumps(stored.steps[0].result_data)) < 10_000
+
+
+
+def test_reinspection_recovers_private_artifact_with_its_exact_destination(test_env):
+    arguments = {
+        "name": "recovered-report.md",
+        "content": "# Recovery\n\nThis artifact already exists.",
+    }
+    session_id = "artifact-recovery-session"
+    target = (
+        test_env["workspace"]
+        / ".chimera-agent-artifacts"
+        / session_id
+        / arguments["name"]
+    )
+    target.parent.mkdir(parents=True)
+    target.write_text(arguments["content"], encoding="utf-8")
+
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    agent_session_id = runtime.create_session(
+        workspace=test_env["workspace"], mode="build"
+    )
+    task_id = task_store.create(agent_session_id, "Recover a private artifact", mode="build")
+    task_store.transition(task_id, "running")
+    invocation_id = "wf-reinspect-private-artifact"
+    runtime._record(agent_session_id, "tool.call.requested", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.create_artifact",
+        "arguments": arguments,
+    })
+    runtime._record(agent_session_id, "tool.started", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.create_artifact",
+        "arguments": arguments,
+    })
+    orchestrator = AgenticWorkflowOrchestrator(
+        runtime, task_store, test_env["workspace"]
+    )
+    plan = _build_recovery_plan(
+        test_env, orchestrator, agent_session_id, task_id, invocation_id
+    )
+    plan.steps[0].tool = "create_artifact"
+    plan.steps[0].arguments = arguments
+    orchestrator.plan_store.save_plan(plan)
+
+    assert orchestrator.recover_interrupted_workflows()[0]["status"] == "recovery_required"
+    result = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert result["status"] == "verified"
+    assert recovered.steps[0].result_data["data"]["artifact"] == str(target.resolve())
+    assert recovered.steps[0].result_data["data"]["path"] == str(target.resolve())
+    assert recovered.steps[0].result_data["data"]["recovered_postcondition"] is True
+
