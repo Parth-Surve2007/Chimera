@@ -7,6 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from typing import Any
 from .computer_use import WindowsComputerUse
 from .interaction import (BrowserBackendDescriptor, GroundedInputBackend,
                           InteractionStrategyEngine, UIABackendDescriptor,
@@ -1397,8 +1398,21 @@ class ComputerSessionManager:
                     {field: item.get(field) for field in fields}
                     for item in items
                 ]
+            returned_elements = data.get("elements")
+            if not isinstance(returned_elements, list):
+                return failed("The desktop tool result did not retain its observed element list.")
+            returned_signature = signature(returned_elements)
             before_signature = signature(observed)
             fresh_signature = signature(fresh)
+            if returned_signature != before_signature:
+                return failed(
+                    "The desktop tool result differs from the manager's recorded observation.",
+                    {
+                        "observation_id": observation.observation_id,
+                        "returned_sha256": digest(returned_signature),
+                        "recorded_sha256": digest(before_signature),
+                    },
+                )
             if before_signature != fresh_signature:
                 return failed(
                     "The UIA element tree changed between the original observation and independent read-back.",
