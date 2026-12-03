@@ -111,7 +111,7 @@ class FakeDriver:
     def __init__(
         self, *, refuse_background=False, refuse_background_draw=False,
         unverifiable_background_draw=False, partial_background_draw=False,
-        fail_background_drag_number=None,
+        fail_background_drag_number=None, click_state_transition=False,
     ):
         self.refuse_background = refuse_background
         self.refuse_background_draw = refuse_background_draw
@@ -124,6 +124,8 @@ class FakeDriver:
         self.shutdown_called = False
         self.snapshot_number = 0
         self.after_draw = 0
+        self.click_state_transition = click_state_transition
+        self.click_selected = False
 
     async def list_apps(self, _request):
         return SimpleNamespace(apps=[
@@ -163,6 +165,25 @@ class FakeDriver:
             min=None,
             max=None,
         )
+        elements = [element]
+        if self.click_state_transition:
+            elements.append(SimpleNamespace(
+                element_index=2,
+                element_token=f"s{number:08x}:2",
+                role="button",
+                depth=1,
+                label="Save",
+                value=None,
+                value_description=None,
+                enabled=True,
+                selected=self.click_selected,
+                in_web_content=False,
+                actions=["click"],
+                parent_index=0,
+                frame=SimpleNamespace(x=220.0, y=120.0, w=20.0, h=20.0),
+                min=None,
+                max=None,
+            ))
         screenshot = _png_bytes(self.after_draw) if request.values["include_screenshot"] else None
         images = []
         if screenshot is not None:
@@ -177,10 +198,10 @@ class FakeDriver:
             app_name="Paint",
             window_title="Untitled - Paint",
             tree_markdown="Window\n  Canvas: Drawing Canvas",
-            elements=[element],
-            element_count=1,
-            total_element_count=1,
-            returned_element_count=1,
+            elements=elements,
+            element_count=len(elements),
+            total_element_count=len(elements),
+            returned_element_count=len(elements),
             filtered_element_count=0,
             elements_complete=True,
             degraded=False,
@@ -206,6 +227,8 @@ class FakeDriver:
         self.click_inputs.append(request.values)
         if request.values["delivery_mode"] is DeliveryMode.BACKGROUND and self.refuse_background:
             raise FakeToolRefusal()
+        if self.click_state_transition:
+            self.click_selected = True
         return SimpleNamespace(
             effect=Effect.CONFIRMED,
             route=Route.ACCESSIBILITY,
@@ -300,7 +323,7 @@ def test_cua_snapshot_is_bound_to_exact_conversation_process_window_and_token():
             "conversation-a", 4321, 77, snapshot_ref,
             element_token=element_token,
         )
-        assert result["status"] == "action_returned"
+        assert result["status"] == "completed"
         assert result["verified"] is False
         assert result["snapshot_invalidated"] is True
         assert driver.click_inputs[0]["delivery_mode"] is DeliveryMode.BACKGROUND
@@ -344,7 +367,7 @@ def test_cua_background_refusal_never_auto_escalates_and_requires_fresh_approved
             "conversation-a", 4321, 77, fresh["snapshot_ref"],
             element_token=fresh_token, foreground=True,
         )
-        assert foreground["status"] == "action_returned"
+        assert foreground["status"] == "completed"
         assert foreground["foreground_escalation_used"] is True
         assert len(driver.click_inputs) == 2
         assert driver.click_inputs[1]["delivery_mode"] is DeliveryMode.FOREGROUND
