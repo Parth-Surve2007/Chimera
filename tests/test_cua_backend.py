@@ -1056,6 +1056,216 @@ def test_manager_restricts_cua_windows_to_launch_approved_hwnd_set():
     assert manager.cua.draw_calls == []
 
 
+
+def _seed_expected_state_cua_manager(*, precondition_satisfied=False, fresh_snapshot=None):
+    from types import SimpleNamespace
+    from chimera.computer_runtime import ComputerSessionManager
+
+    class FakeWindowsBackend:
+        def window_process_id(self, hwnd):
+            return 4321 if hwnd == 77 else None
+
+    class FakeCua:
+        def __init__(self):
+            self.inspect_calls = []
+
+        def click(self, *args, **kwargs):
+            return {
+                "status": "completed",
+                "verified": False,
+                "_expected_state_precondition_satisfied": precondition_satisfied,
+                "_source_snapshot_id": "source-snapshot",
+            }
+
+        def inspect_window(self, owner, pid, window_id, *, include_screenshot=False):
+            self.inspect_calls.append((owner, pid, window_id, include_screenshot))
+            return fresh_snapshot
+
+    manager = ComputerSessionManager.__new__(ComputerSessionManager)
+    manager.backend = FakeWindowsBackend()
+    manager.cua = FakeCua()
+    manager._cua_click_receipts = {}
+    identity = SimpleNamespace(
+        pid=4321,
+        executable="C:/Windows/mspaint.exe",
+        owner_session_id="conversation-a",
+        session_id="app-session",
+        authorized_hwnds=(77,),
+    )
+    manager.sessions = {"app-session": identity}
+    manager._identity_is_current = lambda _identity: True
+    manager._cua_authorized_identity = lambda _app, _owner: identity
+    manager.fresh_test_snapshot = fresh_snapshot
+    return manager
+
+
+def _expected_save_snapshot(*, selected=True, status="completed", complete=True):
+    return {
+        "status": status,
+        "snapshot_id": "post-click-snapshot",
+        "degraded": False,
+        "truncated": False,
+        "elements_complete": complete,
+        "element_count": 1,
+        "total_element_count": 1,
+        "elements": [{
+            "role": "button",
+            "label": "Save",
+            "enabled": True,
+            "selected": selected,
+        }],
+    }
+
+
+def test_cua_click_verifier_requires_fresh_transition_and_consumes_receipt():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {
+        "kind": "element_property", "role": "button", "label": "Save",
+        "property": "selected", "value": True,
+    }
+    manager = _seed_expected_state_cua_manager(fresh_snapshot=_expected_save_snapshot())
+    arguments = {
+        "session_id": "app-session", "window_id": 77,
+        "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        "expected_state": expected,
+    }
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token", expected_state=expected,
+    )
+    assert delivered["status"] == "completed"
+    assert delivered["verified"] is False
+    assert delivered["verification"] == "pending_fresh_cua_accessibility_readback"
+    assert "_source_snapshot_id" not in delivered
+    assert "_expected_state_precondition_satisfied" not in delivered
+
+    verifier = ActionVerifier()
+    result = verifier.verify(
+        "computer.cua_click", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "verified"
+    assert result.evidence["comparison"] == "fresh_cua_accessibility_tree_expected_state_transition"
+    assert result.evidence["precondition_satisfied"] is False
+    assert result.evidence["postcondition_satisfied"] is True
+    assert manager.cua.inspect_calls == [("conversation-a", 4321, 77, False)]
+
+    replay = verifier.verify(
+        "computer.cua_click", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert replay.status == "unknown"
+    assert "already consumed" in replay.reason
+
+
+def test_cua_click_verifier_rejects_state_that_already_held_before_click():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "button", "label": "Save"}
+    manager = _seed_expected_state_cua_manager(
+        precondition_satisfied=True,
+        fresh_snapshot=_expected_save_snapshot(),
+    )
+    arguments = {
+        "session_id": "app-session", "window_id": 77,
+        "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        "expected_state": expected,
+    }
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token", expected_state=expected,
+    )
+    result = ActionVerifier().verify(
+        "computer.cua_click", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "failed"
+    assert "already held before the click" in result.reason
+
+
+def test_cua_click_verifier_keeps_mismatched_or_incomplete_post_state_unverified():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "dialog", "label": "Export"}
+    for fresh_snapshot, expected_status in [
+        (_expected_save_snapshot(), "failed"),
+        (_expected_save_snapshot(status="degraded"), "unknown"),
+        (_expected_save_snapshot(complete=False), "unknown"),
+    ]:
+        manager = _seed_expected_state_cua_manager(fresh_snapshot=fresh_snapshot)
+        arguments = {
+            "session_id": "app-session", "window_id": 77,
+            "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+            "expected_state": expected,
+        }
+        delivered = manager.cua_click(
+            "app-session", "conversation-a", 77, "pre-click-ref",
+            element_token="save-token", expected_state=expected,
+        )
+        result = ActionVerifier().verify(
+            "computer.cua_click", arguments,
+            {"status": "completed", "data": delivered},
+            connector=manager, action_id="cua_click", session_id="conversation-a",
+        )
+        assert result.status == expected_status
+
+
+def test_cua_click_without_explicit_expected_state_remains_unknown():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "dialog", "label": "Export"}
+    manager = _seed_expected_state_cua_manager(fresh_snapshot=_expected_save_snapshot())
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token",
+    )
+    assert delivered["status"] == "completed"
+    assert "verification_receipt" not in delivered
+
+    result = ActionVerifier().verify(
+        "computer.cua_click",
+        {
+            "session_id": "app-session", "window_id": 77,
+            "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        },
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "unknown"
+    assert "expected-state receipt" in result.reason
+    assert manager.cua.inspect_calls == []
+
+
+def test_cua_click_receipt_is_bound_to_exact_expected_state_and_window():
+    from chimera.action_verification import ActionVerifier
+
+    expected = {"kind": "element_present", "role": "dialog", "label": "Export"}
+    manager = _seed_expected_state_cua_manager(fresh_snapshot=_expected_save_snapshot())
+    arguments = {
+        "session_id": "app-session", "window_id": 77,
+        "snapshot_ref": "pre-click-ref", "element_token": "save-token",
+        "expected_state": expected,
+    }
+    delivered = manager.cua_click(
+        "app-session", "conversation-a", 77, "pre-click-ref",
+        element_token="save-token", expected_state=expected,
+    )
+    altered = {**arguments, "expected_state": {
+        "kind": "element_present", "role": "dialog", "label": "Different Dialog",
+    }}
+    result = ActionVerifier().verify(
+        "computer.cua_click", altered,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="cua_click", session_id="conversation-a",
+    )
+    assert result.status == "unknown"
+    assert "exact approved click request" in result.reason
+
+
 def test_cua_drag_structured_background_refusal_is_parsed_from_tool_result_content():
     class StructuredRefusalDriver(FakeDriver):
         async def drag(self, request):
