@@ -759,11 +759,17 @@ class MainWindow:
                                         ),
                                         style=ft.ButtonStyle(color=FOCUS),
                                     ),
-                                    ft.TextButton(
-                                        "CONFIRM NOT APPLIED",
-                                        on_click=lambda e, pid=plan.plan_id, sid=step.step_id: self._show_recovery_confirmation(pid, sid),
-                                        style=ft.ButtonStyle(color=ACCENT),
-                                    ),
+                                    *([
+                                        ft.TextButton(
+                                            "CONFIRM NOT APPLIED",
+                                            on_click=lambda e, pid=plan.plan_id, sid=step.step_id: self._show_recovery_confirmation(pid, sid),
+                                            style=ft.ButtonStyle(color=ACCENT),
+                                        )
+                                    ] if (
+                                        isinstance(step.result_data, dict)
+                                        and isinstance(step.result_data.get("reinspection"), dict)
+                                        and step.verification_status in {"failed", "unknown"}
+                                    ) else []),
                                 ], wrap=True, spacing=4)
                             ] if step.execution_state.value == "recovery_required" else []),
                         ], spacing=5),
