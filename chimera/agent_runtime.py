@@ -1092,6 +1092,7 @@ class AgentRuntime:
                 "session_id": str, "reference_id": str, "action": str,
                 "points": list, "strokes": list, "button": str, "duration_ms": int,
                 "text": str, "key": str, "direction": str, "steps": int,
+                "expected_state": dict,
             },
         }
         expected = contracts.get(operation)
@@ -1124,6 +1125,14 @@ class AgentRuntime:
                 if operation == "computer.visual_action" and name == "duration_ms":
                     raise ValueError("duration_ms must be an integer between 0 and 2000")
                 raise ValueError(f"argument {name} must be {kind.__name__}")
+        if operation == "computer.visual_action" and "expected_state" in arguments:
+            if arguments.get("action") not in {"click", "double_click", "press_key"}:
+                raise ValueError("expected_state is supported only for click, double_click and press_key")
+            try:
+                ComputerSessionManager.validate_visual_expected_state(arguments["expected_state"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid expected_state: {exc}") from exc
+
         required_arguments = {
             "computer.run_command": {"command", "cwd", "timeout_seconds"},
             "computer.start_command": {"command", "cwd", "timeout_seconds"},

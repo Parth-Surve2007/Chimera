@@ -988,6 +988,34 @@ def test_visual_action_is_a_registered_approval_gated_tool(tmp_path, monkeypatch
             raise AssertionError(f"invalid visual action was accepted: {invalid}")
 
 
+
+def test_visual_action_expected_state_schema_is_strict_and_action_scoped():
+    from chimera.agent_runtime import AgentRuntime
+
+    valid = {
+        "session_id": "s",
+        "reference_id": "r",
+        "action": "click",
+        "points": [[0.5, 0.5]],
+        "expected_state": {"property": "selected", "value": True},
+    }
+    assert AgentRuntime._validate_arguments("computer.visual_action", valid) is None
+
+    invalid = [
+        {**valid, "expected_state": {"property": "enabled", "value": True}},
+        {**valid, "expected_state": {"property": "selected", "value": 1}},
+        {**valid, "expected_state": {"property": "selected", "value": True, "extra": 1}},
+        {**valid, "action": "stroke"},
+    ]
+    for payload in invalid:
+        try:
+            AgentRuntime._validate_arguments("computer.visual_action", payload)
+        except ValueError as exc:
+            assert "expected_state" in str(exc)
+        else:
+            raise AssertionError(f"invalid UIA expected-state action was accepted: {payload}")
+
+
 def test_visual_action_manager_requires_fresh_target_and_operator_approval(tmp_path, monkeypatch):
     manager = ComputerSessionManager(tmp_path)
     reference = _seed_uia_reference(manager, monkeypatch)
@@ -1048,7 +1076,9 @@ def test_visual_action_manager_requires_fresh_target_and_operator_approval(tmp_p
         approved=True, options=options,
     )
     assert completed["status"] == "completed"
-    assert completed["verified"] is True
+    assert completed["verified"] is False
+    assert completed["pixel_change_observed"] is True
+    assert completed["verification"] == "unknown_no_semantic_postcondition"
     assert fake_input.calls[0]["hwnd"] == 99
     assert fake_input.calls[0]["expected_pid"] == 4321
     assert fake_input.calls[0]["element_pid"] == 4321
@@ -1056,6 +1086,227 @@ def test_visual_action_manager_requires_fresh_target_and_operator_approval(tmp_p
         "left": 10, "top": 20, "right": 210, "bottom": 220,
     }
 
+
+
+
+def _visual_selected_state_components(*, before_selected=False, after_selected=True, readback_selected=None, focus_selects=False):
+    from types import SimpleNamespace
+
+    class SelectedUIA(_FakeUIA):
+        def __init__(self):
+            super().__init__()
+            self.selected = before_selected
+            self.readback_selected = readback_selected
+
+        def visual_target(self, hwnd, runtime_id, expected_pid):
+            return {
+                "rectangle": {"left": 10, "top": 20, "right": 210, "bottom": 220},
+                "control_type": "ListItem",
+                "patterns": ["SelectionItem"],
+                "process_id": expected_pid,
+                "selected": self.selected,
+            }
+
+        def focus_element(self, hwnd, runtime_id, expected_pid):
+            if focus_selects:
+                self.selected = True
+            return {"status": "completed", "verified": True}
+
+        def _find(self, hwnd, runtime_id):
+            return SimpleNamespace(element_info=SimpleNamespace(process_id=4321))
+
+        def _info(self, item, parent=None):
+            selected = self.selected if self.readback_selected is None else self.readback_selected
+            return {"selected": selected}
+
+    class VisualNative:
+        def foreground_hwnd(self): return 99
+        def foreground_pid(self): return 4321
+        def focus_window(self, hwnd): assert hwnd == 99
+
+    class SelectedVisualInput:
+        def __init__(self, uia):
+            self.uia = uia
+            self.native = VisualNative()
+            self.calls = []
+
+        def _native(self):
+            return self.native
+
+        def execute(self, **kwargs):
+            self.calls.append(kwargs)
+            self.uia.selected = after_selected
+            return {
+                "status": "completed", "accepted": True, "verified": True,
+                "backend": "scoped_win32_input", "action": kwargs["action"],
+                "before_sha256": "pixel-before", "after_sha256": "pixel-after",
+                "changed_fraction": 0.1, "events_sent": 2,
+            }
+
+    uia = SelectedUIA()
+    return uia, SelectedVisualInput(uia)
+
+
+def _run_visual_selected_state_action(
+    manager, reference, *, action="click", before_selected=False,
+    after_selected=True, readback_selected=None, expected_value=True,
+    include_expected_state=True, key=None, focus_selects=False,
+):
+    uia, visual_input = _visual_selected_state_components(
+        before_selected=before_selected,
+        after_selected=after_selected,
+        readback_selected=readback_selected,
+        focus_selects=focus_selects,
+    )
+    manager.backend.window_rect = lambda _hwnd: {
+        "left": 0, "top": 0, "right": 800, "bottom": 800,
+    }
+    manager.uia = uia
+    manager.visual_input = visual_input
+    arguments = {
+        "session_id": "agent-session",
+        "reference_id": reference.reference_id,
+        "action": action,
+        "points": [[0.5, 0.5]] if action in {"click", "double_click"} else None,
+        "key": key,
+    }
+    if include_expected_state:
+        arguments["expected_state"] = {
+            "property": "selected",
+            "value": expected_value,
+        }
+    result = manager.act_reference(
+        "agent-session", reference.reference_id, "visual_action",
+        approved=True, options=arguments,
+    )
+    return result, uia, visual_input, arguments
+
+
+def test_scoped_uia_click_selected_state_uses_fresh_readback_not_pixel_diff(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, arguments = _run_visual_selected_state_action(
+        manager, reference, action="click",
+    )
+    assert delivered["status"] == "completed"
+    assert delivered["verified"] is False
+    assert delivered["pixel_change_observed"] is True
+    assert delivered["verification"] == "pending_fresh_uia_selection_readback"
+    assert delivered["verification_receipt"]
+    assert visual_input.calls[0]["action"] == "click"
+
+    verifier = ActionVerifier()
+    result = verifier.verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "verified"
+    assert result.evidence["before_selected"] is False
+    assert result.evidence["after_selected"] is True
+    assert result.evidence["comparison"] == "fresh_uia_selection_item_state_transition"
+
+    replay = verifier.verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert replay.status == "unknown"
+    assert "already consumed" in replay.reason
+
+
+def test_scoped_uia_keypress_can_verify_exact_selected_state_transition(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, arguments = _run_visual_selected_state_action(
+        manager, reference, action="press_key", key="SPACE",
+    )
+    assert delivered["status"] == "completed"
+    assert visual_input.calls[0]["action"] == "press_key"
+
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "verified"
+
+
+def test_scoped_uia_selected_state_mismatch_and_unreadable_readback_fail_closed(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, _input, arguments = _run_visual_selected_state_action(
+        manager, reference, after_selected=False, readback_selected=False,
+    )
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "failed"
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, _input, arguments = _run_visual_selected_state_action(
+        manager, reference, after_selected=True, readback_selected=None,
+    )
+    # A provider that cannot expose selection state must not accidentally pass.
+    _uia._info = lambda _item, _parent=None: {"selected": None}
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "unknown"
+
+
+def test_scoped_uia_expected_selected_state_already_holds_blocks_input(tmp_path, monkeypatch):
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, _arguments = _run_visual_selected_state_action(
+        manager, reference, before_selected=True, after_selected=False,
+    )
+    assert delivered["status"] == "blocked"
+    assert "already holds" in delivered["reason"]
+    assert visual_input.calls == []
+
+
+
+def test_scoped_uia_keypress_rechecks_selected_state_after_focus_preparation(tmp_path, monkeypatch):
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, _arguments = _run_visual_selected_state_action(
+        manager, reference, action="press_key", key="SPACE", focus_selects=True,
+    )
+    assert delivered["status"] == "blocked"
+    assert "after focus preparation" in delivered["reason"]
+    assert visual_input.calls == []
+
+
+def test_visual_pointer_or_key_pixel_change_never_claims_semantic_success(tmp_path, monkeypatch):
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, _input, arguments = _run_visual_selected_state_action(
+        manager, reference, include_expected_state=False,
+    )
+    assert delivered["status"] == "completed"
+    assert delivered["pixel_change_observed"] is True
+    assert delivered["verified"] is False
+
+    result = ActionVerifier().verify(
+        "computer.visual_action", arguments,
+        {"status": "completed", "data": delivered},
+        connector=manager, action_id="visual_action", session_id="conversation-1",
+    )
+    assert result.status == "unknown"
 
 
 def _visual_text_entry_components(before_text, after_transform, *, source="ValuePattern"):

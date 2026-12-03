@@ -426,10 +426,14 @@ class WindowsUIABackend:
                 value = getattr(item, name)
                 return bool(value() if callable(value) else value)
             except Exception: return default
+        try:
+            selected = bool(item.iface_selection_item.CurrentIsSelected)
+        except Exception:
+            selected = None
         try: name = item.window_text()
         except Exception: name = ""
         runtime_id = getattr(info, "runtime_id", None)
-        return {"backend": "uia", "runtime_id": str(runtime_id) if runtime_id is not None else None, "parent": parent, "name": name, "automation_id": info.automation_id, "class_name": info.class_name, "control_type": info.control_type, "process_id": info.process_id, "rectangle": bounds, "enabled": safe_bool("is_enabled"), "offscreen": safe_bool("is_offscreen"), "focused": safe_bool("has_focus"), "patterns": patterns}
+        return {"backend": "uia", "runtime_id": str(runtime_id) if runtime_id is not None else None, "parent": parent, "name": name, "automation_id": info.automation_id, "class_name": info.class_name, "control_type": info.control_type, "process_id": info.process_id, "rectangle": bounds, "enabled": safe_bool("is_enabled"), "offscreen": safe_bool("is_offscreen"), "focused": safe_bool("has_focus"), "selected": selected, "patterns": patterns}
     def elements(self, hwnd: int, depth=3, limit=250):
         root = self.desktop.window(handle=hwnd); result=[]; pending=[(root,0)]
         while pending and len(result)<limit:
@@ -467,6 +471,7 @@ class WindowsUIABackend:
             "patterns": info.get("patterns", []),
             "name": info.get("name", ""),
             "process_id": int(info.get("process_id") or 0),
+            "selected": info.get("selected"),
         }
 
     def focus_element(self, hwnd: int, runtime_id: str, expected_pid: int) -> dict:
@@ -743,6 +748,8 @@ class ComputerSessionManager:
         # One-use, in-memory baselines for independently verifying scoped UIA text entry.
         # Raw text never leaves this process-local receipt store.
         self._visual_text_receipts: dict[str, dict[str, Any]] = {}
+        # Process-local, one-use read-back receipts for scoped UIA pointer/key inputs.
+        self._visual_state_receipts: dict[str, dict[str, Any]] = {}
         # CUA click receipts bind a verified transition to one exact delivered click.
         self._cua_click_receipts: dict[str, dict[str, Any]] = {}
         self.profile_store = ProfileStore(profile_store_path or application_profile_path())
@@ -942,6 +949,37 @@ class ComputerSessionManager:
             return bool(self.cua.can_foreground_draw_retry(owner_session_id, identity.pid))
         except Exception:
             return False
+
+    @staticmethod
+    def validate_visual_expected_state(expected_state: Any) -> dict:
+        """Validate a one-property assertion against the exact UIA target."""
+        if not isinstance(expected_state, dict) or set(expected_state) != {"property", "value"}:
+            raise ValueError("expected_state must contain exactly property and value")
+        if expected_state.get("property") != "selected":
+            raise ValueError("visual expected_state.property must be selected")
+        value = expected_state.get("value")
+        if type(value) is not bool:
+            raise ValueError("visual expected_state.value must be a boolean")
+        return {"property": "selected", "value": value}
+
+    @staticmethod
+    def _visual_state_request_digest(arguments: dict, expected_state: dict) -> str:
+        import hashlib
+        payload = {
+            "session_id": arguments.get("session_id"),
+            "reference_id": arguments.get("reference_id"),
+            "action": arguments.get("action"),
+            "points": arguments.get("points"),
+            "button": arguments.get("button", "left"),
+            "key": arguments.get("key"),
+            "duration_ms": arguments.get("duration_ms", 250),
+            "expected_state": expected_state,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     @staticmethod
     def _cua_click_request_digest(
@@ -1738,7 +1776,11 @@ class ComputerSessionManager:
         if self.backend.window_process_id(reference.hwnd) != identity.pid:
             return failed("The target HWND no longer belongs to the authorized process.")
         if action_id == "visual_action":
-            return self._verify_visual_text_entry(
+            if arguments.get("action") == "type_text":
+                return self._verify_visual_text_entry(
+                    arguments, data, reference, identity, owner_session_id, verifier_id,
+                )
+            return self._verify_visual_selected_state(
                 arguments, data, reference, identity, owner_session_id, verifier_id,
             )
         if not callable(getattr(self.uia, "_find", None)):
@@ -2116,6 +2158,120 @@ class ComputerSessionManager:
             "A fresh complete CUA accessibility snapshot confirms the requested state transition.",
         )
 
+    def _verify_visual_selected_state(
+        self,
+        arguments: dict,
+        data: dict,
+        reference: ElementReference,
+        identity: ApplicationIdentity,
+        owner_session_id: str,
+        verifier_id: str,
+    ):
+        """Verify a scoped UIA-targeted pointer/key action through fresh selection state."""
+        import hashlib
+        from .action_verification import VerificationResult
+
+        def unknown(reason: str, evidence: dict | None = None):
+            return VerificationResult("unknown", verifier_id, evidence or {}, reason)
+
+        def failed(reason: str, evidence: dict | None = None):
+            return VerificationResult("failed", verifier_id, evidence or {}, reason)
+
+        receipt_id = data.get("verification_receipt")
+        if not isinstance(receipt_id, str) or not receipt_id:
+            return unknown(
+                "No UIA selected-state receipt was retained; input delivery and pixel changes do not verify the requested outcome."
+            )
+        receipt = self._visual_state_receipts.pop(receipt_id, None)
+        if not isinstance(receipt, dict):
+            return unknown("The one-use UIA selected-state receipt is unavailable or already consumed.")
+
+        expires_at = receipt.get("expires_at")
+        if (
+            isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
+            or expires_at <= time.monotonic()
+        ):
+            return unknown("The one-use UIA selected-state receipt expired before read-back.")
+
+        try:
+            expected_state = self.validate_visual_expected_state(arguments.get("expected_state"))
+        except (TypeError, ValueError) as exc:
+            return unknown(f"The UIA selected-state assertion is invalid: {str(exc)[:240]}")
+
+        action = arguments.get("action")
+        if action not in {"click", "double_click", "press_key"}:
+            return unknown("This scoped UIA input action does not have a selected-state postcondition contract.")
+
+        request_sha256 = self._visual_state_request_digest(arguments, expected_state)
+        if (
+            arguments.get("session_id") != receipt.get("session_id")
+            or owner_session_id != receipt.get("owner_session_id")
+            or reference.reference_id != receipt.get("reference_id")
+            or reference.session_id != receipt.get("session_id")
+            or reference.hwnd != receipt.get("hwnd")
+            or reference.runtime_id != receipt.get("runtime_id")
+            or reference.generation != receipt.get("generation")
+            or identity.pid != receipt.get("pid")
+            or identity.owner_session_id != owner_session_id
+            or action != receipt.get("action")
+            or expected_state != receipt.get("expected_state")
+            or request_sha256 != receipt.get("request_sha256")
+        ):
+            return unknown("The UIA selected-state receipt does not match this exact authorized input request.")
+
+        before_selected = receipt.get("before_selected")
+        if type(before_selected) is not bool:
+            return unknown("The pre-action UIA selection state was unavailable or unreliable.")
+        if before_selected is expected_state["value"]:
+            return failed("The requested selected state already held before input; no transition can be credited.")
+
+        reader = getattr(self.uia, "_find", None)
+        info_reader = getattr(self.uia, "_info", None)
+        if not callable(reader) or not callable(info_reader):
+            return unknown("The active UIA provider cannot freshly resolve and inspect the exact selected element.")
+        try:
+            item = reader(reference.hwnd, reference.runtime_id)
+            if item is None:
+                return unknown("The exact UIA target is no longer available for selected-state read-back.")
+            element_pid = int(getattr(item.element_info, "process_id", 0) or 0)
+            if element_pid != identity.pid:
+                return failed("The freshly resolved UIA element belongs to a different process.")
+            fresh_info = info_reader(item, reference.hwnd)
+        except Exception as exc:
+            return unknown(
+                f"Fresh UIA selected-state read-back failed: {type(exc).__name__}: {str(exc)[:300]}",
+                {"pid": identity.pid, "hwnd": reference.hwnd, "runtime_id": reference.runtime_id},
+            )
+
+        after_selected = fresh_info.get("selected") if isinstance(fresh_info, dict) else None
+        evidence = {
+            "pid": identity.pid,
+            "hwnd": reference.hwnd,
+            "runtime_id": reference.runtime_id,
+            "action": action,
+            "before_selected": before_selected,
+            "after_selected": after_selected if type(after_selected) is bool else None,
+            "expected_selected": expected_state["value"],
+            "expected_state_sha256": hashlib.sha256(json.dumps(
+                expected_state, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")).hexdigest(),
+            "comparison": "fresh_uia_selection_item_state_transition",
+        }
+        if type(after_selected) is not bool:
+            return unknown(
+                "Fresh UIA SelectionItem state was not readable as an exact boolean.",
+                evidence,
+            )
+        if after_selected is not expected_state["value"]:
+            return failed(
+                "Fresh UIA read-back does not show the explicitly requested selected state.",
+                evidence,
+            )
+        return VerificationResult(
+            "verified", verifier_id, evidence,
+            "A fresh UIA SelectionItem read-back confirms the requested selected-state transition.",
+        )
+
     def _verify_visual_text_entry(
         self,
         arguments: dict,
@@ -2425,6 +2581,38 @@ class ComputerSessionManager:
                     }
                 action = (options or {}).get("action")
                 text_before = None
+                visual_expected_state = None
+                selected_before = None
+                if "expected_state" in (options or {}):
+                    try:
+                        visual_expected_state = self.validate_visual_expected_state(
+                            (options or {}).get("expected_state")
+                        )
+                    except (TypeError, ValueError) as exc:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": f"invalid visual expected_state: {exc}",
+                            "backend": "scoped_win32_input",
+                        }
+                    if action not in {"click", "double_click", "press_key"}:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "selected-state verification is supported only for click, double_click and press_key",
+                            "backend": "scoped_win32_input",
+                        }
+                    selected_before = target.get("selected")
+                    if type(selected_before) is not bool:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the exact UIA target does not expose a reliable SelectionItem state; no input was sent",
+                            "backend": "scoped_win32_input",
+                        }
+                    if selected_before is visual_expected_state["value"]:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the requested selected state already holds; no input was sent",
+                            "backend": "scoped_win32_input",
+                        }
                 if action == "type_text":
                     control_type = str(target.get("control_type") or "").casefold()
                     patterns = " ".join(str(item) for item in target.get("patterns", [])).casefold()
@@ -2474,6 +2662,41 @@ class ComputerSessionManager:
                             "status": "blocked", "verified": False,
                             "reason": focus_result.get("reason") or "UI Automation could not focus the observed target",
                             "backend": "uia",
+                        }
+                if visual_expected_state is not None:
+                    # Re-read after foregrounding/focusing and immediately before
+                    # input, so preparatory focus changes cannot be credited to
+                    # the requested click or keypress.
+                    try:
+                        fresh_item = self.uia._find(reference.hwnd, reference.runtime_id)
+                        if fresh_item is None:
+                            return {
+                                "status": "blocked", "verified": False,
+                                "reason": "the exact UIA SelectionItem became stale before input; no input was sent",
+                                "backend": "scoped_win32_input",
+                            }
+                        fresh_pid = int(getattr(fresh_item.element_info, "process_id", 0) or 0)
+                        if fresh_pid != identity.pid:
+                            return {
+                                "status": "blocked", "verified": False,
+                                "reason": "the UIA SelectionItem changed process identity before input; no input was sent",
+                                "backend": "scoped_win32_input",
+                            }
+                        fresh_state = self.uia._info(fresh_item, reference.hwnd)
+                        selected_before = fresh_state.get("selected") if isinstance(fresh_state, dict) else None
+                    except Exception:
+                        selected_before = None
+                    if type(selected_before) is not bool:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the exact UIA selected state could not be freshly re-read immediately before input; no input was sent",
+                            "backend": "scoped_win32_input",
+                        }
+                    if selected_before is visual_expected_state["value"]:
+                        return {
+                            "status": "blocked", "verified": False,
+                            "reason": "the requested selected state already holds after focus preparation; no input was sent",
+                            "backend": "scoped_win32_input",
                         }
                 input_result = self.visual_input.execute(
                     hwnd=reference.hwnd,
@@ -2540,7 +2763,58 @@ class ComputerSessionManager:
                             "verification": "pending_fresh_uia_text_readback",
                         })
                     return {**response, "strategy": strategy.get("selected")}
-                return {**input_result, "strategy": strategy.get("selected")}
+
+                response = dict(input_result) if isinstance(input_result, dict) else {
+                    "status": "failed", "accepted": False,
+                    "reason": "scoped input backend returned an invalid result",
+                }
+                response["pixel_change_observed"] = bool(response.get("verified"))
+                response["verified"] = False
+                response["verification"] = "unknown_no_semantic_postcondition"
+                if (
+                    visual_expected_state is not None
+                    and response.get("status") == "completed"
+                    and response.get("accepted") is True
+                    and type(selected_before) is bool
+                ):
+                    now = time.monotonic()
+                    for stale_id, stale in list(self._visual_state_receipts.items()):
+                        if stale.get("expires_at", 0) <= now:
+                            self._visual_state_receipts.pop(stale_id, None)
+                    while len(self._visual_state_receipts) >= 64:
+                        oldest_id = min(
+                            self._visual_state_receipts,
+                            key=lambda key: self._visual_state_receipts[key].get("created_at", 0),
+                        )
+                        self._visual_state_receipts.pop(oldest_id, None)
+                    receipt_id = uuid.uuid4().hex
+                    self._visual_state_receipts[receipt_id] = {
+                        "session_id": reference.session_id,
+                        "owner_session_id": identity.owner_session_id,
+                        "reference_id": reference.reference_id,
+                        "generation": reference.generation,
+                        "hwnd": reference.hwnd,
+                        "runtime_id": reference.runtime_id,
+                        "pid": identity.pid,
+                        "action": action,
+                        "expected_state": visual_expected_state,
+                        "before_selected": selected_before,
+                        "request_sha256": self._visual_state_request_digest(
+                            {
+                                **(options or {}),
+                                "session_id": reference.session_id,
+                                "reference_id": reference.reference_id,
+                            },
+                            visual_expected_state,
+                        ),
+                        "created_at": now,
+                        "expires_at": now + 30.0,
+                    }
+                    response.update({
+                        "verification_receipt": receipt_id,
+                        "verification": "pending_fresh_uia_selection_readback",
+                    })
+                return {**response, "strategy": strategy.get("selected")}
             except Exception as exc:
                 return {"status": "failed", "verified": False, "backend": "scoped_win32_input", "reason": str(exc)}
         strategy = self.choose_interaction(
