@@ -397,6 +397,10 @@ def test_computer_uia_read_text_is_reopened_independently(tmp_path, monkeypatch)
         def __init__(self):
             self.value = "latest document text"
 
+        def _find(self, hwnd, runtime_id):
+            assert (hwnd, runtime_id) == (99, "42")
+            return object()
+
         def action(self, hwnd, runtime_id, operation, value=None, expected_pid=None, options=None):
             assert (hwnd, runtime_id, operation, expected_pid) == (99, "42", "read_text", 4321)
             return {"status": "completed", "value": self.value}
