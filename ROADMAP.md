@@ -197,10 +197,12 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Require every execution ID used to complete a dependency-plan step to have a latest `verified` result. Unknown and failed results remain blockers.
 - [x] Add format-aware read-back for DOCX package structure and PDF extracted text after document creation.
 - [x] Independently reopen browser downloads, reject symlink/reparse-point paths, enforce the 50 MB limit and compare fresh byte-count/SHA-256 evidence.
-- [ ] Add independent desktop application state checks for supported UIA patterns and visual actions.
+- [x] Independently re-traverse UIA element trees and verify fresh Text, Grid, RangeValue, Value, Toggle, SelectionItem, ExpandCollapse and Scroll pattern postconditions.
+- [x] Reopen approved desktop screenshots, reject symlink/reparse-point paths, enforce bounded image/file sizes, validate decoded image data and compare capture-time path, dimensions, format and SHA-256 evidence.
+- [ ] Add independent visual-input and CUA gesture postcondition contracts.
 - [ ] Add verification recovery flows for interrupted actions and explicit operator reinspection.
 
-**Verification boundary:** this is a first certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations and browser download files have independent read-back contracts. Computer input, desktop state and most specialist application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
+**Verification boundary:** this remains a certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations, browser download files, supported UIA state and approved screenshot artifacts have independent read-back contracts. Visual input, CUA gestures and most specialist application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
 
 **Still planned:** crash reconciliation and bounded parallel scheduling remain separate milestones. Parallel work must have resource/file-conflict barriers, cancellation, per-node approval and no replay after uncertain side effects.
 
