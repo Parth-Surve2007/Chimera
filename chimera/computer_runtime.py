@@ -2765,7 +2765,12 @@ class ComputerSessionManager:
                         "expected_state": visual_expected_state,
                         "before_selected": selected_before,
                         "request_sha256": self._visual_state_request_digest(
-                            options or {}, visual_expected_state,
+                            {
+                                **(options or {}),
+                                "session_id": reference.session_id,
+                                "reference_id": reference.reference_id,
+                            },
+                            visual_expected_state,
                         ),
                         "created_at": now,
                         "expires_at": now + 30.0,
