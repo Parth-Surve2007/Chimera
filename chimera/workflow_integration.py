@@ -520,7 +520,7 @@ class AgenticWorkflowOrchestrator:
                 if key in verification.evidence
             }
             if tool_id == "workspace.create_artifact":
-                data["artifact"] = arguments.get("name")
+                data["artifact"] = verification.evidence.get("path")
             data["recovered_postcondition"] = True
 
         verification_payload = verification.as_dict()
