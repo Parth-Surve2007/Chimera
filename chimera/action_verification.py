@@ -86,7 +86,9 @@ class ActionVerifier:
                 )
             try:
                 outcome = verifier(
-                    action_id, arguments, execution, owner_session_id=session_id
+                    action_id, arguments, execution,
+                    owner_session_id=session_id,
+                    workspace=workspace,
                 )
                 if isinstance(outcome, VerificationResult):
                     return outcome
