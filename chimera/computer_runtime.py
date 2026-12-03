@@ -1407,14 +1407,14 @@ class ComputerSessionManager:
                         return failed("The screenshot path contains a symlink or reparse point.")
                     if index < len(parts) - 1 and not stat.S_ISDIR(item_stat.st_mode):
                         return failed("A screenshot parent path component is not a directory.")
-                target = target.resolve(strict=True)
-                if target != base and base not in target.parents:
+                resolved_target = target.resolve(strict=True)
+                if resolved_target != base and base not in resolved_target.parents:
                     return failed("The resolved screenshot file escapes the selected workspace.")
                 reported_path = data.get("path")
                 if not isinstance(reported_path, str):
                     return failed("The screenshot action did not report the saved output path.")
                 reported_target = Path(reported_path).expanduser().resolve(strict=True)
-                if os.path.normcase(str(reported_target)) != os.path.normcase(str(target)):
+                if os.path.normcase(str(reported_target)) != os.path.normcase(str(resolved_target)):
                     return failed("The saved screenshot path differs from the approved workspace target.")
                 initial_stat = target.lstat()
                 if not stat.S_ISREG(initial_stat.st_mode):
@@ -1449,12 +1449,22 @@ class ComputerSessionManager:
                             digest.update(chunk)
                             chunks.append(chunk)
                     final_stat = target.lstat()
+                    current_resolved = target.resolve(strict=True)
                     if (
-                        final_stat.st_dev != opened_stat.st_dev
+                        stat.S_ISLNK(final_stat.st_mode)
+                        or int(getattr(final_stat, "st_file_attributes", 0) or 0) & 0x400
+                        or current_resolved != resolved_target
+                        or final_stat.st_dev != opened_stat.st_dev
                         or final_stat.st_ino != opened_stat.st_ino
                         or byte_count != opened_stat.st_size
                     ):
                         return failed("The screenshot path changed while independent read-back was in progress.")
+                    for part_index, part in enumerate(parts):
+                        component = base.joinpath(*parts[:part_index + 1])
+                        component_stat = component.lstat()
+                        component_attributes = int(getattr(component_stat, "st_file_attributes", 0) or 0)
+                        if stat.S_ISLNK(component_stat.st_mode) or component_attributes & 0x400:
+                            return failed("The screenshot path acquired a symlink or reparse point during read-back.")
                 finally:
                     os.close(descriptor)
 
