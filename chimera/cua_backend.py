@@ -794,6 +794,7 @@ class CuaDriverBackend:
             except (TypeError, ValueError) as exc:
                 return {"status": "blocked", "verified": False, "reason": str(exc)}
             baseline = self._compact_state(snap.state, snapshot_ref)
+            baseline["status"] = "completed"
             precondition_satisfied, _baseline_details = self.evaluate_expected_state(
                 baseline, normalized_expected_state,
             )
