@@ -1319,7 +1319,7 @@ def test_scoped_uia_toggle_state_click_verifies_fresh_togglepattern_transition(t
     )
     assert delivered["status"] == "completed"
     assert delivered["verified"] is False
-    assert delivered["verification"] == "pending_fresh_uia_state_readback"
+    assert delivered["verification"] == "pending_fresh_uia_toggle_state_readback"
     assert visual_input.calls[0]["action"] == "click"
 
     result = ActionVerifier().verify(
