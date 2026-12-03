@@ -1089,7 +1089,7 @@ def test_visual_action_manager_requires_fresh_target_and_operator_approval(tmp_p
 
 
 
-def _visual_selected_state_components(*, before_selected=False, after_selected=True, readback_selected=None):
+def _visual_selected_state_components(*, before_selected=False, after_selected=True, readback_selected=None, focus_selects=False):
     from types import SimpleNamespace
 
     class SelectedUIA(_FakeUIA):
@@ -1108,6 +1108,8 @@ def _visual_selected_state_components(*, before_selected=False, after_selected=T
             }
 
         def focus_element(self, hwnd, runtime_id, expected_pid):
+            if focus_selects:
+                self.selected = True
             return {"status": "completed", "verified": True}
 
         def _find(self, hwnd, runtime_id):
@@ -1148,12 +1150,13 @@ def _visual_selected_state_components(*, before_selected=False, after_selected=T
 def _run_visual_selected_state_action(
     manager, reference, *, action="click", before_selected=False,
     after_selected=True, readback_selected=None, expected_value=True,
-    include_expected_state=True, key=None,
+    include_expected_state=True, key=None, focus_selects=False,
 ):
     uia, visual_input = _visual_selected_state_components(
         before_selected=before_selected,
         after_selected=after_selected,
         readback_selected=readback_selected,
+        focus_selects=focus_selects,
     )
     manager.backend.window_rect = lambda _hwnd: {
         "left": 0, "top": 0, "right": 800, "bottom": 800,
@@ -1271,6 +1274,18 @@ def test_scoped_uia_expected_selected_state_already_holds_blocks_input(tmp_path,
     )
     assert delivered["status"] == "blocked"
     assert "already holds" in delivered["reason"]
+    assert visual_input.calls == []
+
+
+
+def test_scoped_uia_keypress_rechecks_selected_state_after_focus_preparation(tmp_path, monkeypatch):
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    delivered, _uia, visual_input, _arguments = _run_visual_selected_state_action(
+        manager, reference, action="press_key", key="SPACE", focus_selects=True,
+    )
+    assert delivered["status"] == "blocked"
+    assert "after focus preparation" in delivered["reason"]
     assert visual_input.calls == []
 
 
