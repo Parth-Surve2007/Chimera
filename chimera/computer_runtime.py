@@ -951,6 +951,37 @@ class ComputerSessionManager:
             return False
 
     @staticmethod
+    def validate_visual_expected_state(expected_state: Any) -> dict:
+        """Validate a one-property assertion against the exact UIA target."""
+        if not isinstance(expected_state, dict) or set(expected_state) != {"property", "value"}:
+            raise ValueError("expected_state must contain exactly property and value")
+        if expected_state.get("property") != "selected":
+            raise ValueError("visual expected_state.property must be selected")
+        value = expected_state.get("value")
+        if type(value) is not bool:
+            raise ValueError("visual expected_state.value must be a boolean")
+        return {"property": "selected", "value": value}
+
+    @staticmethod
+    def _visual_state_request_digest(arguments: dict, expected_state: dict) -> str:
+        import hashlib
+        payload = {
+            "session_id": arguments.get("session_id"),
+            "reference_id": arguments.get("reference_id"),
+            "action": arguments.get("action"),
+            "points": arguments.get("points"),
+            "button": arguments.get("button", "left"),
+            "key": arguments.get("key"),
+            "duration_ms": arguments.get("duration_ms", 250),
+            "expected_state": expected_state,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
     def _cua_click_request_digest(
         app_session_id: str, window_id: int, snapshot_ref: str,
         element_token: str | None, x: float | None, y: float | None,
