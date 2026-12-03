@@ -6,6 +6,7 @@ execution is separately approved, audited, and never implicitly elevated.
 from __future__ import annotations
 
 import codecs
+import hashlib
 import ctypes
 import json
 import signal
@@ -22,6 +23,7 @@ from pathlib import Path
 
 
 _COMMAND_CAPTURE_LIMIT = 24_000
+_SCREENSHOT_MAX_BYTES = 64 * 1024 * 1024
 _COMMAND_DRAIN_GRACE_SECONDS = 3.0
 
 
@@ -643,15 +645,59 @@ class WindowsComputerUse:
 
 
     def screenshot(self, hwnd: int, output: Path, approved: bool = False) -> dict:
-        if not approved: return {"status": "awaiting_approval", "hwnd": hwnd, "permission": "computer.screenshot"}
-        if self.workspace is None: return {"status": "blocked", "reason": "workspace is not selected"}
+        if not approved:
+            return {"status": "awaiting_approval", "hwnd": hwnd, "permission": "computer.screenshot"}
+        if self.workspace is None:
+            return {"status": "blocked", "reason": "workspace is not selected"}
         target = (self.workspace / output).resolve()
-        if target != self.workspace and self.workspace not in target.parents: return {"status": "blocked", "reason": "screenshot path escapes workspace"}
+        if target != self.workspace and self.workspace not in target.parents:
+            return {"status": "blocked", "reason": "screenshot path escapes workspace"}
         try:
-            from PIL import ImageGrab
-            rect = wintypes.RECT(); self.user32.GetWindowRect(hwnd, ctypes.byref(rect)); image = ImageGrab.grab((rect.left, rect.top, rect.right, rect.bottom)); target.parent.mkdir(parents=True, exist_ok=True); image.save(target)
-            return {"status": "completed", "path": str(target), "width": image.width, "height": image.height}
-        except Exception as exc: return {"status": "failed", "reason": str(exc)}
+            from PIL import Image, ImageGrab
+
+            rect = wintypes.RECT()
+            if not self.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return {"status": "failed", "reason": "Windows could not resolve the requested window rectangle"}
+            image = ImageGrab.grab((rect.left, rect.top, rect.right, rect.bottom))
+            if image.width <= 0 or image.height <= 0 or image.width * image.height > 40_000_000:
+                return {"status": "failed", "reason": "captured screenshot dimensions are outside the supported bounds"}
+            target.parent.mkdir(parents=True, exist_ok=True)
+            image.save(target)
+            size_bytes = target.stat().st_size
+            if size_bytes <= 0 or size_bytes > _SCREENSHOT_MAX_BYTES:
+                target.unlink(missing_ok=True)
+                return {"status": "failed", "reason": "saved screenshot exceeds the 64 MiB verification limit"}
+            digest = hashlib.sha256()
+            observed_bytes = 0
+            with target.open("rb") as stream:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    observed_bytes += len(chunk)
+                    if observed_bytes > _SCREENSHOT_MAX_BYTES:
+                        target.unlink(missing_ok=True)
+                        return {"status": "failed", "reason": "saved screenshot exceeded the 64 MiB verification limit while hashing"}
+                    digest.update(chunk)
+            if observed_bytes != size_bytes:
+                return {"status": "failed", "reason": "saved screenshot changed while its fingerprint was being recorded"}
+            with Image.open(target) as saved_image:
+                image_format = str(saved_image.format or "").upper()
+            return {
+                "status": "completed",
+                "path": str(target),
+                "width": image.width,
+                "height": image.height,
+                "format": image_format,
+                "size_bytes": observed_bytes,
+                "sha256": digest.hexdigest(),
+            }
+        except Exception as exc:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"status": "failed", "reason": str(exc)[:400]}
 
     def run_command(
         self,
