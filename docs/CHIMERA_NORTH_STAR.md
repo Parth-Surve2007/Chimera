@@ -50,7 +50,7 @@ The current code supports **sequential read-only delegated investigations**, not
 - Sequential read-only delegation: implemented foundation.
 - Cross-capability parallel DAG execution: not implemented.
 - Dependency-aware plan persistence and execution gating: integrated; one active plan step at a time.
-- Independent postcondition verification: workspace-file, DOCX/PDF creation, selected Git action families, browser download read-back, supported UIA semantic state and approved screenshot integrity checks are merged. Full Linux/Windows CI and portable Windows packaging have passed for the latest merged verification increment. Live Windows application acceptance remains separate.
+- Independent postcondition verification and recovery: workspace-file, DOCX/PDF creation, selected Git action families, browser download read-back, supported UIA semantic state and approved screenshot integrity checks are merged. Operator reinspection and explicit no-replay recovery are implemented on the current development branch; CI and live acceptance for this increment are pending. Live Windows application acceptance remains separate.
 - Universal outcome verification: incomplete.
 
 ---
@@ -73,10 +73,10 @@ The order matters. Adding dozens of connectors before orchestration and verifica
 - [x] Add independent browser-download destination read-back with path, size and SHA-256 checks.
 - [x] Add supported UIA semantic state and approved screenshot-file read-back contracts.
 - [ ] Extend contracts to visual input, CUA gestures and specialist connectors.
-- [ ] Recover interrupted plans and expose safe operator reinspection without replaying uncertain side effects.
+- [x] Recover interrupted workflow steps through fresh read-only reinspection, append-only evidence hashes, explicit operator confirmation and fresh invocation IDs for any separately resumed action.
 - [ ] Only then schedule independent ready nodes concurrently, with explicit conflict/resource barriers and cancellation.
 
-The verifier deliberately separates action execution from postcondition status. A completed tool action can have verification `verified`, `failed` or `unknown`. Unsupported action families remain unknown. Screenshot verification reopens a bounded image file and compares its fingerprint to capture-time metadata; it does not prove that the screenshot visually depicts the intended user outcome. The dependency-plan executor is still conservative: one active step at a time, not a parallel DAG scheduler.
+The verifier deliberately separates action execution from postcondition status. A completed tool action can have verification `verified`, `failed` or `unknown`. Unsupported action families remain unknown. Screenshot verification reopens a bounded image file and compares its fingerprint to capture-time metadata; it does not prove that the screenshot visually depicts the intended user outcome. Interrupted steps can be re-inspected only through a registered independent contract or a durable completion result. A started-only action without such a contract stays blocked. Operator confirmation that an action was not applied is stored as a decision hash, is valid only after a fresh inspection, and never proves the claim; it merely permits a separate resume that creates a new invocation and re-enters normal approval. The dependency-plan executor is still conservative: one active step at a time, not a parallel DAG scheduler.
 
 ### Phase 5.7 — Certified application ecosystem
 
