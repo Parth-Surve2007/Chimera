@@ -1449,11 +1449,8 @@ class ComputerSessionManager:
 
         if self.backend.window_process_id(reference.hwnd) != identity.pid:
             return failed("The target HWND no longer belongs to the authorized process.")
-        if not isinstance(self.uia, WindowsUIABackend):
-            # Test doubles and future providers may implement the same boundary.
-            # A fresh _find plus an independent action/read method is sufficient.
-            if not callable(getattr(self.uia, "_find", None)) or not callable(getattr(self.uia, "action", None)):
-                return unknown("The active UIA provider does not expose independent element read-back.")
+        if not callable(getattr(self.uia, "_find", None)):
+            return unknown("The active UIA provider does not expose fresh element resolution.")
 
         canonical = {
             "toggle_element": "toggle",
@@ -1472,6 +1469,8 @@ class ComputerSessionManager:
                 "This desktop action does not yet have an independent postcondition contract.",
                 {"action": action_id, "hwnd": reference.hwnd},
             )
+        if canonical in read_operations and not callable(getattr(self.uia, "action", None)):
+            return unknown("The active UIA provider does not expose independent read-only pattern queries.")
 
         try:
             if canonical in read_operations:
