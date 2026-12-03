@@ -275,7 +275,8 @@ These constraints are non-negotiable at every phase:
 | Ghidra static analysis | ✅ | ✅ | ✅ | 🟡 (needs Ghidra installed) |
 | Experience learning | ✅ | 🟡 | ✅ | 🟡 (proposals, not executable replay) |
 | Cross-capability sequential workflows | ✅ | ✅ | ✅ | 🟡 |
-| Dependency-aware outcome plans | ✅ | ✅ | ✅ | 🟡 (single active step; live workflow acceptance pending) |\n| Independent postcondition verification | ✅ | 🟡 (CI pending) | ✅ | 🟡 (workspace files, DOCX/PDF, selected Git, browser downloads; desktop state and other actions remain unknown) |
+| Dependency-aware outcome plans | ✅ | ✅ | ✅ | 🟡 (single active step; live workflow acceptance pending) |
+| Independent postcondition verification | ✅ | 🟡 (scoped UIA text-entry increment awaiting CI) | ✅ | 🟡 (merged workspace, document, Git, browser-download, UIA-state and screenshot checks; text entry in development; other gestures and specialist actions remain unknown) |
 | Read-only delegated investigations | ✅ | ✅ | ✅ | 🟡 (sequential dispatcher; no writes or specialist connectors) |
 | Cross-capability parallel execution | 🔴 | 🔴 | 🟡 | 🔴 |
 | Git connector | ✅ | ✅ | ✅ | 🟡 (workspace-local operations; no remote actions) |
