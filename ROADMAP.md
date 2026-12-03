@@ -200,9 +200,14 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Independently re-traverse UIA element trees and verify fresh Text, Grid, RangeValue, Value, Toggle, SelectionItem, ExpandCollapse and Scroll pattern postconditions.
 - [x] Reopen approved desktop screenshots, reject symlink/reparse-point paths, enforce bounded image/file sizes, validate decoded image data and compare capture-time path, dimensions, format and SHA-256 evidence.
 - [ ] Add independent visual-input and CUA gesture postcondition contracts.
-- [ ] Add verification recovery flows for interrupted actions and explicit operator reinspection.
+- [x] Re-inspect interrupted workspace create-file/artifact/DOCX/PDF actions from argument-defined postconditions without replaying the original invocation.
+- [x] Re-run current independent verifiers for durable completed results; unsupported or unavailable action families remain `unknown` and blocked.
+- [x] Record recovery evidence hashes and operator decisions in the workflow timeline without storing free-form note contents.
+- [x] Require a fresh target reinspection (10-minute window) and explicit operator confirmation before retiring an uncertain invocation as not applied.
+- [x] Keep recovery confirmation separate from resume; only a subsequent explicit resume creates a fresh invocation and repeats the normal approval boundary.
+- [ ] Add independent visual-input and CUA gesture postcondition contracts.
 
-**Verification boundary:** this remains a certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations, browser download files, supported UIA state and approved screenshot artifacts have independent read-back contracts. Visual input, CUA gestures and most specialist application actions remain `unknown`; the runtime does not convert an ordinary connector success flag into proof.
+**Verification boundary:** this remains a certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations, browser download files, supported UIA state and approved screenshot artifacts have independent read-back contracts. Recovery can independently re-inspect argument-defined workspace create operations and durable completed results. An interrupted side effect without a reliable postcondition contract remains `unknown`; operator confirmation records a decision, not proof. Visual input, CUA gestures and most specialist application actions remain `unknown`.
 
 **Still planned:** crash reconciliation and bounded parallel scheduling remain separate milestones. Parallel work must have resource/file-conflict barriers, cancellation, per-node approval and no replay after uncertain side effects.
 

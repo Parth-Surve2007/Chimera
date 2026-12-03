@@ -947,3 +947,290 @@ def test_workflow_plan_store_records_ordered_metadata_only_timeline(test_env):
     with pytest.raises(ValueError, match="plan_id"):
         store.list_events(" ", limit=10)
 
+
+
+
+def _record_interrupted_workspace_action(env, tool_id, arguments, invocation_id):
+    runtime = env["runtime"]
+    task_store = env["task_store"]
+    session_id = runtime.create_session(workspace=env["workspace"], mode="build")
+    task_id = task_store.create(session_id, "Recover an interrupted workspace action", mode="build")
+    task_store.transition(task_id, "running")
+    runtime._record(session_id, "tool.call.requested", {
+        "invocation_id": invocation_id,
+        "tool": tool_id,
+        "arguments": arguments,
+    })
+    runtime._record(session_id, "tool.started", {
+        "invocation_id": invocation_id,
+        "tool": tool_id,
+        "arguments": arguments,
+    })
+    orchestrator = AgenticWorkflowOrchestrator(runtime, task_store, env["workspace"])
+    plan = _build_recovery_plan(
+        env, orchestrator, session_id, task_id, invocation_id
+    )
+    plan.steps[0].tool = tool_id.removeprefix("workspace.")
+    plan.steps[0].arguments = arguments
+    orchestrator.plan_store.save_plan(plan)
+    return session_id, task_id, orchestrator, plan
+
+
+def test_reinspection_verifies_interrupted_file_creation_without_replay(test_env):
+    from pathlib import Path
+
+    arguments = {"path": "recovered.txt", "content": "This file survived the interrupted action."}
+    target = test_env["workspace"] / "recovered.txt"
+    target.write_text(arguments["content"], encoding="utf-8")
+    session_id, task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, "wf-reinspect-create"
+    )
+
+    report = orchestrator.recover_interrupted_workflows()
+    assert report[0]["status"] == "recovery_required"
+
+    result = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert result["status"] == "verified"
+    assert result["replay_performed"] is False
+    assert result["plan_status"] == "completed"
+    assert saved.steps[0].execution_state == StepState.COMPLETED
+    assert saved.steps[0].verification_status == "verified"
+    assert saved.steps[0].result_data["data"]["recovered_postcondition"] is True
+    assert Path(saved.steps[0].result_data["data"]["path"]) == target.resolve()
+    assert test_env["task_store"].get(task_id).status == "completed"
+    assert [event.event_type for event in test_env["store"].events(session_id)].count("tool.started") == 1
+    recovery_events = orchestrator.plan_store.list_events(plan.plan_id)
+    assert any(event["event_type"] == "step.reinspection" for event in recovery_events)
+
+
+def test_operator_must_confirm_absence_before_fresh_invocation_can_be_created(test_env):
+    arguments = {"path": "not-created-yet.txt", "content": "Create this only after explicit recovery."}
+    old_invocation = "wf-reinspect-missing-file"
+    session_id, task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, old_invocation
+    )
+    assert orchestrator.recover_interrupted_workflows()[0]["status"] == "recovery_required"
+
+    inspected = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+    assert inspected["status"] == "failed"
+    assert inspected["replay_performed"] is False
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert saved.steps[0].execution_state == StepState.RECOVERY_REQUIRED
+
+    note = "I inspected the selected workspace and confirmed the requested file is absent."
+    decision = orchestrator.record_recovery_inspection(
+        plan.plan_id,
+        plan.steps[0].step_id,
+        decision="confirm_not_applied",
+        operator_note=note,
+    )
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert decision["status"] == "retry_authorized"
+    assert decision["replay_performed"] is False
+    assert saved.status == "interrupted"
+    assert saved.steps[0].execution_state == StepState.PENDING
+    assert saved.steps[0].invocation_id is None
+    assert test_env["task_store"].get(task_id).status == "paused"
+
+    timeline = orchestrator.plan_store.list_events(plan.plan_id)
+    operator_event = next(event for event in timeline if event["event_type"] == "step.recovery.operator_decision")
+    assert operator_event["payload"]["decision"] == "confirm_not_applied"
+    assert operator_event["payload"]["note_sha256"]
+    assert "confirmed the requested file is absent" not in json.dumps(operator_event["payload"])
+
+    resumed = orchestrator.resume_interrupted_workflow(plan.plan_id)
+    pending = test_env["store"].pending_tool(session_id)
+    assert resumed["status"] == "awaiting_approval"
+    assert pending is not None
+    assert pending["invocation_id"] != old_invocation
+    assert saved.steps[0].invocation_id is None
+    assert not (test_env["workspace"] / "not-created-yet.txt").exists()
+
+
+def test_reinspection_without_result_contract_stays_unknown_and_blocked(test_env):
+    arguments = {"relative": ".", "recursive": False}
+    session_id, task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.list_files", arguments, "wf-reinspect-no-result"
+    )
+    assert orchestrator.recover_interrupted_workflows()[0]["status"] == "recovery_required"
+
+    result = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert result["status"] == "unknown"
+    assert result["replay_performed"] is False
+    assert saved.status == "recovery_required"
+    assert saved.steps[0].execution_state == StepState.RECOVERY_REQUIRED
+    assert test_env["task_store"].get(task_id).status == "blocked"
+
+
+def test_operator_cannot_reset_invocation_with_durable_completed_event(test_env):
+    arguments = {"path": "wrong-content.txt", "content": "Expected content"}
+    (test_env["workspace"] / "wrong-content.txt").write_text("Different content", encoding="utf-8")
+    session_id, task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, "wf-reinspect-completed"
+    )
+    test_env["runtime"]._record(session_id, "tool.completed", {
+        "invocation_id": "wf-reinspect-completed",
+        "tool": "workspace.create_file",
+        "status": "completed",
+        "data": {"path": "wrong-content.txt"},
+        "error": None,
+    })
+    plan.status = "recovery_required"
+    plan.steps[0].execution_state = StepState.RECOVERY_REQUIRED
+    orchestrator.plan_store.save_plan(plan)
+
+    result = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+    assert result["status"] == "failed"
+
+    with pytest.raises(ValueError, match="durable completed result"):
+        orchestrator.record_recovery_inspection(
+            plan.plan_id,
+            plan.steps[0].step_id,
+            decision="confirm_not_applied",
+            operator_note="I inspected it and believe the write did not succeed.",
+        )
+
+
+def test_operator_recovery_decision_requires_a_specific_note_and_decision(test_env):
+    arguments = {"path": "no-note.txt", "content": "Required"}
+    _session_id, _task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, "wf-reinspect-note-gate"
+    )
+    assert orchestrator.recover_interrupted_workflows()[0]["status"] == "recovery_required"
+    orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    with pytest.raises(ValueError, match="20 to 1000"):
+        orchestrator.record_recovery_inspection(
+            plan.plan_id, plan.steps[0].step_id,
+            decision="confirm_not_applied", operator_note="no",
+        )
+    with pytest.raises(ValueError, match="confirm_not_applied"):
+        orchestrator.record_recovery_inspection(
+            plan.plan_id, plan.steps[0].step_id,
+            decision="retry_anyway",
+            operator_note="I inspected the target and confirmed no output exists.",
+        )
+
+
+
+def test_operator_recovery_decision_requires_reinspection_within_ten_minutes(test_env):
+    from datetime import datetime, timedelta, timezone
+
+    arguments = {"path": "stale-inspection.txt", "content": "Fresh inspection required."}
+    _session_id, _task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, "wf-reinspect-stale"
+    )
+    orchestrator.recover_interrupted_workflows()
+    orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    saved.steps[0].result_data["reinspection"]["reinspected_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=11)
+    ).isoformat()
+    orchestrator.plan_store.save_plan(saved)
+
+    with pytest.raises(ValueError, match="older than ten minutes"):
+        orchestrator.record_recovery_inspection(
+            plan.plan_id,
+            plan.steps[0].step_id,
+            decision="confirm_not_applied",
+            operator_note="I inspected the exact output path and confirmed the file is absent.",
+        )
+
+
+def test_reinspection_keeps_oversized_verifier_evidence_unknown(test_env, monkeypatch):
+    from chimera.action_verification import VerificationResult
+
+    arguments = {"path": "evidence-cap.txt", "content": "Evidence cap"}
+    target = test_env["workspace"] / "evidence-cap.txt"
+    target.write_text(arguments["content"], encoding="utf-8")
+    session_id, _task_id, orchestrator, plan = _record_interrupted_workspace_action(
+        test_env, "workspace.create_file", arguments, "wf-reinspect-large-evidence"
+    )
+    test_env["runtime"]._record(session_id, "tool.completed", {
+        "invocation_id": "wf-reinspect-large-evidence",
+        "tool": "workspace.create_file",
+        "status": "completed",
+        "data": {},
+        "error": None,
+    })
+    saved = orchestrator.plan_store.get_plan(plan.plan_id)
+    saved.status = "recovery_required"
+    saved.steps[0].execution_state = StepState.RECOVERY_REQUIRED
+    orchestrator.plan_store.save_plan(saved)
+    monkeypatch.setattr(
+        test_env["runtime"],
+        "_verify_action_result",
+        lambda *args, **kwargs: VerificationResult(
+            "verified", "test.oversized",
+            {"large": "x" * (70 * 1024)},
+        ),
+    )
+
+    result = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    stored = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert result["status"] == "unknown"
+    assert stored.status == "recovery_required"
+    assert stored.steps[0].execution_state == StepState.RECOVERY_REQUIRED
+    assert stored.steps[0].verification_status == "unknown"
+    assert stored.steps[0].result_data["verification"]["verifier_id"] == "recovery.evidence_too_large"
+    assert len(json.dumps(stored.steps[0].result_data)) < 10_000
+
+
+
+def test_reinspection_recovers_private_artifact_with_its_exact_destination(test_env):
+    arguments = {
+        "name": "recovered-report.md",
+        "content": "# Recovery\n\nThis artifact already exists.",
+    }
+    runtime = test_env["runtime"]
+    task_store = test_env["task_store"]
+    agent_session_id = runtime.create_session(
+        workspace=test_env["workspace"], mode="build"
+    )
+    target = (
+        test_env["workspace"]
+        / ".chimera-agent-artifacts"
+        / agent_session_id
+        / arguments["name"]
+    )
+    target.parent.mkdir(parents=True)
+    with target.open("w", encoding="utf-8", newline="") as stream:
+        stream.write(arguments["content"])
+    task_id = task_store.create(agent_session_id, "Recover a private artifact", mode="build")
+    task_store.transition(task_id, "running")
+    invocation_id = "wf-reinspect-private-artifact"
+    runtime._record(agent_session_id, "tool.call.requested", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.create_artifact",
+        "arguments": arguments,
+    })
+    runtime._record(agent_session_id, "tool.started", {
+        "invocation_id": invocation_id,
+        "tool": "workspace.create_artifact",
+        "arguments": arguments,
+    })
+    orchestrator = AgenticWorkflowOrchestrator(
+        runtime, task_store, test_env["workspace"]
+    )
+    plan = _build_recovery_plan(
+        test_env, orchestrator, agent_session_id, task_id, invocation_id
+    )
+    plan.steps[0].tool = "create_artifact"
+    plan.steps[0].arguments = arguments
+    orchestrator.plan_store.save_plan(plan)
+
+    assert orchestrator.recover_interrupted_workflows()[0]["status"] == "recovery_required"
+    result = orchestrator.reinspect_recovery_step(plan.plan_id, plan.steps[0].step_id)
+
+    recovered = orchestrator.plan_store.get_plan(plan.plan_id)
+    assert result["status"] == "verified"
+    assert recovered.steps[0].result_data["data"]["artifact"] == str(target.resolve())
+    assert recovered.steps[0].result_data["data"]["path"] == str(target.resolve())
+    assert recovered.steps[0].result_data["data"]["recovered_postcondition"] is True
+

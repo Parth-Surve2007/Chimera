@@ -352,6 +352,461 @@ class AgenticWorkflowOrchestrator:
             "steps_total": len(plan.steps),
         }
 
+    def reinspect_recovery_step(self, plan_id: str, step_id: str) -> dict[str, Any]:
+        """Re-open a recovery target without re-dispatching its original tool call.
+
+        When a durable completed event exists, its exact result is passed back
+        through the current independent verifier. When only tool.started exists,
+        only workspace creation actions with argument-defined postconditions are
+        eligible for direct read-back. Everything else remains recovery_required.
+        """
+        import hashlib
+        from .action_verification import VerificationResult
+
+        plan = self.plan_store.get_plan(plan_id)
+        if plan is None:
+            raise KeyError("workflow plan not found")
+        if plan.status != "recovery_required":
+            raise ValueError("only recovery_required workflows can be re-inspected")
+        step = next((item for item in plan.steps if item.step_id == step_id), None)
+        if step is None:
+            raise KeyError("workflow step not found")
+        if step.execution_state != StepState.RECOVERY_REQUIRED:
+            raise ValueError("workflow step is not awaiting recovery inspection")
+        if not step.invocation_id:
+            raise ValueError("recovery step has no invocation ID; its original action cannot be correlated")
+
+        task = self.task_store.get(plan.task_id)
+        if task is None:
+            raise KeyError("workflow task not found")
+        session = self.agent_runtime.store.session(task.session_id)
+        if not session:
+            raise KeyError("workflow agent session not found")
+
+        events = [
+            event for event in self.agent_runtime.store.events(task.session_id)
+            if event.payload.get("invocation_id") == step.invocation_id
+        ]
+        starts = [event for event in events if event.event_type == "tool.started"]
+        if len(starts) != 1:
+            raise ValueError("recovery requires exactly one durable tool.started event for this invocation")
+        start_event = starts[0]
+        tool_id = start_event.payload.get("tool")
+        arguments = start_event.payload.get("arguments")
+        if not isinstance(tool_id, str) or not isinstance(arguments, dict):
+            raise ValueError("the durable start event does not contain a usable tool and arguments object")
+
+        completed_events = [
+            event for event in events
+            if event.event_type == "tool.completed"
+            and event.sequence > start_event.sequence
+            and event.payload.get("status") == "completed"
+        ]
+        if len(completed_events) > 1:
+            raise ValueError("multiple completed results exist for this invocation; manual review is required")
+        completed_event = completed_events[0] if completed_events else None
+        if completed_event is not None and completed_event.payload.get("tool") not in (None, tool_id):
+            raise ValueError("the completed result tool does not match the original started action")
+        if completed_event is not None:
+            data = completed_event.payload.get("data")
+            source = "recorded_completion"
+            if not isinstance(data, dict):
+                data = {}
+        else:
+            data = {}
+            source = "started_event_postcondition"
+            direct_readback_tools = {
+                "workspace.create_file",
+                "workspace.create_artifact",
+                "workspace.create_document",
+                "workspace.create_pdf",
+            }
+            if tool_id not in direct_readback_tools:
+                verification = VerificationResult(
+                    "unknown",
+                    "recovery.no_durable_result_contract",
+                    {"tool": tool_id, "invocation_id": step.invocation_id},
+                    "No completed result was recorded and this action has no argument-only recovery verifier. Inspect the target manually; the action will not be replayed.",
+                )
+            else:
+                verification = None
+
+        workspace_value = session.get("workspace")
+        workspace = Path(workspace_value).expanduser().resolve() if workspace_value else None
+        connector = None
+        action_id = None
+        connector_error = None
+        if completed_event is not None and tool_id.startswith("application."):
+            try:
+                from .applications.registry import get_application_registry
+                from .applications.dispatch import decode_tool_id
+
+                decoded = decode_tool_id(tool_id)
+                if not decoded:
+                    raise ValueError("malformed application action ID")
+                app_id, action_id = decoded
+                connector = get_application_registry().get(app_id)
+                if connector is None:
+                    raise ValueError(f"application connector {app_id} is unavailable")
+                manifest = connector.discover()
+                if manifest is not None:
+                    connector.manifest = manifest
+                if not any(item.action_id == action_id for item in connector.manifest.actions):
+                    raise ValueError("application action is no longer present in its manifest")
+            except Exception as exc:
+                connector_error = str(exc)[:300]
+
+        if completed_event is not None or tool_id in {
+            "workspace.create_file", "workspace.create_artifact",
+            "workspace.create_document", "workspace.create_pdf",
+        }:
+            if connector_error:
+                verification = VerificationResult(
+                    "unknown", "recovery.connector_unavailable",
+                    {"tool": tool_id}, connector_error,
+                )
+            else:
+                verification = self.agent_runtime._verify_action_result(
+                    task.session_id,
+                    tool_id,
+                    arguments,
+                    "completed",
+                    data,
+                    workspace=workspace,
+                    connector=connector,
+                    action_id=action_id,
+                )
+
+        # Normalize connector outputs before persistence. The recovery journal
+        # accepts only the three explicit verification states and bounded JSON data.
+        if (
+            verification.status not in {"verified", "failed", "unknown"}
+            or not isinstance(verification.evidence, dict)
+        ):
+            verification = VerificationResult(
+                "unknown", "recovery.invalid_verifier_result", {},
+                "The independent verifier returned a malformed status or evidence object.",
+            )
+        else:
+            verification = VerificationResult(
+                verification.status,
+                str(verification.verifier_id)[:128],
+                verification.evidence,
+                str(verification.reason)[:1000] if verification.reason is not None else None,
+            )
+
+        # Recovery must not duplicate unbounded tool results or connector evidence
+        # into the plan snapshot. Oversized or malformed evidence stays unknown.
+        try:
+            data_json = json.dumps(
+                data, sort_keys=True, ensure_ascii=False,
+                separators=(",", ":"), default=str,
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            data_json = b""
+        if not data_json or len(data_json) > 512 * 1024:
+            verification = VerificationResult(
+                "unknown", "recovery.result_too_large",
+                {"result_bytes": len(data_json)},
+                "The durable action result is malformed or exceeds the bounded recovery record limit.",
+            )
+            data = {}
+
+        try:
+            evidence_json = json.dumps(
+                verification.evidence, sort_keys=True, ensure_ascii=False,
+                separators=(",", ":"), default=str,
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            evidence_json = b""
+        if not evidence_json or len(evidence_json) > 64 * 1024:
+            verification = VerificationResult(
+                "unknown", "recovery.evidence_too_large",
+                {"evidence_bytes": len(evidence_json)},
+                "Independent verification evidence is malformed or exceeds the bounded recovery record limit.",
+            )
+            evidence_json = json.dumps(
+                verification.evidence, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        else:
+            # The persisted plan and TaskStore use strict JSON serialization.
+            # Normalize connector evidence here so both stores receive the
+            # exact same bounded, JSON-safe evidence object.
+            verification = VerificationResult(
+                verification.status,
+                verification.verifier_id,
+                json.loads(evidence_json.decode("utf-8")),
+                verification.reason,
+            )
+
+        if verification.status == "verified" and completed_event is None:
+            # Reconstruct only output facts independently observed from the
+            # current target. Never pretend the interrupted tool returned them.
+            data = {
+                key: verification.evidence[key]
+                for key in ("path", "bytes", "sha256", "page_count", "paragraph_count")
+                if key in verification.evidence
+            }
+            if tool_id == "workspace.create_artifact":
+                data["artifact"] = verification.evidence.get("path")
+            data["recovered_postcondition"] = True
+
+        verification_payload = verification.as_dict()
+        evidence_sha256 = hashlib.sha256(evidence_json).hexdigest()
+        evidence_data = {
+            "status": "completed" if verification.status == "verified" else "reinspection",
+            "data": data,
+            "verification": verification_payload,
+            "reinspection": {
+                "source": source,
+                "invocation_id": step.invocation_id,
+                "replay_performed": False,
+                "reinspected_at": _now(),
+                "started_event_sequence": start_event.sequence,
+                "completed_event_sequence": completed_event.sequence if completed_event else None,
+            },
+        }
+        step.result_data = evidence_data
+        step.verification_status = verification.status
+        if verification.status == "verified":
+            step.execution_state = StepState.COMPLETED
+            step.completed_at = _now()
+            step.error = None
+        else:
+            step.execution_state = StepState.RECOVERY_REQUIRED
+            step.error = (verification.reason or "The current target could not be independently verified.")[:1000]
+
+        task_step = next(
+            (
+                item for item in self.task_store.steps(plan.task_id)
+                if item.get("invocation_id") == step.invocation_id
+            ),
+            None,
+        )
+        if task_step is not None:
+            if verification.status == "verified":
+                self.task_store.step_transition(
+                    task_step["step_id"], "completed",
+                    result=evidence_data, invocation_id=step.invocation_id,
+                )
+            else:
+                self.task_store.step_transition(
+                    task_step["step_id"], "blocked",
+                    result=evidence_data, error=step.error,
+                    invocation_id=step.invocation_id,
+                )
+
+        states = {item.execution_state for item in plan.steps}
+        if StepState.RECOVERY_REQUIRED in states:
+            plan.status = "recovery_required"
+            self.task_store.transition(plan.task_id, "blocked")
+            resume_available = False
+        elif states.issubset({StepState.PENDING, StepState.COMPLETED}):
+            if states and states == {StepState.COMPLETED}:
+                plan.status = "completed"
+                self.task_store.reconcile_completion(plan.task_id, "completed")
+                resume_available = False
+            else:
+                plan.status = "interrupted"
+                self.task_store.transition(plan.task_id, "paused")
+                resume_available = True
+        elif StepState.FAILED in states:
+            plan.status = "failed"
+            self.task_store.transition(plan.task_id, "failed")
+            resume_available = False
+        elif StepState.BLOCKED in states:
+            plan.status = "blocked"
+            self.task_store.transition(plan.task_id, "blocked")
+            resume_available = False
+        else:
+            plan.status = "recovery_required"
+            self.task_store.transition(plan.task_id, "blocked")
+            resume_available = False
+
+        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+            pending = db.execute(
+                "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
+                (task.session_id,),
+            ).fetchone()
+            if not pending:
+                db.execute(
+                    "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                    (_now(), task.session_id),
+                )
+
+        self.plan_store.save_plan(plan, recovery_event={
+            "step_id": step_id,
+            "event_type": "step.reinspection",
+            "payload": {
+                "invocation_id": step.invocation_id,
+                "source": source,
+                "verification_status": verification.status,
+                "verifier_id": verification.verifier_id[:128],
+                "evidence_sha256": evidence_sha256,
+                "started_event_sequence": start_event.sequence,
+                "completed_event_sequence": completed_event.sequence if completed_event else None,
+            },
+        })
+        return {
+            "status": verification.status,
+            "plan_id": plan_id,
+            "step_id": step_id,
+            "invocation_id": step.invocation_id,
+            "verification": verification_payload,
+            "plan_status": plan.status,
+            "resume_available": resume_available,
+            "replay_performed": False,
+            "next_action": (
+                "Explicitly resume this safely interrupted workflow."
+                if resume_available else
+                "Keep this action blocked and inspect it manually before making another decision."
+            ),
+        }
+
+    def record_recovery_inspection(
+        self,
+        plan_id: str,
+        step_id: str,
+        *,
+        decision: str,
+        operator_note: str,
+    ) -> dict[str, Any]:
+        """Retire an uncertain invocation only after an explicit operator confirmation.
+
+        This records a human inspection; it does not mark the old action verified.
+        A retry becomes eligible for a separate explicit resume call and receives
+        a fresh invocation ID through the normal workflow dispatcher.
+        """
+        import hashlib
+
+        if decision != "confirm_not_applied":
+            raise ValueError("decision must be confirm_not_applied")
+        if not isinstance(operator_note, str) or not 20 <= len(operator_note.strip()) <= 1000:
+            raise ValueError("operator_note must contain 20 to 1000 non-whitespace characters")
+
+        plan = self.plan_store.get_plan(plan_id)
+        if plan is None:
+            raise KeyError("workflow plan not found")
+        if plan.status != "recovery_required":
+            raise ValueError("only recovery_required workflows accept operator inspection decisions")
+        step = next((item for item in plan.steps if item.step_id == step_id), None)
+        if step is None:
+            raise KeyError("workflow step not found")
+        if step.execution_state != StepState.RECOVERY_REQUIRED or not step.invocation_id:
+            raise ValueError("workflow step has no unresolved invocation to retire")
+        if not isinstance(step.result_data, dict) or not isinstance(step.result_data.get("reinspection"), dict):
+            raise ValueError("run reinspect_recovery_step before recording an operator decision")
+        reinspection = step.result_data["reinspection"]
+        if reinspection.get("invocation_id") != step.invocation_id:
+            raise ValueError("the saved reinspection belongs to a different invocation")
+        try:
+            reinspected_at = datetime.fromisoformat(str(reinspection.get("reinspected_at")))
+        except (TypeError, ValueError):
+            raise ValueError("the saved reinspection has no valid timestamp")
+        age_seconds = (datetime.now(timezone.utc) - reinspected_at.astimezone(timezone.utc)).total_seconds()
+        if not 0 <= age_seconds <= 600:
+            raise ValueError("the target inspection is older than ten minutes; re-inspect before deciding")
+        if step.verification_status not in {"failed", "unknown"}:
+            raise ValueError("only failed or unknown reinspection results can be referred for operator review")
+
+        task = self.task_store.get(plan.task_id)
+        if task is None:
+            raise KeyError("workflow task not found")
+        events = [
+            event for event in self.agent_runtime.store.events(task.session_id)
+            if event.payload.get("invocation_id") == step.invocation_id
+        ]
+        starts = [event for event in events if event.event_type == "tool.started"]
+        if len(starts) != 1:
+            raise ValueError("the original invocation cannot be uniquely correlated")
+        start_event = starts[0]
+        completed = [
+            event for event in events
+            if event.event_type == "tool.completed"
+            and event.sequence > start_event.sequence
+            and event.payload.get("status") == "completed"
+        ]
+        if completed:
+            raise ValueError("an invocation with a durable completed result cannot be manually reset as not applied")
+
+        previous_invocation = step.invocation_id
+        reinspection_status = step.verification_status
+        note = operator_note.strip()
+        note_digest = hashlib.sha256(note.encode("utf-8")).hexdigest()
+        task_step = next(
+            (
+                item for item in self.task_store.steps(plan.task_id)
+                if item.get("invocation_id") == previous_invocation
+            ),
+            None,
+        )
+        if task_step is not None:
+            self.task_store.step_transition(
+                task_step["step_id"], "cancelled",
+                error="Retired after the operator explicitly confirmed the interrupted action was not applied.",
+                invocation_id=previous_invocation,
+            )
+
+        step.execution_state = StepState.PENDING
+        step.invocation_id = None
+        step.result_data = None
+        step.verification_status = "unknown"
+        step.started_at = None
+        step.completed_at = None
+        step.error = (
+            "Operator inspected the target and explicitly confirmed the prior action was not applied. "
+            "A new invocation may be created only by explicitly resuming this workflow."
+        )
+
+        states = {item.execution_state for item in plan.steps}
+        if states.issubset({StepState.PENDING, StepState.COMPLETED}):
+            plan.status = "interrupted"
+            task_status = "paused"
+            resume_available = True
+        else:
+            plan.status = "recovery_required"
+            task_status = "blocked"
+            resume_available = False
+        self.task_store.transition(plan.task_id, task_status)
+        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+            pending = db.execute(
+                "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
+                (task.session_id,),
+            ).fetchone()
+            if not pending:
+                db.execute(
+                    "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                    (_now(), task.session_id),
+                )
+
+        self.plan_store.save_plan(plan, recovery_event={
+            "step_id": step_id,
+            "event_type": "step.recovery.operator_decision",
+            "payload": {
+                "invocation_id": previous_invocation,
+                "decision": decision,
+                "note_sha256": note_digest,
+                "note_length": len(note),
+                "verification_status": reinspection_status,
+            },
+        })
+        return {
+            "status": "retry_authorized" if resume_available else "recovery_required",
+            "plan_id": plan_id,
+            "step_id": step_id,
+            "retired_invocation_id": previous_invocation,
+            "plan_status": plan.status,
+            "resume_available": resume_available,
+            "replay_performed": False,
+            "note_content_persisted": False,
+            "note_sha256": note_digest,
+            "next_action": (
+                "Explicitly resume the workflow to create a fresh invocation."
+                if resume_available else
+                "Other recovery-required steps remain blocked and must be inspected separately."
+            ),
+        }
+
     def execute_objective(self, session_id: str, objective: str, mode: str | None = None) -> dict[str, Any]:
         session = self.agent_runtime.store.session(session_id)
         if not session:

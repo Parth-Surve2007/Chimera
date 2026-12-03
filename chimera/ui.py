@@ -750,6 +750,29 @@ class MainWindow:
                                 color=MUTED, size=8,
                             ),
                             *([ft.Text(f"ISSUE  {step.error[:180]}", color=ACCENT, size=8)] if step.error and step.execution_state.value in {"blocked", "recovery_required", "failed"} else []),
+                            *([
+                                ft.Row([
+                                    ft.TextButton(
+                                        "REINSPECT",
+                                        on_click=lambda e, pid=plan.plan_id, sid=step.step_id: self.page.run_task(
+                                            self._reinspect_recovery_step, pid, sid
+                                        ),
+                                        style=ft.ButtonStyle(color=FOCUS),
+                                    ),
+                                    *([
+                                        ft.TextButton(
+                                            "CONFIRM NOT APPLIED",
+                                            on_click=lambda e, pid=plan.plan_id, sid=step.step_id: self._show_recovery_confirmation(pid, sid),
+                                            style=ft.ButtonStyle(color=ACCENT),
+                                        )
+                                    ] if (
+                                        isinstance(step.result_data, dict)
+                                        and isinstance(step.result_data.get("reinspection"), dict)
+                                        and step.result_data["reinspection"].get("completed_event_sequence") is None
+                                        and step.verification_status in {"failed", "unknown"}
+                                    ) else []),
+                                ], wrap=True, spacing=4)
+                            ] if step.execution_state.value == "recovery_required" else []),
                         ], spacing=5),
                         bgcolor=SURFACE,
                         border=ft.Border.all(1, BORDER),
@@ -826,6 +849,10 @@ class MainWindow:
                     description = f"{subject}: invocation updated"
                 elif event_type == "step.verification":
                     description = f"{subject}: verification {after}"
+                elif event_type == "step.reinspection":
+                    description = f"{subject}: target re-inspected"
+                elif event_type == "step.recovery.operator_decision":
+                    description = f"{subject}: operator confirmed not applied"
                 elif event_type == "step.removed":
                     description = f"{subject}: removed"
                 else:
@@ -2601,6 +2628,112 @@ class MainWindow:
             self.task_busy = False
             self._sync_chat_controls()
             self._refresh_chat_feed()
+
+    def _show_recovery_confirmation(self, plan_id: str, step_id: str):
+        note_field = ft.TextField(
+            label="WHAT DID YOU INSPECT?",
+            hint_text="Describe the exact target you checked and why the original action was not applied.",
+            multiline=True,
+            min_lines=3,
+            max_lines=5,
+            max_length=1000,
+            color=TEXT,
+            border_color=BORDER,
+            focused_border_color=FOCUS,
+        )
+
+        def confirm(_=None):
+            note = str(note_field.value or "").strip()
+            if len(note) < 20:
+                return self._toast("Enter at least 20 characters describing your inspection.")
+            dialog.open = False
+            self.page.update()
+            self.page.run_task(
+                self._record_recovery_inspection,
+                plan_id,
+                step_id,
+                note,
+            )
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("CONFIRM THE ACTION WAS NOT APPLIED"),
+            content=ft.Column([
+                ft.Text(
+                    "This does not run or retry the original action. Inspect the exact target, including any partial output, and only confirm when the requested side effect is absent. Chimera will not delete or overwrite partial files. A later, separate RESUME SAFE STEPS action creates a new invocation and requests normal approval again. Only the note hash and length are retained in the audit timeline, not the note text.",
+                    color=SECONDARY,
+                    size=11,
+                ),
+                note_field,
+            ], tight=True, spacing=10, scroll=ft.ScrollMode.AUTO),
+            actions=[
+                ft.TextButton(
+                    "CANCEL",
+                    on_click=lambda e: (setattr(dialog, "open", False), self.page.update()),
+                ),
+                ft.TextButton(
+                    "CONFIRM NOT APPLIED",
+                    on_click=confirm,
+                    style=ft.ButtonStyle(color=ACCENT),
+                ),
+            ],
+        )
+        self.page.show_dialog(dialog)
+
+    async def _reinspect_recovery_step(self, plan_id: str, step_id: str):
+        if self.task_busy:
+            return self._toast("A request is already running.")
+        self.task_busy = True
+        try:
+            orchestrator = AgenticWorkflowOrchestrator(
+                self.agent_runtime, self.agent_runtime.task_store, self.workspace_path
+            )
+            result = await asyncio.to_thread(
+                orchestrator.reinspect_recovery_step, plan_id, step_id
+            )
+            self.workflow_orchestrator = orchestrator
+            self._toast(
+                f"Reinspection {result.get('status')}. No original action was replayed."
+            )
+        except Exception as exc:
+            self._toast(f"Reinspection blocked: {exc}")
+        finally:
+            self.task_busy = False
+            self._sync_chat_controls()
+            self._refresh_chat_feed()
+            if self.active_page == "workflow":
+                self._show_workflow_studio()
+
+    async def _record_recovery_inspection(self, plan_id: str, step_id: str, operator_note: str):
+        if self.task_busy:
+            return self._toast("A request is already running.")
+        self.task_busy = True
+        try:
+            orchestrator = AgenticWorkflowOrchestrator(
+                self.agent_runtime, self.agent_runtime.task_store, self.workspace_path
+            )
+            result = await asyncio.to_thread(
+                orchestrator.record_recovery_inspection,
+                plan_id,
+                step_id,
+                decision="confirm_not_applied",
+                operator_note=operator_note,
+            )
+            self.workflow_orchestrator = orchestrator
+            if result.get("resume_available"):
+                self._toast(
+                    "Operator decision recorded. No action ran. Choose RESUME SAFE STEPS separately to create a fresh invocation."
+                )
+            else:
+                self._toast("Operator decision recorded. Other recovery-required steps remain blocked.")
+        except Exception as exc:
+            self._toast(f"Recovery decision rejected: {exc}")
+        finally:
+            self.task_busy = False
+            self._sync_chat_controls()
+            self._refresh_chat_feed()
+            if self.active_page == "workflow":
+                self._show_workflow_studio()
 
     async def _resume_interrupted_workflow(self, plan_id):
         if self.task_busy:

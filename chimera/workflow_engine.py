@@ -170,8 +170,39 @@ class WorkflowPlanStore:
                 """
             )
 
-    def save_plan(self, plan: WorkflowPlan) -> None:
-        """Persist the plan snapshot and append metadata-only lifecycle events atomically."""
+    def save_plan(self, plan: WorkflowPlan, recovery_event: dict[str, Any] | None = None) -> None:
+        """Persist a plan snapshot and optional recovery event in one transaction."""
+        if recovery_event is not None:
+            if not isinstance(recovery_event, dict) or set(recovery_event) != {"step_id", "event_type", "payload"}:
+                raise ValueError("recovery_event must contain step_id, event_type, and payload")
+            step_id = recovery_event.get("step_id")
+            event_type = recovery_event.get("event_type")
+            payload = recovery_event.get("payload")
+            if not isinstance(step_id, str) or not any(step.step_id == step_id for step in plan.steps):
+                raise ValueError("recovery event step_id must identify a step in this plan")
+            if event_type not in {"step.reinspection", "step.recovery.operator_decision"}:
+                raise ValueError("unsupported recovery event type")
+            allowed_payload = {
+                "invocation_id", "source", "verification_status", "verifier_id",
+                "evidence_sha256", "decision", "note_sha256", "note_length",
+                "started_event_sequence", "completed_event_sequence",
+            }
+            if not isinstance(payload, dict) or set(payload) - allowed_payload:
+                raise ValueError("recovery event payload contains unsupported fields")
+            for key in ("invocation_id", "source", "verifier_id", "evidence_sha256", "decision", "note_sha256"):
+                value = payload.get(key)
+                if value is not None and (not isinstance(value, str) or len(value) > 128):
+                    raise ValueError(f"recovery event {key} is invalid")
+            if payload.get("verification_status") not in {None, "verified", "failed", "unknown"}:
+                raise ValueError("recovery event verification_status is invalid")
+            if payload.get("note_length") is not None and (
+                type(payload["note_length"]) is not int or not 1 <= payload["note_length"] <= 1000
+            ):
+                raise ValueError("recovery event note_length is invalid")
+            for key in ("started_event_sequence", "completed_event_sequence"):
+                if payload.get(key) is not None and (type(payload[key]) is not int or payload[key] < 1):
+                    raise ValueError(f"recovery event {key} is invalid")
+
         snapshot = plan.to_dict()
         plan_data = json.dumps(snapshot, separators=(",", ":"))
         now = _now()
@@ -202,6 +233,8 @@ class WorkflowPlanStore:
                         step.execution_state.value,
                         {"position": step.position, "tool": step.tool}, now,
                     )
+                if recovery_event is not None:
+                    self._append_recovery_event(db, plan.plan_id, recovery_event, now)
                 return
 
             previous_status = previous.get("status", existing[1])
@@ -267,6 +300,26 @@ class WorkflowPlanStore:
                         old.get("execution_state"), None,
                         {"position": old.get("position")}, now,
                     )
+            if recovery_event is not None:
+                self._append_recovery_event(db, plan.plan_id, recovery_event, now)
+
+    @staticmethod
+    def _append_recovery_event(db: sqlite3.Connection, plan_id: str, recovery_event: dict[str, Any], created_at: str) -> None:
+        step_id = recovery_event["step_id"]
+        event_type = recovery_event["event_type"]
+        payload = recovery_event["payload"]
+        event_id = uuid.uuid4().hex
+        WorkflowPlanStore._append_timeline_event(
+            db, plan_id, step_id, event_type, None, None, payload, created_at
+        )
+        db.execute(
+            """
+            INSERT INTO workflow_step_events
+            (event_id, plan_id, step_id, event_type, payload, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (event_id, plan_id, step_id, event_type, json.dumps(payload, separators=(",", ":")), created_at),
+        )
 
     @staticmethod
     def _append_timeline_event(
