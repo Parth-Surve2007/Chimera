@@ -685,15 +685,118 @@ class CuaDriverBackend:
             return result
         return {"status": "failed", "verified": False, "reason": message[:1200]}
 
+    @staticmethod
+    def validate_expected_state(expected_state: Any) -> dict:
+        """Validate one explicit, bounded CUA accessibility-state assertion."""
+        if not isinstance(expected_state, dict):
+            raise ValueError("expected_state must be an object")
+        kind = expected_state.get("kind")
+        if kind not in {"element_present", "element_absent", "element_property"}:
+            raise ValueError("expected_state.kind must be element_present, element_absent or element_property")
+        required = {"kind", "role", "label"}
+        if kind == "element_property":
+            required |= {"property", "value"}
+        if set(expected_state) != required:
+            raise ValueError(f"expected_state fields must be exactly {sorted(required)}")
+        role = expected_state.get("role")
+        label = expected_state.get("label")
+        if (
+            not isinstance(role, str) or not role.strip() or len(role) > 64
+            or any(ord(char) < 32 for char in role)
+        ):
+            raise ValueError("expected_state.role must contain 1 to 64 printable characters")
+        if (
+            not isinstance(label, str) or not label.strip() or len(label) > 256
+            or any(ord(char) < 32 for char in label)
+        ):
+            raise ValueError("expected_state.label must contain 1 to 256 printable characters")
+        normalized = {"kind": kind, "role": role.strip(), "label": label.strip()}
+        if kind == "element_property":
+            prop = expected_state.get("property")
+            value = expected_state.get("value")
+            if prop not in {"enabled", "selected"}:
+                raise ValueError("expected_state.property must be enabled or selected")
+            if type(value) is not bool:
+                raise ValueError("expected_state.value must be a boolean")
+            normalized.update({"property": prop, "value": value})
+        return normalized
+
+    @classmethod
+    def evaluate_expected_state(
+        cls, snapshot: Any, expected_state: dict,
+    ) -> tuple[bool | None, dict]:
+        """Evaluate an assertion only against a complete, non-degraded tree."""
+        try:
+            expected = cls.validate_expected_state(expected_state)
+        except (TypeError, ValueError):
+            return None, {"reason": "expected-state assertion is invalid"}
+        if not isinstance(snapshot, dict):
+            return None, {"reason": "fresh CUA snapshot is not an object"}
+        elements = snapshot.get("elements")
+        count = snapshot.get("element_count")
+        total = snapshot.get("total_element_count")
+        if (
+            snapshot.get("status") != "completed"
+            or snapshot.get("degraded") is not False
+            or snapshot.get("truncated") is not False
+            or snapshot.get("elements_complete") is not True
+            or not isinstance(elements, list)
+            or type(count) is not int or count != len(elements)
+            or type(total) is not int or total != count
+        ):
+            return None, {"reason": "CUA accessibility tree is incomplete, degraded or truncated"}
+        matches = [
+            element for element in elements
+            if isinstance(element, dict)
+            and isinstance(element.get("role"), str)
+            and isinstance(element.get("label"), str)
+            and element["role"].casefold() == expected["role"].casefold()
+            and element["label"] == expected["label"]
+        ]
+        kind = expected["kind"]
+        if kind == "element_present":
+            if len(matches) > 1:
+                return None, {"reason": "expected element match is ambiguous", "match_count": len(matches)}
+            return bool(matches), {"match_count": len(matches)}
+        if kind == "element_absent":
+            return not matches, {"match_count": len(matches)}
+        if len(matches) != 1:
+            return None, {
+                "reason": "expected element property requires exactly one matching element",
+                "match_count": len(matches),
+            }
+        observed = matches[0].get(expected["property"])
+        if type(observed) is not bool:
+            return None, {
+                "reason": "fresh CUA element does not expose the asserted boolean property",
+                "match_count": 1,
+            }
+        return observed is expected["value"], {
+            "match_count": 1,
+            "observed_matches_expected": observed is expected["value"],
+        }
+
     def click(self, owner_session_id: str, pid: int, window_id: int, snapshot_ref: str,
               *, element_token: str | None = None, x: float | None = None,
               y: float | None = None, foreground: bool = False,
-              button: str = "left", count: int = 1) -> dict:
+              button: str = "left", count: int = 1,
+              expected_state: dict | None = None) -> dict:
         snap, blocked = self._snapshot_for_action(owner_session_id, pid, window_id, snapshot_ref)
         if blocked:
             return blocked
         if button not in {"left", "right", "middle"} or type(count) is not int or not 1 <= count <= 2:
             return {"status": "blocked", "reason": "button must be left/right/middle and count must be 1 or 2"}
+        normalized_expected_state = None
+        precondition_satisfied = None
+        if expected_state is not None:
+            try:
+                normalized_expected_state = self.validate_expected_state(expected_state)
+            except (TypeError, ValueError) as exc:
+                return {"status": "blocked", "verified": False, "reason": str(exc)}
+            baseline = self._compact_state(snap.state, snapshot_ref)
+            precondition_satisfied, _baseline_details = self.evaluate_expected_state(
+                baseline, normalized_expected_state,
+            )
         escalation_key = (owner_session_id, pid, window_id)
         if foreground:
             with self._lock:
@@ -754,14 +857,21 @@ class CuaDriverBackend:
                         "foreground_retry": "computer.cua_click_foreground",
                         "next_step": "Take a fresh snapshot. Ask for a separate approval for the exact foreground retry; do not retry automatically.",
                     }
-            return {
-                "status": "action_returned",
+            driver_confirmed = summary["driver_effect"] == "confirmed"
+            response = {
+                "status": "completed" if driver_confirmed else "uncertain",
                 "verified": False,
                 "foreground_escalation_used": bool(foreground),
                 "snapshot_invalidated": True,
                 **summary,
-                "next_step": "Take a fresh CUA window snapshot and verify the intended UI state before reporting success.",
+                "next_step": "A fresh CUA accessibility snapshot is required to verify an explicit expected state.",
             }
+            if normalized_expected_state is not None:
+                # These two private fields are consumed by ComputerSessionManager
+                # to create an in-memory, one-use receipt. They are not tool output.
+                response["_expected_state_precondition_satisfied"] = precondition_satisfied
+                response["_source_snapshot_id"] = snap.snapshot_id
+            return response
         except Exception as exc:
             with self._lock:
                 self._snapshots.pop(snapshot_ref, None)
