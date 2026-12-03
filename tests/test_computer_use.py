@@ -224,6 +224,130 @@ class _FakeUIA:
         return {"status": "completed", "verified": True, "backend": "uia", "value": value}
 
 
+def test_computer_uia_set_value_gets_fresh_independent_verification(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from chimera.agent_runtime import AgentRuntime
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+
+    class FreshUIA:
+        def __init__(self):
+            self.item = SimpleNamespace(
+                element_info=SimpleNamespace(process_id=4321),
+                iface_value=SimpleNamespace(CurrentValue="ready"),
+            )
+
+        def _find(self, hwnd, runtime_id):
+            assert hwnd == 99 and runtime_id == "42"
+            return self.item
+
+    manager.uia = FreshUIA()
+    runtime = AgentRuntime.__new__(AgentRuntime)
+    runtime.computer = manager
+    arguments = {
+        "session_id": "agent-session",
+        "reference_id": reference.reference_id,
+        "value": "ready",
+    }
+
+    verified = runtime._verify_action_result(
+        "conversation-1",
+        "computer.set_value",
+        arguments,
+        "completed",
+        {"items": {"status": "completed", "value": "ready"}},
+    )
+    assert verified.status == "verified"
+    assert verified.verifier_id == "computer.set_value.postcondition"
+    assert verified.evidence["comparison"] == "fresh_uia_valuepattern_readback"
+
+    manager.uia.item.iface_value.CurrentValue = "changed after the action"
+    failed = runtime._verify_action_result(
+        "conversation-1",
+        "computer.set_value",
+        arguments,
+        "completed",
+        {"items": {"status": "completed", "value": "ready"}},
+    )
+    assert failed.status == "failed"
+    assert "does not contain the requested value" in failed.reason
+
+
+def test_computer_uia_verification_is_conversation_scoped_and_fail_closed(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+    manager.uia = SimpleNamespace(
+        _find=lambda _hwnd, _runtime_id: SimpleNamespace(
+            element_info=SimpleNamespace(process_id=4321),
+            iface_value=SimpleNamespace(CurrentValue="ready"),
+        )
+    )
+    arguments = {
+        "session_id": "agent-session",
+        "reference_id": reference.reference_id,
+        "value": "ready",
+    }
+    execution = {
+        "status": "completed",
+        "data": {"items": {"status": "completed", "value": "ready"}},
+    }
+
+    cross_session = ActionVerifier().verify(
+        "computer.set_value", arguments, execution,
+        connector=manager, action_id="set_value", session_id="another-conversation",
+    )
+    assert cross_session.status == "unknown"
+    assert "does not belong" in cross_session.reason
+
+    unsupported = ActionVerifier().verify(
+        "computer.invoke_element", arguments, execution,
+        connector=manager, action_id="invoke_element", session_id="conversation-1",
+    )
+    assert unsupported.status == "unknown"
+    assert "does not yet have" in unsupported.reason
+
+
+def test_computer_uia_read_text_is_reopened_independently(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from chimera.action_verification import ActionVerifier
+
+    manager = ComputerSessionManager(tmp_path)
+    reference = _seed_uia_reference(manager, monkeypatch)
+
+    class FreshUIA:
+        def __init__(self):
+            self.value = "latest document text"
+
+        def action(self, hwnd, runtime_id, operation, value=None, expected_pid=None, options=None):
+            assert (hwnd, runtime_id, operation, expected_pid) == (99, "42", "read_text", 4321)
+            return {"status": "completed", "value": self.value}
+
+    manager.uia = FreshUIA()
+    arguments = {"session_id": "agent-session", "reference_id": reference.reference_id}
+    execution = {
+        "status": "completed",
+        "data": {"items": {"status": "completed", "value": "latest document text"}},
+    }
+    result = ActionVerifier().verify(
+        "computer.read_text", arguments, execution,
+        connector=manager, action_id="read_text", session_id="conversation-1",
+    )
+    assert result.status == "verified"
+    assert result.evidence["comparison"] == "fresh_uia_textpattern_readback"
+
+    manager.uia.value = "newer text"
+    changed = ActionVerifier().verify(
+        "computer.read_text", arguments, execution,
+        connector=manager, action_id="read_text", session_id="conversation-1",
+    )
+    assert changed.status == "failed"
+    assert "changed between" in changed.reason
+
+
 def test_uia_action_bridge_executes_read_only_actions_without_approval(tmp_path, monkeypatch):
     manager = ComputerSessionManager(tmp_path)
     reference = _seed_uia_reference(manager, monkeypatch)
