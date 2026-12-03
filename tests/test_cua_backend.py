@@ -494,7 +494,8 @@ def test_cua_coordinates_require_valid_screenshot_and_remain_window_local():
             "conversation-a", 4321, 77, captured["snapshot_ref"],
             x=30, y=30,
         )
-        assert accepted["status"] == "action_returned"
+        assert accepted["status"] == "completed"
+        assert accepted["verified"] is False
         position = driver.click_inputs[0]["position"]
         assert position["kind"] == "coordinates"
         assert position["x"] == 30
