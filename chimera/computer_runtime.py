@@ -2278,8 +2278,20 @@ class ComputerSessionManager:
             "expected_state_sha256": hashlib.sha256(json.dumps(
                 expected_state, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
             ).encode("utf-8")).hexdigest(),
-            "comparison": "fresh_uia_pattern_state_transition",
+            "comparison": (
+                "fresh_uia_selection_item_state_transition"
+                if property_name == "selected"
+                else "fresh_uia_pattern_state_transition"
+            ),
         }
+        # Preserve the original SelectionItem evidence keys for existing
+        # workflow consumers while adding the generic pattern-state fields.
+        if property_name == "selected":
+            evidence.update({
+                "before_selected": before_state,
+                "after_selected": after_state if after_state_valid else None,
+                "expected_selected": expected_state["value"],
+            })
         if not after_state_valid:
             return unknown(
                 f"Fresh UIA {property_name} state was not readable in its exact supported type.",
