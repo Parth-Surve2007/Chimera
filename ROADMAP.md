@@ -2,7 +2,7 @@
 
 > **Last updated:** 2026-12-03
 > **Current integrated phase:** Phase 5.6.2 — Independent Action Verification (partial integrated scope)
-> **Next milestone under development:** Phase 5.6.2 extension — CUA click and expected-state verification
+> **Next milestone under development:** Phase 5.6.2 extension — CUA click, keyboard and pointer contracts
 >
 > See [docs/CHIMERA_NORTH_STAR.md](docs/CHIMERA_NORTH_STAR.md) for the current-vs-target capability gap analysis.
 
@@ -205,9 +205,9 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Record recovery evidence hashes and operator decisions in the workflow timeline without storing free-form note contents.
 - [x] Require a fresh target reinspection (10-minute window) and explicit operator confirmation before retiring an uncertain invocation as not applied.
 - [x] Keep recovery confirmation separate from resume; only a subsequent explicit resume creates a fresh invocation and repeats the normal approval boundary.
-- [ ] Add independent semantic postconditions for pointer/keyboard gestures, CUA clicks/drawing and specialist connector actions; pixel changes alone remain non-semantic.
+- [~] Add a bounded CUA click contract: exact role/label presence or absence, or `enabled`/`selected` boolean, must transition from unsatisfied in the source snapshot to satisfied in a distinct fresh complete accessibility tree (feature branch; CI and live Windows acceptance pending).\n- [ ] Add semantic postconditions for pointer/keyboard gestures, CUA drawing and specialist connector actions; pixel changes alone remain non-semantic.
 
-**Verification boundary:** this remains a certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations, browser download files, supported UIA state and approved screenshot artifacts have independent read-back contracts. Recovery can independently re-inspect argument-defined workspace create operations and durable completed results. The scoped UIA text-entry contract is integrated and CI-tested: it compares a fresh post-action text read with a one-use pre-action baseline and records hashes/lengths only. The process-local receipt cannot be reconstructed after expiry or restart. Pointer/key gestures, CUA gestures and most specialist application actions remain `unknown`; pixel changes alone do not prove their intended result. Real Windows target-application acceptance remains outstanding. An interrupted side effect without a reliable postcondition contract remains `unknown`; operator confirmation records a decision, not proof.
+**Verification boundary:** this remains a certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations, browser download files, supported UIA state and approved screenshot artifacts have independent read-back contracts. Recovery can independently re-inspect argument-defined workspace create operations and durable completed results. The scoped UIA text-entry contract is integrated and CI-tested: it compares a fresh post-action text read with a one-use pre-action baseline and records hashes/lengths only. The process-local receipt cannot be reconstructed after expiry or restart. Pointer/key gestures, CUA drawing and most specialist application actions remain `unknown`; the CUA click expected-state contract is under development and not yet integrated. Pixel changes alone do not prove their intended result. Real Windows target-application acceptance remains outstanding. An interrupted side effect without a reliable postcondition contract remains `unknown`; operator confirmation records a decision, not proof.
 
 **Still planned:** crash reconciliation and bounded parallel scheduling remain separate milestones. Parallel work must have resource/file-conflict barriers, cancellation, per-node approval and no replay after uncertain side effects.
 
