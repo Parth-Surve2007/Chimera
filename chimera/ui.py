@@ -768,6 +768,7 @@ class MainWindow:
                                     ] if (
                                         isinstance(step.result_data, dict)
                                         and isinstance(step.result_data.get("reinspection"), dict)
+                                        and step.result_data["reinspection"].get("completed_event_sequence") is None
                                         and step.verification_status in {"failed", "unknown"}
                                     ) else []),
                                 ], wrap=True, spacing=4)
