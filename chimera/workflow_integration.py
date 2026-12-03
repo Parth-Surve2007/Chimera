@@ -477,6 +477,18 @@ class AgenticWorkflowOrchestrator:
                     action_id=action_id,
                 )
 
+        if verification.status == "verified" and completed_event is None:
+            # Reconstruct only output facts independently observed from the
+            # current target. Never pretend the interrupted tool returned them.
+            data = {
+                key: verification.evidence[key]
+                for key in ("path", "bytes", "sha256", "page_count", "paragraph_count")
+                if key in verification.evidence
+            }
+            if tool_id == "workspace.create_artifact":
+                data["artifact"] = arguments.get("name")
+            data["recovered_postcondition"] = True
+
         verification_payload = verification.as_dict()
         evidence_json = json.dumps(
             verification.evidence, sort_keys=True, ensure_ascii=False,
