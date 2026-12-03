@@ -1344,7 +1344,7 @@ class ComputerSessionManager:
             normalized = requested.replace("\\", "/")
             win_path = PureWindowsPath(requested)
             posix_path = PurePosixPath(normalized)
-            native_requested = Path(requested).expanduser()
+            native_requested = Path(requested)
             absolute_requested = native_requested.is_absolute()
             parts = posix_path.parts
             if not absolute_requested and (
@@ -1413,7 +1413,7 @@ class ComputerSessionManager:
                 reported_path = data.get("path")
                 if not isinstance(reported_path, str):
                     return failed("The screenshot action did not report the saved output path.")
-                reported_target = Path(reported_path).expanduser().resolve(strict=True)
+                reported_target = Path(reported_path).resolve(strict=True)
                 if os.path.normcase(str(reported_target)) != os.path.normcase(str(resolved_target)):
                     return failed("The saved screenshot path differs from the approved workspace target.")
                 initial_stat = target.lstat()
