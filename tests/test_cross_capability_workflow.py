@@ -1200,7 +1200,8 @@ def test_reinspection_recovers_private_artifact_with_its_exact_destination(test_
         / arguments["name"]
     )
     target.parent.mkdir(parents=True)
-    target.write_text(arguments["content"], encoding="utf-8")
+    with target.open("w", encoding="utf-8", newline="") as stream:
+        stream.write(arguments["content"])
     task_id = task_store.create(agent_session_id, "Recover a private artifact", mode="build")
     task_store.transition(task_id, "running")
     invocation_id = "wf-reinspect-private-artifact"
