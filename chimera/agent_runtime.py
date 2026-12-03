@@ -2167,7 +2167,7 @@ class AgentRuntime:
         action_id: str | None = None,
     ):
         """Independently inspect an action's postcondition without changing execution status."""
-        if tool_id.startswith("computer.") and connector is None:
+        if tool_id.startswith("computer."):
             connector = self.computer
             action_id = tool_id.removeprefix("computer.")
         output_dir = (
