@@ -76,7 +76,7 @@ class ActionVerifier:
                 artifact_output,
             )
 
-        if tool_id.startswith("computer."):
+        if tool_id.startswith("computer.") and connector is not None:
             verifier_id = f"computer.{action_id or 'unknown'}.postcondition"
             verifier = getattr(connector, "verify_action", None) if connector is not None else None
             if not callable(verifier) or not action_id:
