@@ -477,6 +477,24 @@ class AgenticWorkflowOrchestrator:
                     action_id=action_id,
                 )
 
+        # Normalize connector outputs before persistence. The recovery journal
+        # accepts only the three explicit verification states and bounded JSON data.
+        if (
+            verification.status not in {"verified", "failed", "unknown"}
+            or not isinstance(verification.evidence, dict)
+        ):
+            verification = VerificationResult(
+                "unknown", "recovery.invalid_verifier_result", {},
+                "The independent verifier returned a malformed status or evidence object.",
+            )
+        else:
+            verification = VerificationResult(
+                verification.status,
+                str(verification.verifier_id)[:128],
+                verification.evidence,
+                str(verification.reason)[:1000] if verification.reason is not None else None,
+            )
+
         # Recovery must not duplicate unbounded tool results or connector evidence
         # into the plan snapshot. Oversized or malformed evidence stays unknown.
         try:
