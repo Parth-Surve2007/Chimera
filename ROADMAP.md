@@ -2,7 +2,7 @@
 
 > **Last updated:** 2026-12-03
 > **Current integrated phase:** Phase 5.6.2 — Independent Action Verification (partial integrated scope)
-> **Next milestone under development:** Phase 5.6.2 extension — Scoped UIA text-entry verification
+> **Next milestone under development:** Phase 5.6.2 extension — CUA click and expected-state verification
 >
 > See [docs/CHIMERA_NORTH_STAR.md](docs/CHIMERA_NORTH_STAR.md) for the current-vs-target capability gap analysis.
 
@@ -199,7 +199,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Independently reopen browser downloads, reject symlink/reparse-point paths, enforce the 50 MB limit and compare fresh byte-count/SHA-256 evidence.
 - [x] Independently re-traverse UIA element trees and verify fresh Text, Grid, RangeValue, Value, Toggle, SelectionItem, ExpandCollapse and Scroll pattern postconditions.
 - [x] Reopen approved desktop screenshots, reject symlink/reparse-point paths, enforce bounded image/file sizes, validate decoded image data and compare capture-time path, dimensions, format and SHA-256 evidence.
-- [~] Add a first scoped UIA `type_text` postcondition: a one-use in-memory baseline receipt and fresh UIA read-back must confirm the exact inserted or replaced text (feature branch; CI and live Windows acceptance pending).
+- [x] Add scoped UIA `type_text` postcondition verification: a one-use in-memory baseline receipt and fresh UIA read-back must confirm the exact inserted or replaced text; evidence stores hashes/lengths only. The receipt is process-local and cannot be reconstructed after expiry or restart.
 - [x] Re-inspect interrupted workspace create-file/artifact/DOCX/PDF actions from argument-defined postconditions without replaying the original invocation.
 - [x] Re-run current independent verifiers for durable completed results; unsupported or unavailable action families remain `unknown` and blocked.
 - [x] Record recovery evidence hashes and operator decisions in the workflow timeline without storing free-form note contents.
@@ -207,7 +207,7 @@ Chimera is an open, local-first AI agent platform. This roadmap describes its en
 - [x] Keep recovery confirmation separate from resume; only a subsequent explicit resume creates a fresh invocation and repeats the normal approval boundary.
 - [ ] Add independent semantic postconditions for pointer/keyboard gestures, CUA clicks/drawing and specialist connector actions; pixel changes alone remain non-semantic.
 
-**Verification boundary:** this remains a certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations, browser download files, supported UIA state and approved screenshot artifacts have independent read-back contracts. Recovery can independently re-inspect argument-defined workspace create operations and durable completed results. A first scoped UIA text-entry contract is under development: it compares a fresh post-action text read with a one-use pre-action baseline and records hashes/lengths only. Pointer/key gestures, CUA gestures and most specialist application actions remain `unknown`; pixel changes alone do not prove their intended result. An interrupted side effect without a reliable postcondition contract remains `unknown`; operator confirmation records a decision, not proof.
+**Verification boundary:** this remains a certified action-family slice, not universal verification. File creation/read/edit/list, DOCX/PDF creation output, selected Git operations, browser download files, supported UIA state and approved screenshot artifacts have independent read-back contracts. Recovery can independently re-inspect argument-defined workspace create operations and durable completed results. The scoped UIA text-entry contract is integrated and CI-tested: it compares a fresh post-action text read with a one-use pre-action baseline and records hashes/lengths only. The process-local receipt cannot be reconstructed after expiry or restart. Pointer/key gestures, CUA gestures and most specialist application actions remain `unknown`; pixel changes alone do not prove their intended result. Real Windows target-application acceptance remains outstanding. An interrupted side effect without a reliable postcondition contract remains `unknown`; operator confirmation records a decision, not proof.
 
 **Still planned:** crash reconciliation and bounded parallel scheduling remain separate milestones. Parallel work must have resource/file-conflict barriers, cancellation, per-node approval and no replay after uncertain side effects.
 
@@ -276,7 +276,7 @@ These constraints are non-negotiable at every phase:
 | Experience learning | ✅ | 🟡 | ✅ | 🟡 (proposals, not executable replay) |
 | Cross-capability sequential workflows | ✅ | ✅ | ✅ | 🟡 |
 | Dependency-aware outcome plans | ✅ | ✅ | ✅ | 🟡 (single active step; live workflow acceptance pending) |
-| Independent postcondition verification | ✅ | 🟡 (scoped UIA text-entry increment awaiting CI) | ✅ | 🟡 (merged workspace, document, Git, browser-download, UIA-state and screenshot checks; text entry in development; other gestures and specialist actions remain unknown) |
+| Independent postcondition verification | ✅ | ✅ | ✅ | 🟡 (workspace, document, Git, browser-download, UIA state, screenshot integrity and scoped UIA text entry are CI-tested; live Windows app acceptance and other gesture/specialist contracts remain open) |
 | Read-only delegated investigations | ✅ | ✅ | ✅ | 🟡 (sequential dispatcher; no writes or specialist connectors) |
 | Cross-capability parallel execution | 🔴 | 🔴 | 🟡 | 🔴 |
 | Git connector | ✅ | ✅ | ✅ | 🟡 (workspace-local operations; no remote actions) |
