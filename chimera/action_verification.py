@@ -7,6 +7,7 @@ inspect its target system after execution. Unsupported actions stay unknown.
 from __future__ import annotations
 
 import hashlib
+import json
 import ntpath
 import os
 import stat
@@ -229,6 +230,17 @@ class ActionVerifier:
             if operation in {"create_file", "read_text", "inspect_file"}:
                 target = self._operation_target(root, arguments, data)
                 return self._verify_file_operation(operation, arguments, data, target)
+
+            if operation == "read_workbook":
+                from .workbooks import read_workbook
+                target = self._operation_target(root, arguments, data)
+                fresh = read_workbook(target, arguments)
+                fresh["path"] = target.relative_to(root).as_posix()
+                if json.dumps(data, sort_keys=True) != json.dumps(fresh, sort_keys=True):
+                    return self._failed(verifier_id, "Workbook page changed during inspection")
+                return VerificationResult("verified", verifier_id, {
+                    key: fresh[key] for key in ("sha256", "bytes", "start_row", "start_column", "returned_rows")
+                })
 
             if operation == "create_workbook":
                 from .workbooks import read_back
