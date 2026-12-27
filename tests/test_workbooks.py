@@ -82,3 +82,54 @@ class WorkbookTests(unittest.TestCase):
         done = runtime.approve_pending(sid, True)
         self.assertEqual(done["status"], "completed", done)
         self.assertEqual(done["verification"]["postcondition"]["status"], "verified")
+
+    def test_read_pages_include_cached_formulas_and_detect_changes(self):
+        self.tools.run("create_workbook", self.args, approved=True)
+        args = {"path": "gate.xlsx", "start_row": 2, "limit": 2}
+        result = self.tools.run("read_workbook", args)
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(result.data["sheet_names"], ["Parts", "Notes"])
+        self.assertEqual(result.data["next_row"], 4)
+        self.assertEqual(result.data["rows"][1][-1], {"formula": "=B3*C3", "cached": 5})
+        execution = {"status": "completed", "data": result.data}
+        verifier = ActionVerifier()
+        self.assertEqual(verifier.verify("workspace.read_workbook", args, execution,
+                                         workspace=self.root).status, "verified")
+        other = self.tools.run("read_workbook", dict(args, sheet="Notes"))
+        self.assertEqual(other.data["rows"][0][0], "=1+1")
+        self.assertIsNone(other.data["next_row"])
+        result.data["rows"][0][1] = True
+        self.assertEqual(verifier.verify("workspace.read_workbook", args, execution,
+                                         workspace=self.root).status, "failed")
+
+    def test_read_limits_and_archive_errors(self):
+        self.path.write_bytes(b"broken")
+        self.assertEqual(self.tools.run("read_workbook", {"path": self.path.name}).status, "failed")
+        self.path.unlink()
+        self.tools.run("create_workbook", self.args, approved=True)
+        for bad in ({"limit": 51}, {"start_row": False}, {"start_column": 0}, {"sheet": "Missing"},
+                    {"path": "../gate.xlsx"}):
+            args = {"path": self.path.name, **bad}
+            self.assertEqual(self.tools.run("read_workbook", args).status, "failed")
+
+    def test_plan_mode_can_read_without_approval(self):
+        self.tools.run("create_workbook", self.args, approved=True)
+
+        class Reader:
+            calls = 0
+
+            def decide(self, messages, catalog, session=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"type": "tool_call", "tool": "workspace.read_workbook",
+                            "arguments": {"path": "gate.xlsx"}}
+                self.latest = next(json.loads(m.content) for m in reversed(messages) if m.role == "tool")
+                return {"type": "message", "content": "Read the Excel workbook."}
+
+        reader = Reader()
+        runtime = AgentRuntime(AgentSessionStore(self.root / "session.db"), reader)
+        sid = runtime.create_session(self.root, mode="plan")
+        result = runtime.send(sid, "Inspect the Excel inventory in gate.xlsx.")
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(reader.latest["verification"]["status"], "verified")
+        self.assertEqual(reader.latest["result"]["rows"][-1][-1]["cached"], 150)
