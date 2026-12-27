@@ -9,6 +9,7 @@ from chimera.agent_runtime import AgentRuntime, AgentSessionStore
 
 
 SCENE = "application.blender.create_scene"
+XLSX = "workspace.create_workbook"
 PDF = "workspace.create_pdf"
 
 
@@ -53,13 +54,22 @@ class GatePlan:
     def workflow(self):
         yield call("agent.plan_write", steps=[
             dict(key="scene", description="Render a gate assembly", allowed_tools=[SCENE], depends_on=[]),
-            dict(key="report", description="Report measured scene evidence", allowed_tools=[PDF],
+            dict(key="inventory", description="List scene components", allowed_tools=[XLSX],
                  depends_on=["scene"]),
+            dict(key="report", description="Report measured scene evidence", allowed_tools=[PDF],
+                 depends_on=["scene", "inventory"]),
         ])
-        for key, tool in (("scene", SCENE), ("report", PDF)):
+        for key, tool in (("scene", SCENE), ("inventory", XLSX), ("report", PDF)):
             yield call("agent.plan_step_update", step_key=key, status="in_progress")
             if key == "scene":
                 yield call(tool, **self.scene_args)
+            elif key == "inventory":
+                inventory = {"sheets": [{
+                    "name": "Assembly", "headers": ["Component", "Geometry", "Count"],
+                    "rows": [[obj["name"], obj["type"], 1] for obj in gate_recipe()["objects"]],
+                    "totals": ["Count"],
+                }]}
+                yield call(tool, path="parts.xlsx", recipe_json=json.dumps(inventory))
             else:
                 yield call(tool, path="report.pdf", title="Gate assembly", content=self.summary)
             yield call("agent.plan_read")
@@ -69,6 +79,12 @@ class GatePlan:
                 proof = evidence["verification"]["evidence"]
                 self.summary = (f"Blender {proof['blender_version']} reopened {proof['mesh_count']} meshes. "
                                 f"Preview fingerprint starts with {proof['preview_sha256'][:16]}.")
+                self.mesh_count = proof["mesh_count"]
+            elif key == "inventory":
+                proof = evidence["verification"]["evidence"]
+                assert self.mesh_count == proof["data_rows"]
+                self.summary += (f" The inventory lists {proof['data_rows']} components. "
+                                 f"Workbook fingerprint starts with {proof['sha256'][:16]}.")
             yield call("agent.plan_step_update", step_key=key, status="completed",
                        evidence_step_ids=[evidence["step_id"]], note="Inspected saved output")
         yield {"type": "message", "content": "Scene and report verified."}
@@ -83,13 +99,17 @@ class BlenderWorkflowTest(unittest.TestCase):
     def test_scene_to_report(self):
         import hashlib
         from pypdf import PdfReader
+        from openpyxl import load_workbook
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             runtime = AgentRuntime(AgentSessionStore(root / "run.db"), GatePlan(root))
             session = runtime.create_session(root, mode="build")
-            pending = runtime.send(session, "Create a parking gate in Blender and a PDF report.")
+            pending = runtime.send(session, "Create a parking gate in Blender, an Excel inventory and a PDF report.")
             self.assertEqual(pending.get("tool"), SCENE, pending)
             self.assertFalse((root / "gate.blend").exists())
+            pending = runtime.approve_pending(session, True)
+            self.assertEqual(pending.get("tool"), XLSX, pending)
+            self.assertFalse((root / "parts.xlsx").exists())
             pending = runtime.approve_pending(session, True)
             self.assertEqual(pending.get("tool"), PDF, pending)
             self.assertFalse((root / "report.pdf").exists())
@@ -98,7 +118,10 @@ class BlenderWorkflowTest(unittest.TestCase):
             task = runtime.task_store.latest_for_session(session)
             self.assertEqual(task.status, "completed")
             plan = runtime.task_store.read_plan(task.task_id)["plan"]
-            self.assertEqual([s["status"] for s in plan["steps"]], ["completed", "completed"])
+            self.assertEqual([s["status"] for s in plan["steps"]], ["completed"] * 3)
             text = PdfReader(root / "report.pdf").pages[0].extract_text()
             self.assertIn("16 meshes", text)
+            workbook = root / "parts.xlsx"
+            self.assertEqual(load_workbook(workbook, data_only=True)["Assembly"]["C18"].value, 16)
+            self.assertIn(hashlib.sha256(workbook.read_bytes()).hexdigest()[:16], text)
             self.assertIn(hashlib.sha256((root / "gate.png").read_bytes()).hexdigest()[:16], text)
