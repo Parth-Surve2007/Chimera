@@ -146,7 +146,7 @@ def _tool_category(tool: dict[str, Any]) -> str:
         return "workspace_read"
     if tool_id == "workspace.create_document":
         return "documents"
-    if tool_id == "workspace.create_workbook":
+    if tool_id in {"workspace.create_workbook", "workspace.read_workbook"}:
         return "spreadsheets"
     if tool_id == "workspace.create_pdf":
         return "pdf"
