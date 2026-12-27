@@ -38,7 +38,24 @@ OPERATIONS = {
     "computer.list_installed_applications": {"description": "List installed, user-launchable Windows Start-menu apps, including packaged applications and their registered application IDs", "arguments": {}, "permission": "computer.observe"},
     "computer.list_windows": {"description": "List observed visible top-level windows and process identities", "arguments": {}, "permission": "computer.observe"},
     "computer.inspect_controls": {"description": "Inspect controls belonging to a freshly observed operator-authorized application", "arguments": {"session_id": "string", "hwnd": "integer"}, "permission": "computer.observe"},
-    "computer.inspect_elements": {"description": "Take a fresh, bounded UI Automation observation of one authorized application window. Optional hwnd selects an exact top-level window returned by computer.inspect_window; depth is 0-8 and limit is 1-500. Returns element names, control types, bounds, patterns, and short-lived reference_id values. For custom drawing surfaces such as Paint, identify the largest enabled, onscreen Pane/Custom/Document-like child with a usable rectangle; never guess coordinates from the whole window.", "arguments": {"session_id": "string", "hwnd": "integer", "depth": "integer", "limit": "integer"}, "permission": "computer.observe"},
+    "computer.inspect_elements": {
+        "description": (
+            "Observe one authorized window. Use an hwnd from computer.inspect_window. "
+            "Optional depth 0-8 and limit 1-500 bound the fresh traversal. "
+            "Ollama receives ranked enabled controls. If a target is missing, set query "
+            "to its control type, name or automation ID to prioritize it. "
+            "Use only new reference IDs. For drawing, inspect the canvas child bounds "
+            "and never guess coordinates from the whole window."
+        ),
+        "arguments": {
+            "session_id": "string",
+            "hwnd": {"type": "integer", "optional": True},
+            "depth": {"type": "integer", "optional": True},
+            "limit": {"type": "integer", "optional": True},
+            "query": {"type": "string", "optional": True, "maxLength": 96},
+        },
+        "permission": "computer.observe",
+    },
     "computer.inspect_window": {"description": "List authorized app windows. Pass only session_id; returns hwnd/title. Use returned hwnd with computer.inspect_elements, not this tool.", "arguments": {"session_id": "string"}, "permission": "computer.observe"},
     "computer.inspect_pattern_support": {"description": "Inspect supported semantic patterns for an observed element", "arguments": {"session_id": "string", "reference_id": "string"}, "permission": "computer.observe"},
     "computer.launch": {"description": "Launch one installed Windows app after approval. EXACTLY one argument: executable (string), e.g. Notepad. Never pass browser_name or app_name.", "arguments": {"executable": "string"}, "permission": "computer.launch"},
