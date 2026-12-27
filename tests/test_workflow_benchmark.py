@@ -55,3 +55,37 @@ class WorkflowTests(unittest.TestCase):
         request = json.loads(http.call_args.args[0].data)
         self.assertEqual([tool["function"]["name"] for tool in request["tools"]], [NOTE.tool])
         self.assertNotIn(NOTE.content, output.getvalue())
+
+    def test_quote_cannot_skip_source_reads(self):
+        from chimera.workflow_benchmark import quote_case
+        case = quote_case(price=93, units=3)
+        write = case.actions[-1]
+        def decide(*args, **kwargs):
+            return {"type": "tool_call", "tool": write.tool, "arguments": write.arguments()}
+        result = run_case(case, SimpleNamespace(config=None, decide=decide))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["approvals"], 0)
+
+    def test_quote_uses_observed_inputs(self):
+        from chimera.workflow_benchmark import quote_case
+
+        class QuoteReader:
+            config = None
+
+            def decide(self, messages, catalog, session=None):
+                results = [json.loads(m.content)["result"] for m in messages if m.role == "tool"]
+                if len(results) == 0:
+                    tool, args = "read_document", {"path": "request.docx"}
+                elif len(results) == 1:
+                    tool, args = "read_workbook", {"path": "parts.xlsx"}
+                elif len(results) == 2:
+                    total = results[1]["rows"][-1][-1]["cached"]
+                    tool, args = "create_pdf", {"path": "quote.pdf",
+                        "title": results[0]["text"].splitlines()[-1], "content": f"Total INR {int(total)}"}
+                else:
+                    return {"type": "message", "content": "Completed"}
+                return {"type": "tool_call", "tool": "workspace." + tool, "arguments": args}
+
+        report = run_case(quote_case(price=93, units=3), QuoteReader())
+        self.assertEqual(report["status"], "pass", report)
+        self.assertEqual(report["verified"], 3)
