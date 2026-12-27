@@ -450,17 +450,35 @@ class AgentRuntime:
         register(session_id, on_events)
 
     def cancel(self, session_id: str) -> bool:
-        if not self.store.session(session_id):
-            return False
-        self._cancelled.add(session_id)
-        if session_id in self._cancel_events:
-            self._cancel_events[session_id].set()
+        event = self._cancel_events.get(session_id)
         with sqlite3.connect(self.store.db_path) as db:
-            db.execute(
-                "UPDATE agent_sessions SET state='cancelled',updated_at=? "
-                "WHERE session_id=? AND state IN ('reasoning','awaiting_approval')",
-                (_now(), session_id),
-            )
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT s.state,p.invocation_id FROM agent_sessions s LEFT JOIN "
+                "agent_pending_tools p USING(session_id) WHERE s.session_id=?", (session_id,)
+            ).fetchone()
+            if not row or row[0] not in ("reasoning", "awaiting_approval"):
+                return False
+            waiting = row[0] == "awaiting_approval"
+            if waiting and str(row[1]).startswith("wf:"):
+                # Workflow checkpoints are owned by the workflow orchestrator.
+                return False
+            if waiting:
+                db.execute("DELETE FROM agent_pending_tools WHERE session_id=?", (session_id,))
+            db.execute("UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
+                       (_now(), session_id))
+        if event is not None:
+            event.set()
+        if waiting:
+            task = self.task_store.active_for_session(session_id)
+            if task:
+                self._tasks[session_id] = task.task_id
+                self.task_store.transition(task.task_id, "cancelled")
+                self._finish_skill_usage(session_id, "cancelled")
+            if row[1]:
+                self._record(session_id, "tool.permission.cancelled", {"invocation_id": row[1]})
+        else:
+            self._cancelled.add(session_id)
         # A parent cancellation cascades only to its persisted, currently
         # running children. Child sessions have no delegation authority of
         # their own, so this cannot recursively fan out.
@@ -471,6 +489,8 @@ class AgentRuntime:
                 pass
             self.cancel(child_session_id)
         self._record(session_id, "turn.cancelled", {})
+        if waiting:
+            self._tasks.pop(session_id, None)
         return True
 
     def _record(self, session_id: str, event_type: str, payload: dict):
@@ -2190,6 +2210,7 @@ class AgentRuntime:
             return {"status": "failed", "error": str(exc)}
         finally:
             self._cancel_events.pop(session_id, None)
+            self._cancelled.discard(session_id)
             self._active_providers.pop(session_id, None)
             task_id = self._tasks.pop(session_id, None)
             if task_id:
@@ -2910,8 +2931,15 @@ class AgentRuntime:
                     continue
 
             if needs_approval:
-                self.store.set_pending_tool(session_id, turn_id, invocation, tool_id, decision["arguments"])
-                with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='awaiting_approval',updated_at=? WHERE session_id=?", (_now(), session_id))
+                with sqlite3.connect(self.store.db_path) as db:
+                    updated = db.execute(
+                        "UPDATE agent_sessions SET state='awaiting_approval',updated_at=? "
+                        "WHERE session_id=? AND state='reasoning'", (_now(), session_id))
+                    if not updated.rowcount:
+                        raise InterruptedError("Turn stopped before requesting approval")
+                    db.execute("INSERT INTO agent_pending_tools VALUES (?,?,?,?,?,?)",
+                               (session_id, turn_id, invocation, tool_id,
+                                json.dumps(decision["arguments"], separators=(",", ":")), _now()))
                 self._record(session_id, "tool.permission.required", {"turn_id": turn_id, "invocation_id": invocation, "tool": tool_id, "arguments": decision["arguments"]})
                 return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation, "arguments": decision["arguments"]}
             self._record(session_id, "tool.started", {"turn_id": turn_id, "invocation_id": invocation, "tool": tool_id, "arguments": decision["arguments"]})
@@ -3310,9 +3338,26 @@ class AgentRuntime:
             text,
         )
 
-    def approve_pending(self, session_id: str, approve: bool) -> dict:
+    def _claim_approval(self, pending):
+        """Serialize Stop, Deny and Approve across workers at the dispatch boundary."""
+        with sqlite3.connect(self.store.db_path) as db:
+            updated = db.execute(
+                "UPDATE agent_sessions SET state='reasoning',updated_at=? "
+                "WHERE session_id=? AND state='awaiting_approval' AND EXISTS ("
+                "SELECT 1 FROM agent_pending_tools WHERE session_id=? AND turn_id=? "
+                "AND invocation_id=? AND tool=? AND arguments=? AND created_at=?)",
+                (_now(), pending["session_id"], pending["session_id"], pending["turn_id"],
+                 pending["invocation_id"], pending["tool"],
+                 json.dumps(pending["arguments"], separators=(",", ":")), pending["created_at"]))
+            if not updated.rowcount:
+                raise ValueError("approval changed or already handled")
+            db.execute("DELETE FROM agent_pending_tools WHERE session_id=?", (pending["session_id"],))
+
+    def approve_pending(self, session_id: str, approve: bool, *, expected=None) -> dict:
         pending = self.store.pending_tool(session_id)
         if not pending: raise ValueError("no pending tool approval")
+        if expected is not None and expected != pending:
+            raise ValueError("approval changed since review")
         session = self.store.session(session_id)
         if not session or session["state"] != "awaiting_approval": raise ValueError("session is not awaiting approval")
         task = self.task_store.active_for_session(session_id)
@@ -3335,6 +3380,7 @@ class AgentRuntime:
                     "Its side-effect outcome must be verified from current application/file state; "
                     "it will not be replayed from the stale approval card."
                 )
+                self._claim_approval(pending)
                 if started_step["status"] == "running":
                     self.task_store.step_transition(
                         started_step["step_id"], "blocked",
@@ -3342,7 +3388,6 @@ class AgentRuntime:
                         error="Process restart interrupted this action after it started. " + reason,
                         invocation_id=pending["invocation_id"],
                     )
-                self.store.clear_pending_tool(session_id)
                 with sqlite3.connect(self.store.db_path) as db:
                     db.execute(
                         "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
@@ -3366,7 +3411,7 @@ class AgentRuntime:
                 task.task_id, pending["tool"]
             )
             if not plan_allowed:
-                self.store.clear_pending_tool(session_id)
+                self._claim_approval(pending)
                 result_data = {
                     "status": "blocked_by_plan",
                     "reason": plan_reason,
@@ -3407,7 +3452,7 @@ class AgentRuntime:
                 }
 
         if not approve:
-            self.store.clear_pending_tool(session_id)
+            self._claim_approval(pending)
             self.store.add_message(session_id, "tool", json.dumps({"invocation_id": pending["invocation_id"], "status": "denied", "error": "user denied approval"}))
             with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "tool.permission.denied", {"invocation_id": pending["invocation_id"]})
@@ -3447,6 +3492,7 @@ class AgentRuntime:
             TaskPolicy.validate(session.get("mode", "plan"), pending["tool"], action.permission)
             if not (action.requires_approval or action.permission not in APPLICATION_READ_PERMISSIONS):
                 raise PermissionError("the action no longer requires approval")
+            self._claim_approval(pending)
             self._record(session_id, "tool.permission.granted", {
                 "invocation_id": pending["invocation_id"], "tool": pending["tool"], "source": "operator",
             })
@@ -3454,9 +3500,6 @@ class AgentRuntime:
                 "invocation_id": pending["invocation_id"], "tool": pending["tool"],
                 "arguments": pending["arguments"],
             })
-            self.store.clear_pending_tool(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             try:
                 self._bind_filewatch_event_sink(connector, session_id)
                 context_factory = getattr(connector, "execution_context", None)
@@ -3495,15 +3538,13 @@ class AgentRuntime:
             TaskPolicy.validate(
                 session.get("mode", "plan"), operation, computer_spec["permission"]
             )
+            self._claim_approval(pending)
             self._record(session_id, "tool.permission.granted", {
                 "invocation_id": pending["invocation_id"], "tool": operation, "source": "operator",
             })
             self._record(session_id, "tool.started", {
                 "invocation_id": pending["invocation_id"], "tool": operation, "arguments": args,
             })
-            self.store.clear_pending_tool(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             if operation == "computer.launch":
                 try:
                     result_data = WindowsComputerUse(workspace).launch(args["executable"], approved=True)
@@ -3656,7 +3697,7 @@ class AgentRuntime:
                 "error": result_data.get("reason"),
             })()
         elif pending["tool"].startswith("computer."):
-            self.store.clear_pending_tool(session_id)
+            self._claim_approval(pending)
             with sqlite3.connect(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "tool.permission.denied", {
@@ -3674,6 +3715,7 @@ class AgentRuntime:
             TaskPolicy.validate(session.get("mode", "plan"), pending["tool"], spec["permission"])
             if spec["permission"] == "workspace.read":
                 raise PermissionError("workspace reads do not require approval")
+            self._claim_approval(pending)
             self._record(session_id, "tool.permission.granted", {
                 "invocation_id": pending["invocation_id"],
                 "tool": pending["tool"],
@@ -3684,9 +3726,6 @@ class AgentRuntime:
                 "tool": pending["tool"],
                 "arguments": pending["arguments"],
             })
-            self.store.clear_pending_tool(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             result = WorkspaceTools(
                 workspace, self._artifact_output_dir(workspace, session_id)
             ).run(operation, pending["arguments"], approved=True)
@@ -3737,7 +3776,6 @@ class AgentRuntime:
                 session_id, pending["tool"], pending["arguments"], result.status, result.data,
                 workspace=workspace, connector=connector, action_id=action_id if connector else None,
             )
-        self.store.clear_pending_tool(session_id)
         message_payload = {
             "invocation_id": pending["invocation_id"], "tool": pending["tool"],
             "arguments": pending["arguments"], "result": result.data,
@@ -3757,6 +3795,14 @@ class AgentRuntime:
             "tool.completed" if result.status == "completed" else "tool.failed",
             event_payload,
         )
+
+        if self.store.session(session_id)["state"] == "cancelled":
+            self._cancelled.discard(session_id)
+            if task:
+                self.task_store.transition(task.task_id, "cancelled")
+            self._finish_skill_usage(session_id, "cancelled")
+            self._tasks.pop(session_id, None)
+            return {"status": "cancelled", "last_tool_status": result.status}
 
         # A standalone launch request is complete when Windows confirms that
         # the requested application window appeared. Avoid an unnecessary
@@ -3939,4 +3985,5 @@ class AgentRuntime:
         finally:
             self._active_providers.pop(session_id, None)
             self._cancel_events.pop(session_id, None)
+            self._cancelled.discard(session_id)
             self._tasks.pop(session_id, None)
