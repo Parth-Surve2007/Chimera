@@ -3207,12 +3207,22 @@ class AgentRuntime:
         text = str(request or "").strip().casefold()
         if not re.match(r"^(?:please\s+)?(?:create|make|write|generate|draft)\b", text):
             return False
-        follow_up = re.compile(
-            r"\b(?:(?:and\s+)?then|after that|and)\s+"
-            r"(?:open|launch|run|send|email|upload|download|print|share|attach|"
-            r"install|execute|verify|inspect)\b"
+        # Multiple named outputs or format pairs need another decision even
+        # when the second request omits the verb ("a.docx and b.pdf").
+        outputs = re.findall(r"\b[\w-]+\.[a-z0-9]{1,10}\b", text)
+        formats = set(re.findall(r"\b(?:docx|word|pdf|csv|xlsx|excel|markdown)\b", text))
+        aliases = {"word": "docx", "excel": "xlsx"}
+        if len(outputs) > 1 or len({aliases.get(fmt, fmt) for fmt in formats}) > 1:
+            return False
+        if re.search(r"\b(?:both|multiple|two|three|separate|\d+)\s+(?:files|reports|documents|copies)\b", text):
+            return False
+        return not re.search(
+            r"(?:\b(?:then|after that|and|also|next|before)\b|[.!?;,\n])\s*"
+            r"(?:please\s+)?(?:open|launch|run|send|email|upload|download|print|share|attach|"
+            r"install|execute|verify|inspect|create|make|write|generate|draft|save|export|"
+            r"convert|copy|edit|read|check|test|compile|build|render|compare|summari[sz]e)\b",
+            text,
         )
-        return not bool(follow_up.search(text))
 
     def approve_pending(self, session_id: str, approve: bool) -> dict:
         pending = self.store.pending_tool(session_id)
@@ -3668,6 +3678,7 @@ class AgentRuntime:
         if (
             pending["tool"] == "computer.launch"
             and result.status == "completed"
+            and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_launch_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
             )
@@ -3699,6 +3710,7 @@ class AgentRuntime:
 
         if (
             pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf"}
+            and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_file_creation_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
             )
