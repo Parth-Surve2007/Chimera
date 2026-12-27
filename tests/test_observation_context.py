@@ -63,3 +63,56 @@ class ObservationTests(unittest.TestCase):
     def test_plain_response_still_compatible(self):
         self.assertEqual(json.loads(render({"tool": "demo", "result": {"ok": True}})[-1]["content"]),
                          {"ok": True})
+
+    def test_query_can_recover_omitted_control(self):
+        from chimera.agent_runtime import AgentRuntime
+        from chimera.providers.tool_schemas import argument_schema
+        from chimera.tools import OPERATIONS
+        event = desktop()
+        event["result"]["items"]["elements"][180].update(name="Stroke width")
+        self.assertNotIn("id180", render(event)[-1]["content"])
+        event["arguments"]["query"] = "stroke WIDTH"
+        AgentRuntime._validate_arguments(event["tool"], event["arguments"])
+        view = json.loads(render(event)[-1]["content"])["result"]["items"]
+        self.assertEqual(view["controls"][0]["reference_id"], "id180")
+        schema = argument_schema(OPERATIONS[event["tool"]]["arguments"])
+        self.assertEqual(schema["required"], ["session_id"])
+        with self.assertRaises(ValueError):
+            AgentRuntime._validate_arguments(event["tool"], {"session_id": "app", "query": "x" * 97})
+
+    def test_generation_pruning_and_verifier_detects_state_change(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+        from chimera.action_verification import ActionVerifier
+        from chimera.computer_runtime import ApplicationIdentity, ComputerSessionManager
+        with tempfile.TemporaryDirectory() as folder:
+            manager = ComputerSessionManager(Path(folder))
+            manager._identity_is_current = lambda identity: True
+            manager.backend.list_applications = lambda: [
+                dict(pid=7, executable="demo.exe", windows=[dict(pid=7, hwnd=42)])]
+            manager.backend.window_process_id = lambda hwnd: 7
+            manager.uia = Mock()
+            item = dict(parent=42, runtime_id="id", process_id=7, toggle_state=0)
+            manager.uia.elements.return_value = [item]
+            for key in ("demo", "peer"):
+                manager.sessions[key] = ApplicationIdentity(7, "demo.exe", 1.0, "owner", key)
+                manager.observe(key)
+            peer = manager.observations["peer"][1].elements[0]["reference_id"]
+            for _ in range(8):
+                observation = manager.observe("demo")
+            self.assertIn(peer, manager.references)
+            self.assertEqual(len(manager.references), 2)
+            result = dict(session_id="demo", observation_id=observation.observation_id,
+                          generation=observation.generation, backend="uia",
+                          elements=observation.elements, selected_window=observation.windows[0])
+
+            def verify():
+                return ActionVerifier().verify(
+                    "computer.inspect_elements", {"session_id": "demo", "query": "toggle"},
+                    {"status": "completed", "data": {"items": result}},
+                    connector=manager, action_id="inspect_elements", session_id="owner")
+
+            self.assertEqual(verify().status, "verified")
+            manager.uia.elements.return_value = [dict(item, toggle_state=1)]
+            self.assertEqual(verify().status, "failed")
