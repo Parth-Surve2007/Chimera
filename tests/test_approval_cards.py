@@ -49,3 +49,11 @@ class ApprovalCardTests(unittest.IsolatedAsyncioTestCase):
         await window._approve_agent_tool(False)
         self.assertIsNone(window.pending_agent_approval)
         self.assertFalse((self.root / "report.docx").exists())
+
+    async def test_stop_clears_card_without_writing(self):
+        window = self.window
+        self.assertTrue(window._can_cancel_approval())
+        await window._cancel_conversation()
+        self.assertFalse(window._can_cancel_approval())
+        self.assertIsNone(window.agent_store.pending_tool(window.agent_session_id))
+        self.assertFalse((self.root / "report.docx").exists())
