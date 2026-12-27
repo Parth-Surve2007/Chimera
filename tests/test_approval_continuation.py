@@ -77,3 +77,58 @@ class ApprovalContinuation(unittest.TestCase):
         self.assertTrue((self.root / "a.txt").exists())
         self.assertIsNone(self.store.pending_tool(self.sid))
         self.assertEqual(self.runtime.task_store.latest_for_session(self.sid).status, "paused")
+
+    def test_stop_releases_waiting_task_across_restart(self):
+        self.runtime.provider = Model(write("a.txt"))
+        self.runtime.send(self.sid, self.prompt)
+        self.assertTrue(self.runtime.cancel(self.sid))
+        self.assertFalse(self.runtime.cancel(self.sid))
+        self.assertIsNone(self.store.pending_tool(self.sid))
+        self.assertEqual(self.runtime.task_store.latest_for_session(self.sid).status, "cancelled")
+        restarted = AgentRuntime(self.store, Model(write("b.txt")))
+        with self.assertRaises(ValueError):
+            restarted.approve_pending(self.sid, True)
+        self.assertEqual(restarted.send(self.sid, "Create b.txt")["status"], "awaiting_approval")
+        self.assertFalse((self.root / "a.txt").exists())
+
+    def test_stop_during_validation_beats_dispatch(self):
+        self.runtime.provider = Model(write("a.txt"), DONE)
+        self.runtime.send(self.sid, self.prompt)
+        claim = self.runtime._claim_approval
+
+        def cancel_first(pending):
+            self.assertTrue(self.runtime.cancel(self.sid))
+            claim(pending)
+
+        with patch.object(self.runtime, "_claim_approval", side_effect=cancel_first):
+            with self.assertRaisesRegex(ValueError, "already handled"):
+                self.runtime.approve_pending(self.sid, True)
+        self.assertFalse((self.root / "a.txt").exists())
+        self.assertIsNone(self.store.pending_tool(self.sid))
+
+    def test_claim_is_exclusive_across_workers(self):
+        self.runtime.provider = Model(write("a.txt"))
+        self.runtime.send(self.sid, self.prompt)
+        pending = self.store.pending_tool(self.sid)
+        worker = AgentRuntime(self.store, Model(DONE))
+        self.runtime._claim_approval(pending)
+        with self.assertRaisesRegex(ValueError, "already handled"):
+            worker._claim_approval(pending)
+
+    def test_replaced_arguments_invalidate_prior_review(self):
+        self.runtime.provider = Model(write("a.txt"))
+        self.runtime.send(self.sid, self.prompt)
+        old = self.store.pending_tool(self.sid)
+        self.store.set_pending_tool(self.sid, old["turn_id"], old["invocation_id"],
+                                    old["tool"], write("b.txt")["arguments"])
+        for granted in (True, False):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.runtime.approve_pending(self.sid, granted, expected=old)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.runtime._claim_approval(old)
+        self.assertIsNotNone(self.store.pending_tool(self.sid))
+        self.assertFalse((self.root / "b.txt").exists())
+
+    def test_idle_stop_cannot_cancel_next_turn(self):
+        self.assertFalse(self.runtime.cancel(self.sid))
+        self.assertEqual(self.runtime.send(self.sid, "Hello")["status"], "completed")
