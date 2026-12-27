@@ -230,6 +230,14 @@ class ActionVerifier:
                 target = self._operation_target(root, arguments, data)
                 return self._verify_file_operation(operation, arguments, data, target)
 
+            if operation == "create_workbook":
+                from .workbooks import read_back
+                target = self._operation_target(root, arguments, data)
+                if not data.get("sha256"):
+                    return self._unknown(verifier_id, "Missing workbook creation fingerprint")
+                evidence = read_back(target, arguments.get("recipe_json"), data)
+                return VerificationResult("verified", verifier_id, evidence)
+
             if operation in {"create_document", "create_pdf"}:
                 target = self._operation_target(root, arguments, data)
                 if operation == "create_document":
@@ -259,7 +267,7 @@ class ActionVerifier:
             )
         except FileNotFoundError:
             return self._failed(verifier_id, "The expected output or observation target does not exist.")
-        except (OSError, UnicodeError, ValueError, TypeError) as exc:
+        except (OSError, UnicodeError, ValueError, TypeError, zipfile.BadZipFile) as exc:
             return self._failed(verifier_id, f"Independent workspace inspection failed: {str(exc)[:500]}")
 
     def _verify_file_operation(
