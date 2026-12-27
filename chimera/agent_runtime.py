@@ -1050,6 +1050,7 @@ class AgentRuntime:
             "create_artifact": {"name": str, "content": str},
             "create_file": {"path": str, "content": str},
             "edit_file": {"path": str, "expected_sha256": str, "old_text": str, "new_text": str},
+            "create_workbook": {"path": str, "recipe_json": str},
             "create_document": {"path": str, "title": str, "content": str},
             "create_pdf": {"path": str, "title": str, "content": str},
             "computer.list_applications": {},
@@ -2834,7 +2835,7 @@ class AgentRuntime:
                     continue
                 decision["arguments"]["executable"] = launch_preflight["application"]
 
-            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf"}:
+            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook"}:
                 operation_name = tool_id.removeprefix("workspace.")
                 preflight = tools.run(operation_name, decision["arguments"], approved=False)
                 if preflight.status != "awaiting_approval":
@@ -3736,7 +3737,7 @@ class AgentRuntime:
             return {"status": "completed", "message": assistant, "tools": [pending["tool"]]}
 
         if (
-            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf"}
+            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook"}
             and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_file_creation_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
@@ -3786,6 +3787,7 @@ class AgentRuntime:
                 return {"status": "failed", "error": error, "tool": pending["tool"]}
 
             file_kind = {
+                "workspace.create_workbook": "Excel workbook",
                 "workspace.create_document": "Word document",
                 "workspace.create_pdf": "PDF document",
             }.get(pending["tool"], "text file")
