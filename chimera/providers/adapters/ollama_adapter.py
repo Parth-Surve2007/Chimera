@@ -25,6 +25,7 @@ from ..schemas import (
 from ..usage import UniversalUsageAccountant
 from ..tool_schemas import openai_tool
 from ..ollama_manager import OllamaModelManager
+from ..observation_context import model_observation
 
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -205,10 +206,13 @@ class OllamaAdapter(ModelProvider):
             else None
         )
 
+        objective = messages[last_user_index].content if last_user_index >= 0 else ""
         formatted = []
         for index, message in enumerate(messages):
             if message.role == "tool" and message.tool_result:
-                result = message.tool_result.result
+                result = model_observation(
+                    message, objective=objective, current=index == latest_tool_index,
+                )
                 content = (
                     json.dumps(result, ensure_ascii=False, separators=(",", ":"))
                     if isinstance(result, (dict, list))
@@ -219,9 +223,12 @@ class OllamaAdapter(ModelProvider):
                     "tool_name": message.tool_result.name,
                     "content": content,
                 })
+                verification = result.get("verification") if isinstance(result, dict) else None
+                rejected = isinstance(verification, dict) and verification.get("status") == "failed"
                 screenshot = (
                     OllamaAdapter._screenshot_image(message.tool_result)
-                    if index == latest_screenshot_index else None
+                    if index == latest_screenshot_index and not rejected
+                    and message.tool_result.status == "completed" else None
                 )
                 if screenshot:
                     # Preserve assistant -> tool history, then attach the fresh visual observation.
