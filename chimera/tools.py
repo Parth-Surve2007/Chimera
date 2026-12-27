@@ -32,6 +32,17 @@ OPERATIONS = {
     "create_artifact": {"description": "Create a new Markdown or text artifact in the execution output directory", "arguments": {"name": "string", "content": "string"}, "permission": "execution.write"},
     "create_file": {"description": "Create a new plain-text or source file inside the attached workspace without overwriting existing files. Supports .txt and common text/source extensions. The path must be workspace-relative.", "arguments": {"path": "string", "content": "string"}, "permission": "execution.write"},
     "edit_file": {"description": "Safely patch one exact, unique text in an existing workspace source/text file. Supply the current SHA-256 from inspect_file, the exact old_text, and new_text. Refuses stale hashes, ambiguous matches, links, and paths outside the workspace. Writes atomically and requires explicit Build Mode approval.", "arguments": {"path": "string", "expected_sha256": "string", "old_text": "string", "new_text": "string"}, "permission": "execution.write"},
+    "create_workbook": {
+        "description": (
+            "Create a new Excel .xlsx under the workspace with a JSON string recipe. "
+            'Example {"sheets":[{"name":"Parts","headers":["Part","Qty","Price"],'
+            '"rows":[["Servo",2,100]],"product":["Qty","Price","Amount"],"totals":["Amount"]}]}. '
+            "Provide 1-8 sheets, each with 1-24 headers and 1-500 rows. Product and totals are "
+            "optional. All supplied strings are literal text. Requires Build Mode approval."
+        ),
+        "arguments": {"path": "string", "recipe_json": "string"},
+        "permission": "execution.write",
+    },
     "create_document": {"description": "Create a real Microsoft Word .docx document in the attached workspace. Provide a workspace-relative .docx path, document title, and content. Does not require Microsoft Word to be installed.", "arguments": {"path": "string", "title": "string", "content": "string"}, "permission": "execution.write"},
     "create_pdf": {"description": "Create a genuine, parseable PDF in the attached workspace from supplied text. Requires explicit Build Mode approval; verifies extracted text, page count, file size and SHA-256 before returning.", "arguments": {"path": "string", "title": "string", "content": "string"}, "permission": "execution.write"},
     "computer.list_applications": {"description": "List currently visible Windows applications and observed window identities", "arguments": {}, "permission": "computer.observe"},
@@ -415,6 +426,38 @@ class WorkspaceTools:
                     "path": target.relative_to(self.workspace).as_posix(),
                     "bytes": len(content.encode("utf-8")),
                     "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+                })
+            if operation_id == "create_workbook":
+                from .workbooks import validate_workbook, workbook_bytes, inspect_workbook
+                raw_path = arguments.get("path")
+                if not isinstance(raw_path, str) or ntpath.splitdrive(raw_path)[0]:
+                    raise ValueError("Expected a workspace-relative .xlsx path")
+                relative = raw_path.replace("\\", "/")
+                if any(part in {"", ".", ".."} or ":" in part for part in relative.split("/")):
+                    raise ValueError("Workbook path must be workspace-relative without traversal")
+                segments = relative.split("/")
+                target = self.workspace
+                if target == Path(target.anchor) and segments[0].casefold() == "desktop":
+                    target = self._known_desktop_directory().resolve(strict=True)
+                    segments = segments[1:]
+                for part in segments:
+                    target /= part
+                    if target.is_symlink() or (target.exists() and
+                            getattr(target.lstat(), "st_file_attributes", 0) & 0x400):
+                        raise ValueError("Workbook output refuses links and junctions")
+                if target != self._path(relative) or target.suffix.casefold() != ".xlsx" or target.exists():
+                    raise ValueError("Choose a new .xlsx filename")
+                sheets = validate_workbook(arguments.get("recipe_json"))
+                if not approved:
+                    return OperationResult(operation_id, "awaiting_approval", {},
+                                           "explicit Build Mode workbook approval is required")
+                data = workbook_bytes(sheets)
+                evidence = inspect_workbook(data, sheets)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as stream:
+                    stream.write(data)
+                return OperationResult(operation_id, "completed", {
+                    "path": target.relative_to(self.workspace).as_posix(), **evidence,
                 })
             if operation_id == "create_document":
                 relative = arguments.get("path")
