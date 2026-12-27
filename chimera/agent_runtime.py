@@ -371,7 +371,6 @@ class AgentRuntime:
         self.goal_embedding_reranker = OllamaGoalEmbeddingReranker()
         self.skill_store = SkillStore(store.db_path.parent / "skills.json")
         self.learning_engine = ExperienceLearningEngine(self.skill_store)
-        self._skills_used: dict[str, set[str]] = {}
         self._tasks = {}
         self._listeners = {}
         self._listener_lock = threading.Lock()
@@ -1892,17 +1891,40 @@ class AgentRuntime:
         }
 
     def _finish_skill_usage(self, session_id: str, outcome: str) -> None:
-        """Close usage records for skills read during this task."""
-        skill_ids = self._skills_used.pop(session_id, set())
-        for skill_id in skill_ids:
-            try:
-                self.skill_store.record_use(skill_id, outcome)
-            except Exception as exc:
-                self._record(session_id, "learning.skill_usage_failed", {
-                    "skill_id": skill_id,
-                    "outcome": outcome,
-                    "error": str(exc)[:300],
+        """Count actual skill plans, including ones resumed after a restart."""
+        task_id = self._tasks.get(session_id)
+        if not task_id or outcome == "partial":
+            return
+        try:
+            with sqlite3.connect(self.store.db_path) as db:
+                row = db.execute(
+                    "SELECT payload FROM agent_task_events WHERE task_id=? AND "
+                    "event_type='learning.plan.created' ORDER BY rowid DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+            if not row:
+                return
+            origin = json.loads(row[0])
+            state = self.task_store.read_plan(task_id)
+            plan = state.get("plan")
+            if not plan or plan["plan_id"] != origin["plan_id"]:
+                return
+            if outcome == "completed" and (
+                not self.task_store.can_complete(task_id)
+                or len(plan["steps"]) != origin["step_count"]
+                or any(step["status"] != "completed" for step in plan["steps"])
+            ):
+                outcome = "partial"
+            if self.skill_store.record_use(
+                origin["skill_id"], outcome, task_id=task_id, expected_hash=origin["content_hash"],
+            ):
+                self._record(session_id, "learning.plan.outcome", {
+                    "skill_id": origin["skill_id"], "task_id": task_id, "outcome": outcome,
                 })
+        except Exception as exc:
+            self._record(session_id, "learning.skill_usage_failed", {
+                "task_id": task_id, "outcome": outcome, "error": type(exc).__name__,
+            })
 
     def _propose_skill_from_completed_task(self, session_id: str, task_id: str | None):
         """Turn a settled task trace into a pending proposal, never an auto-approved skill."""
@@ -2079,7 +2101,6 @@ class AgentRuntime:
             active_task = None
 
         selected_task = resume_task or active_task
-        self._skills_used.setdefault(session_id, set())
         message = self.store.add_message(session_id, "user", content)
         cancel_event = threading.Event()
         self._cancel_events[session_id] = cancel_event
@@ -3121,7 +3142,6 @@ class AgentRuntime:
                     except (KeyError, ValueError, PermissionError) as exc:
                         result = OperationResult(tool_id, "failed", {"status": "skill_plan_blocked"}, str(exc)[:420])
                     else:
-                        self._skills_used.setdefault(session_id, set()).add(skill_id)
                         self._record(session_id, "learning.plan.created", {
                             "task_id": task_id, "skill_id": skill_id, "plan_id": data["plan"]["plan_id"],
                             "content_hash": item["validated_content_hash"], "step_count": len(steps),
@@ -3158,7 +3178,6 @@ class AgentRuntime:
                             data["reusable_steps"] = data["reusable_steps"][:8]
                             data["description"] = data["description"][:400]
                             data["truncated"] = True
-                        self._skills_used.setdefault(session_id, set()).add(skill_id)
                         result = type("ProgressResult", (), {"data": data, "status": "completed", "error": None})()
                 else:
                     task_id = self._tasks.get(session_id)
