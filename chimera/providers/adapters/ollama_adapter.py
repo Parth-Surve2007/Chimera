@@ -25,7 +25,7 @@ from ..schemas import (
 from ..usage import UniversalUsageAccountant
 from ..tool_schemas import openai_tool
 from ..ollama_manager import OllamaModelManager
-from ..observation_context import model_observation
+from ..observation_context import compact_history, model_observation
 
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -299,6 +299,8 @@ class OllamaAdapter(ModelProvider):
             or getattr(self.config, "context_limit", None)
             or 4096
         )
+        context_limit = max(2048, min(int(context_limit), 262144))
+        formatted_messages = compact_history(formatted_messages, tools, context_limit)
         payload: dict[str, Any] = {
             "model": request.model or self.model_id,
             "messages": formatted_messages,
@@ -306,7 +308,7 @@ class OllamaAdapter(ModelProvider):
             "think": True,
             "keep_alive": "10m",
             "options": {
-                "num_ctx": max(2048, min(int(context_limit), 262144)),
+                "num_ctx": context_limit,
                 "temperature": 1.0,
                 "top_p": 0.95,
                 "top_k": 64,
