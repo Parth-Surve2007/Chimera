@@ -3810,17 +3810,69 @@ class AgentRuntime:
                 },
             }
 
-        self.store.add_message(session_id, "system", "The approved tool operation completed. Decide the next step using its actual result.")
-        session = self.store.session(session_id)
+        self.store.add_message(
+            session_id, "system",
+            "The approved attempt has returned. Check its actual status and verification "
+            "before deciding the next step. Do not repeat uncertain side effects.",
+        )
+        cancel_event = threading.Event()
+        self._cancel_events[session_id] = cancel_event
         try:
-            result = self._agent_loop(session_id, session, self.store.messages(session_id)[-1], max_turns=8, max_tools=11)
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute(
+                    "UPDATE agent_sessions SET state='reasoning',updated_at=? "
+                    "WHERE session_id=? AND state='awaiting_approval'",
+                    (_now(), session_id),
+                )
+            session = self.store.session(session_id)
+            if session["state"] == "cancelled":
+                raise InterruptedError("Continuation cancelled")
+            # send() releases its provider while waiting for approval. Resolve
+            # the session again, including its local-only and enabled checks.
+            self._active_providers[session_id] = self._provider_for(session_id)
+            if task:
+                self.task_store.transition(task.task_id, "running")
+            result = self._agent_loop(
+                session_id, session, self.store.messages(session_id)[-1],
+                max_turns=8, max_tools=11, cancel_event=cancel_event,
+            )
             if task:
                 current = self.store.session(session_id)
-                mapped = {"idle": "completed", "cancelled": "cancelled", "awaiting_approval": "waiting_approval", "failed": "failed"}.get(current.get("state"), "failed")
-                if mapped == "completed":
-                    self.task_store.reconcile_completion(task.task_id, mapped)
-                else:
-                    self.task_store.transition(task.task_id, mapped)
+                mapped = {"idle": "completed", "cancelled": "cancelled",
+                          "awaiting_approval": "waiting_approval", "failed": "failed"}
+                self.task_store.reconcile_completion(task.task_id, mapped.get(current["state"], "failed"))
             return result
+        except InterruptedError:
+            self._cancelled.discard(session_id)
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute("UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
+                           (_now(), session_id))
+            if task:
+                self.task_store.transition(task.task_id, "cancelled")
+            self._finish_skill_usage(session_id, "cancelled")
+            return {"status": "cancelled"}
+        except Exception as exc:
+            # The preceding approval was consumed. Never restore its card or
+            # retry the action if inference is interrupted after execution.
+            if not task or self.store.pending_tool(session_id):
+                raise
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                           (_now(), session_id))
+            self.task_store.transition(task.task_id, "paused")
+            self._record(session_id, "turn.paused", {
+                "task_id": task.task_id, "reason": type(exc).__name__,
+                "after_invocation_id": pending["invocation_id"],
+            })
+            self._finish_skill_usage(session_id, "partial")
+            message = self.store.add_message(
+                session_id, "assistant",
+                f"Continuation paused ({type(exc).__name__}). The previous approval was "
+                f"consumed. Check the recorded result, then use 'resume task {task.task_id}'.",
+            )
+            return {"status": "paused", "message": message, "task_id": task.task_id,
+                    "error": type(exc).__name__}
         finally:
+            self._active_providers.pop(session_id, None)
+            self._cancel_events.pop(session_id, None)
             self._tasks.pop(session_id, None)
