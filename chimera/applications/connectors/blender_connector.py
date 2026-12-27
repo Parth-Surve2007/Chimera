@@ -6,6 +6,7 @@ in background mode with a fixed script and a JSON configuration file.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -50,25 +51,60 @@ for item in config["recipe"]["objects"]:
     obj.scale = item["scale"]
     material = bpy.data.materials.new(name=(item["name"] + "_Material")[:63])
     material.diffuse_color = (*item["color"], 1.0)
+    material.use_nodes = True
+    shader = material.node_tree.nodes.get("Principled BSDF")
+    shader.inputs["Base Color"].default_value = (*item["color"], 1.0)
+    shader.inputs["Metallic"].default_value = item["metallic"]
+    shader.inputs["Roughness"].default_value = item["roughness"]
     obj.data.materials.append(material)
+    if item["bevel"]:
+        modifier = obj.modifiers.new(name="Edge rounding", type="BEVEL")
+        modifier.width = item["bevel"]
+        modifier.segments = 4
+    if item["type"] in {"sphere", "torus"}:
+        for polygon in obj.data.polygons:
+            polygon.use_smooth = True
 
 scene = bpy.context.scene
 camera_data = bpy.data.cameras.new("Chimera_Camera")
 camera = bpy.data.objects.new("Chimera_Camera", camera_data)
 scene.collection.objects.link(camera)
-camera.location = (8.0, -10.0, 7.0)
-direction = Vector((0.0, 0.0, 0.0)) - camera.location
-camera.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
-camera.data.lens = 50
+# Fit the transformed mesh bounds to the actual output aspect ratio.
+bpy.context.view_layer.update()
+points = [obj.matrix_world @ Vector(corner) for obj in scene.objects
+          if obj.type == "MESH" for corner in obj.bound_box]
+center = Vector([(min(p[k] for p in points) + max(p[k] for p in points)) / 2 for k in range(3)])
+direction = Vector((8, -10, 7)).normalized()
+rotation = (-direction).to_track_quat("-Z", "Y")
+local = [rotation.inverted() @ (point - center) for point in points]
+aspect = config["resolution"][0] / config["resolution"][1]
+half_width = max(abs(point.x) for point in local)
+half_height = max(abs(point.y) for point in local)
+span = max(0.1, 2.3 * max(half_width, half_height * aspect))
+radius = max(0.1, max((p - center).length for p in points))
+camera.location = center + direction * (3 * radius)
+camera.rotation_euler = rotation.to_euler()
+camera.data.type = "ORTHO"
+camera.data.sensor_fit = "HORIZONTAL"
+camera.data.ortho_scale = span
+camera.data.clip_start = radius * 0.01
+camera.data.clip_end = radius * 6
 scene.camera = camera
 
-light_data = bpy.data.lights.new(name="Chimera_Key_Light", type="AREA")
-light = bpy.data.objects.new(name="Chimera_Key_Light", object_data=light_data)
-scene.collection.objects.link(light)
-light.location = (4.0, -4.0, 7.0)
-light.data.energy = 1800
-light.data.shape = "DISK"
-light.data.size = 6.0
+for label, offset, strength, tint in [
+    ("Key", (1, -1.4, 2), 95, (1.0, 0.92, 0.82)),
+    ("Fill", (-1.8, -1, 0.8), 42, (0.64, 0.80, 1.0)),
+    ("Rim", (0.5, 1.6, 1.5), 125, (0.8, 0.9, 1.0)),
+]:
+    light_data = bpy.data.lights.new(name="Chimera_" + label, type="AREA")
+    light = bpy.data.objects.new(light_data.name, light_data)
+    scene.collection.objects.link(light)
+    light.location = center + Vector(offset) * radius
+    light.rotation_euler = (center - light.location).to_track_quat("-Z", "Y").to_euler()
+    light.data.energy = strength * radius ** 2
+    light.data.shape = "DISK"
+    light.data.size = radius * 1.6
+    light.data.color = tint
 
 if scene.world is None:
     scene.world = bpy.data.worlds.new("Chimera_World")
@@ -84,16 +120,18 @@ scene.render.resolution_percentage = 100
 scene.render.image_settings.file_format = "PNG"
 scene.render.filepath = config["render_path"]
 
-# Prefer Eevee for a fast, reproducible preview. Fall back across Blender versions.
-try:
-    scene.render.engine = "BLENDER_EEVEE_NEXT"
-except Exception:
-    try:
-        scene.render.engine = "BLENDER_EEVEE"
-    except Exception:
-        pass
+# CPU Cycles works in a headless process without a display server.
+scene.render.engine = "CYCLES"
+scene.cycles.device = "CPU"
+scene.cycles.samples = config["recipe"]["samples"]
+scene.cycles.max_bounces = 4
+scene.cycles.use_denoising = False
+scene.render.film_transparent = False
+scene.render.use_file_extension = False
 
-bpy.ops.wm.save_as_mainfile(filepath=config["blend_path"])
+scene.render.filepath = config["final_render_path"]
+bpy.ops.wm.save_as_mainfile(filepath=config["blend_path"], relative_remap=False)
+scene.render.filepath = config["render_path"]
 bpy.ops.render.render(write_still=True)
 print("CHIMERA_BLENDER_RESULT=" + json.dumps({
     "blend_path": config["blend_path"],
@@ -115,7 +153,7 @@ class BlenderConnector(BaseApplicationConnector):
             application_id="blender",
             display_name="Blender 3D",
             vendor="Blender Foundation",
-            connector_version="1.0.0",
+            connector_version="1.1.0",
             supported_surfaces=[IntegrationSurface.CLI, IntegrationSurface.SCRIPTING_EXTENSION],
             actions=[
                 ApplicationAction(
@@ -146,7 +184,9 @@ class BlenderConnector(BaseApplicationConnector):
                     description=(
                         "Create a Blender .blend project and PNG preview from a bounded JSON recipe. "
                         "Supports cube, sphere, cylinder, cone, torus and plane objects with transforms "
-                        "and simple RGB materials. Requires explicit approval before writing files."
+                        "and color RGB, metallic/roughness 0-1, bevel 0-0.25. Optional resolution "
+                        "[width,height] 128-2048 and samples 1-32. Uses CPU Cycles and auto framing. "
+                        "Requires explicit approval before writing files."
                     ),
                     risk_level=ActionRiskLevel.LEVEL_3_PROTECTED,
                     permission="blender.project.write",
@@ -227,8 +267,8 @@ class BlenderConnector(BaseApplicationConnector):
             recipe = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(f"recipe_json is invalid JSON: {exc.msg}") from None
-        if not isinstance(recipe, dict) or set(recipe) - {"title", "objects"}:
-            raise ValueError("recipe must be an object containing only title and objects")
+        if not isinstance(recipe, dict) or set(recipe) - {"title", "objects", "resolution", "samples"}:
+            raise ValueError("recipe must contain only title, objects, resolution and samples")
         title = recipe.get("title", "Chimera Scene")
         if not isinstance(title, str) or not title.strip() or len(title) > 80:
             raise ValueError("recipe title must contain 1 to 80 characters")
@@ -236,12 +276,19 @@ class BlenderConnector(BaseApplicationConnector):
         if not isinstance(objects, list) or not 1 <= len(objects) <= cls.MAX_OBJECTS:
             raise ValueError(f"recipe must contain between 1 and {cls.MAX_OBJECTS} objects")
 
+        resolution = recipe.get("resolution", [1024, 1024])
+        if (not isinstance(resolution, list) or len(resolution) != 2
+                or any(type(n) is not int or not 128 <= n <= 2048 for n in resolution)):
+            raise ValueError("resolution must be two integers from 128 to 2048")
+        samples = recipe.get("samples", 8)
+        if type(samples) is not int or not 1 <= samples <= 32:
+            raise ValueError("samples must be an integer from 1 to 32")
         normalized = []
         names: set[str] = set()
         for index, item in enumerate(objects):
             if not isinstance(item, dict):
                 raise ValueError(f"objects[{index}] must be an object")
-            allowed = {"name", "type", "location", "rotation", "scale", "color"}
+            allowed = {"name", "type", "location", "rotation", "scale", "color", "metallic", "roughness", "bevel"}
             if set(item) - allowed:
                 raise ValueError(f"objects[{index}] contains unsupported properties")
             name = item.get("name", f"Object_{index + 1}")
@@ -250,10 +297,12 @@ class BlenderConnector(BaseApplicationConnector):
                 raise ValueError(f"objects[{index}].name must contain 1 to 48 characters")
             if any(not (ch.isalnum() or ch in " _-") for ch in name):
                 raise ValueError(f"objects[{index}].name may contain only letters, numbers, spaces, _ and -")
+            if len(name.encode("utf-8")) > 63:
+                raise ValueError("Blender object names must fit within 63 UTF-8 bytes")
             if name in names:
                 raise ValueError(f"duplicate object name: {name}")
             names.add(name)
-            if kind not in cls.PRIMITIVES:
+            if not isinstance(kind, str) or kind not in cls.PRIMITIVES:
                 raise ValueError(f"objects[{index}].type must be one of {sorted(cls.PRIMITIVES)}")
 
             def vector(field: str, default: tuple[float, float, float], low: float, high: float) -> list[float]:
@@ -264,7 +313,7 @@ class BlenderConnector(BaseApplicationConnector):
                 for component in value:
                     if isinstance(component, bool) or not isinstance(component, (int, float)):
                         raise ValueError(f"objects[{index}].{field} must contain finite numbers")
-                    number = float(component)
+                    number = float(component) if low <= component <= high else math.inf
                     if not math.isfinite(number) or number < low or number > high:
                         raise ValueError(f"objects[{index}].{field} values must be between {low} and {high}")
                     result.append(number)
@@ -274,11 +323,19 @@ class BlenderConnector(BaseApplicationConnector):
             rotation = vector("rotation", (0.0, 0.0, 0.0), -6.2832, 6.2832)
             scale = vector("scale", (1.0, 1.0, 1.0), 0.01, 20.0)
             color = vector("color", (0.75, 0.35, 0.15), 0.0, 1.0)
+            surface = {}
+            for field, default, upper in (("metallic", 0.0, 1.0), ("roughness", 0.45, 1.0),
+                                          ("bevel", 0.0, 0.25)):
+                value = item.get(field, default)
+                if type(value) not in (int, float) or not 0 <= value <= upper:
+                    raise ValueError(f"objects[{index}].{field} must be between 0 and {upper}")
+                surface[field] = float(value)
             normalized.append({
+                **surface,
                 "name": name, "type": kind, "location": location,
                 "rotation": rotation, "scale": scale, "color": color,
             })
-        return {"title": title, "objects": normalized}
+        return {"title": title, "objects": normalized, "resolution": resolution, "samples": samples}
 
     def execute_action(self, action_id: str, arguments: dict[str, Any], approved: bool = False) -> dict[str, Any]:
         if action_id == "inspect_installation":
@@ -344,59 +401,89 @@ class BlenderConnector(BaseApplicationConnector):
             if blend_path == render_path:
                 raise ValueError("project and render paths must be different")
 
-            config = {
-                "blend_path": str(blend_path),
-                "render_path": str(render_path),
-                "recipe": recipe,
-                "resolution": [1024, 1024],
-            }
-            config_name = None
-            script_name = None
-            try:
-                with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as handle:
-                    json.dump(config, handle, ensure_ascii=False)
-                    config_name = handle.name
-                with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".py", delete=False) as handle:
-                    handle.write(_BLENDER_SCRIPT)
-                    script_name = handle.name
+            from .blender_evidence import inspect_png, inspect_project
+
+            with tempfile.TemporaryDirectory(prefix="chimera-scene-") as folder:
+                staging = Path(folder)
+                project = staging / "scene.blend"
+                preview = staging / "preview.png"
+                config = {
+                    "blend_path": str(project), "render_path": str(preview),
+                    "final_render_path": str(render_path),
+                    "recipe": recipe, "resolution": recipe["resolution"],
+                }
+                config_path = staging / "config.json"
+                script = staging / "build.py"
+                config_path.write_text(json.dumps(config), encoding="utf-8")
+                script.write_text(_BLENDER_SCRIPT, encoding="utf-8")
                 completed = subprocess.run(
-                    [executable, "--background", "--factory-startup", "--python", script_name, "--", "--config", config_name],
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    shell=False,
-                    check=False,
+                    [executable, "--background", "--factory-startup", "--disable-autoexec",
+                     "--python-exit-code", "1", "--python", str(script), "--", "--config", str(config_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=180, shell=False, check=False,
                 )
-                if completed.returncode != 0:
-                    return {
-                        "status": "failed",
-                        "error": f"Blender exited with code {completed.returncode}",
-                        "stderr": (completed.stderr or "")[-3000:],
-                        "stdout": (completed.stdout or "")[-1500:],
-                    }
-            except subprocess.TimeoutExpired:
-                return {"status": "failed", "error": "Blender scene creation exceeded the 180-second limit"}
-            finally:
-                for temporary in (config_name, script_name):
-                    if temporary:
+                if completed.returncode:
+                    return {"status": "failed", "error": f"Blender exited with code {completed.returncode}",
+                            "stderr": (completed.stderr or "")[-3000:], "stdout": (completed.stdout or "")[-1500:]}
+                evidence = inspect_project(executable, project, recipe)
+                evidence["preview_sha256"] = inspect_png(preview, recipe["resolution"])
+                evidence["recipe_sha256"] = self._recipe_digest(recipe)
+                # Exclusive creation also handles conflicts arising during render.
+                published = []
+                try:
+                    for source, destination in ((project, blend_path), (preview, render_path)):
+                        with source.open("rb") as incoming, destination.open("xb") as outgoing:
+                            published.append((destination, os.fstat(outgoing.fileno())))
+                            shutil.copyfileobj(incoming, outgoing)
+                except OSError:
+                    for path, original in published:
                         try:
-                            Path(temporary).unlink(missing_ok=True)
+                            if os.path.samestat(original, path.lstat()):
+                                path.unlink()
                         except OSError:
                             pass
-
-            if not blend_path.is_file() or blend_path.stat().st_size <= 0:
-                return {"status": "failed", "error": "Blender exited without producing a non-empty .blend project"}
-            if not render_path.is_file() or render_path.stat().st_size <= 0:
-                return {"status": "failed", "error": "Blender exited without producing a non-empty PNG preview"}
+                    raise
             return {
-                "status": "completed",
-                "verified": True,
-                "project_path": str(blend_path),
-                "render_path": str(render_path),
+                "status": "completed", "verified": True, "evidence": evidence,
+                "project_path": str(blend_path), "render_path": str(render_path),
                 "objects_created": len(recipe["objects"]),
-                "render_resolution": [1024, 1024],
+                "render_resolution": recipe["resolution"],
                 "execution": "local_blender_background",
-                "stdout": (completed.stdout or "")[-1500:],
             }
-        except (ValueError, OSError, FileExistsError) as exc:
+        except subprocess.TimeoutExpired:
+            return {"status": "failed", "error": "Blender build or independent inspection timed out"}
+        except (ValueError, OSError, KeyError, TypeError) as exc:
             return {"status": "failed", "error": str(exc)}
+
+    @staticmethod
+    def _recipe_digest(recipe):
+        return hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+
+    def verify_action(self, action_id, arguments, execution):
+        """Recheck the published pair against evidence from the private inspection."""
+        from .blender_evidence import fingerprint, inspect_png
+        from ...action_verification import VerificationResult
+
+        verifier = "application.blender.create_scene.postcondition"
+        if action_id != "create_scene":
+            return VerificationResult("unknown", "application.blender.no_contract", {},
+                                      "No independent check for this Blender action")
+        data = execution.get("data") or {}
+        observed = data.get("evidence")
+        if not isinstance(observed, dict) or not observed.get("camera_bounds_checked"):
+            return VerificationResult("unknown", verifier, {}, "Missing project inspection")
+        try:
+            recipe = self.validate_recipe(arguments["recipe_json"])
+            project = Path(arguments["output_blend_path"]).expanduser()
+            preview = Path(arguments["output_render_path"]).expanduser()
+            for path, key in ((project, "project_path"), (preview, "render_path")):
+                if not path.is_absolute() or path.parent.resolve(strict=True) / path.name != Path(data[key]):
+                    raise ValueError("Output path mismatch")
+            if (observed["recipe_sha256"] != self._recipe_digest(recipe)
+                    or observed["mesh_count"] != len(recipe["objects"])
+                    or observed["project_sha256"] != fingerprint(project, 64_000_000)
+                    or observed["preview_sha256"] != inspect_png(preview, recipe["resolution"])):
+                raise ValueError("Blender artifact or recipe changed since inspection")
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            return VerificationResult("failed", verifier, {}, str(exc)[:400])
+        return VerificationResult("verified", verifier, dict(observed))
