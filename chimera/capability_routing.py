@@ -146,6 +146,8 @@ def _tool_category(tool: dict[str, Any]) -> str:
         return "workspace_read"
     if tool_id == "workspace.create_document":
         return "documents"
+    if tool_id == "workspace.create_workbook":
+        return "spreadsheets"
     if tool_id == "workspace.create_pdf":
         return "pdf"
     if tool_id in _WORKSPACE_WRITE_IDS:
@@ -234,7 +236,7 @@ def route_tool_catalog(catalog: dict[str, Any], objective: str) -> dict[str, Any
     selected_categories = set(scores)
     if "workspace_write" in selected_categories:
         selected_categories.add("workspace_read")
-    if "documents" in selected_categories or "pdf" in selected_categories:
+    if selected_categories & {"documents", "pdf", "spreadsheets"}:
         selected_categories.add("workspace_read")
     if "terminal" in selected_categories:
         selected_categories.add("workspace_read")
