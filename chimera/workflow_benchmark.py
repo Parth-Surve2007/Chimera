@@ -32,11 +32,30 @@ class Case:
     prompt: str
     actions: tuple[Action, ...]
     seed: str | None = None
+    sheet: dict | None = None
 
 
 NOTE = Action("workspace.create_file", "note.txt", "Gate ready")
 REPORT = Action("workspace.create_document", "report.docx", "Gate ready", "Lab")
 PDF = Action("workspace.create_pdf", "report.pdf", "Gate ready", "Lab")
+def quote_case(price=145, units=2):
+    """Keep the input values in real files, outside the model prompt."""
+    sheet = {"name": "Parts", "headers": ["Part", "Quantity", "Price"],
+             "rows": [["Servo", units, price], ["Indicator", 4, 3]],
+             "product": ["Quantity", "Price", "Amount"], "totals": ["Amount"]}
+    return Case(
+        "quote",
+        "Read request.docx first and then parts.xlsx with default options. "
+        "Create quote.pdf with the project name from the Word body as the title. "
+        "For the entire body use Total INR followed by one space and the final cached "
+        "Amount total as an integer. No punctuation or extra text.",
+        (Action("workspace.read_document", "request.docx"),
+         Action("workspace.read_workbook", "parts.xlsx"),
+         Action("workspace.create_pdf", "quote.pdf", f"Total INR {units * price + 12}", "Gate retrofit")),
+        seed="Gate retrofit", sheet=sheet,
+    )
+
+
 CASES = (
     Case("text", "Create note.txt containing exactly Gate ready without a newline.", (NOTE,)),
     Case("word", "Create report.docx with title Lab and body exactly Gate ready.", (REPORT,)),
@@ -45,6 +64,7 @@ CASES = (
          (Action("workspace.read_text", "source.txt"), NOTE), "Gate ready"),
     Case("pair", "Create report.docx and report.pdf, each with title Lab and body exactly Gate ready.",
          (REPORT, PDF)),
+    quote_case(),
 )
 
 
@@ -93,7 +113,11 @@ class RestrictedProvider:
                 self.tokens[key] += value
         if decision.get("type") == "message":
             return {"type": "message", "content": decision.get("content")}
-        for action in self.actions:
+        # Only the next exact action is allowed. In particular, a guessed
+        # correct write before inspecting its inputs cannot be approved.
+        position = self.calls - 1
+        if position < len(self.actions):
+            action = self.actions[position]
             if (decision.get("type") == "tool_call" and action.tool == decision.get("tool")
                     and action.arguments() == decision.get("arguments")):
                 return {"type": "tool_call", "tool": action.tool, "arguments": action.arguments()}
@@ -104,7 +128,12 @@ class RestrictedProvider:
 def _measure(root, case, provider):
     workspace = root / "work"
     workspace.mkdir()
-    if case.seed is not None:
+    if case.sheet is not None:
+        from .documents import create_docx
+        from .workbooks import workbook_bytes
+        create_docx(workspace / "request.docx", title="Project", content=case.seed)
+        (workspace / "parts.xlsx").write_bytes(workbook_bytes([case.sheet]))
+    elif case.seed is not None:
         (workspace / "source.txt").write_text(case.seed, encoding="utf-8")
     store = AgentSessionStore(root / "run.db")
     guard = RestrictedProvider(provider, case)
@@ -129,8 +158,10 @@ def _measure(root, case, provider):
     attempted = [e for e in events if e.event_type in {"tool.completed", "tool.failed"}]
     verified = [e.payload for e in attempted if e.event_type == "tool.completed"
                 and (e.payload.get("verification") or {}).get("status") == "verified"]
-    actual = [item["tool"] for item in verified]
-    expected = [a.tool for a in case.actions]
+    started_calls = {e.payload["invocation_id"]: (e.payload["tool"], e.payload.get("arguments"))
+                     for e in events if e.event_type == "tool.started"}
+    actual = [started_calls.get(item["invocation_id"]) for item in verified]
+    expected = [(a.tool, a.arguments()) for a in case.actions]
     task = runtime.task_store.latest_for_session(session)
     files = {p.name for p in workspace.iterdir() if p.is_file() and not p.is_symlink()}
     if guard.provider_error:
@@ -138,7 +169,8 @@ def _measure(root, case, provider):
     elif guard.rejected:
         status = "blocked"
     elif (outcome["status"] == "completed" and task and task.status == "completed"
-          and actual == expected and len(attempted) == len(expected)
+          and actual == expected and len(started_calls) == len(attempted) == len(expected)
+          and all(item["tool"] == action.tool for item, action in zip(verified, case.actions))
           and files == {a.path for a in case.actions} and not remaining):
         status = "pass"
     else:
