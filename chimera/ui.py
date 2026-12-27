@@ -2405,7 +2405,7 @@ class MainWindow:
             except Exception:
                 pass
         if self.stop_button is not None:
-            self.stop_button.visible = self.task_busy
+            self.stop_button.visible = self.task_busy or self._can_cancel_approval()
             try:
                 self.stop_button.update()
             except Exception:
@@ -2483,7 +2483,7 @@ class MainWindow:
         self.send_button = self._button("SEND  ↑", self._send_conversation)
         self.stop_button = self._button("STOP  ■", self._cancel_conversation)
         self.send_button.visible = not self.task_busy
-        self.stop_button.visible = self.task_busy
+        self.stop_button.visible = self.task_busy or self._can_cancel_approval()
 
         composer = ft.Container(
             ft.Column([
@@ -2819,8 +2819,18 @@ class MainWindow:
             self.live_status_text.update()
         except Exception:
             pass
+    def _can_cancel_approval(self):
+        pending = self.pending_agent_approval
+        return bool(pending and not str(pending.get("invocation_id")).startswith("wf:"))
+
     async def _cancel_conversation(self, e=None):
-        if self.task_busy:
+        if not self.task_busy and self._can_cancel_approval():
+            if self.agent_runtime.cancel(self.agent_session_id):
+                self.pending_agent_approval = None
+                self._sync_chat_controls()
+                self._refresh_chat_feed()
+                self._toast("Cancelled the pending action.")
+        elif self.task_busy:
             self.agent_runtime.cancel(self.agent_session_id)
             self._toast("Cancellation requested; the active model/tool boundary will stop safely.")
     @staticmethod
@@ -2860,7 +2870,7 @@ class MainWindow:
                 elif result.get("status") != "denied":
                     self.conversation_messages.append(("assistant", f"Workflow {result.get('status')}: inspect the persisted workflow timeline for details."))
             else:
-                result = await asyncio.to_thread(self.agent_runtime.approve_pending, session_id, approved)
+                result = await asyncio.to_thread(self.agent_runtime.approve_pending, session_id, approved, expected=pending)
                 if self.agent_session_id != session_id:
                     return
                 status = result.get("status")
