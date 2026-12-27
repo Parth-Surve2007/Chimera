@@ -231,6 +231,17 @@ class ActionVerifier:
                 target = self._operation_target(root, arguments, data)
                 return self._verify_file_operation(operation, arguments, data, target)
 
+            if operation == "read_document":
+                from .document_reader import read_document
+                target = self._operation_target(root, arguments, data)
+                fresh = read_document(target, arguments)
+                fresh["path"] = target.relative_to(root).as_posix()
+                if json.dumps(data, sort_keys=True) != json.dumps(fresh, sort_keys=True):
+                    return self._failed(verifier_id, "Document or extracted text changed during inspection")
+                return VerificationResult("verified", verifier_id, {
+                    key: fresh[key] for key in ("sha256", "bytes", "page", "offset", "characters", "has_text")
+                })
+
             if operation == "read_workbook":
                 from .workbooks import read_workbook
                 target = self._operation_target(root, arguments, data)
