@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from .tools import WorkspaceTools, tool_catalog
+from .tools import OperationResult, WorkspaceTools, tool_catalog
 from .context_budget import estimate_context_budget
 from .capability_routing import route_tool_catalog
 from .computer_use import WindowsComputerUse
@@ -2108,7 +2108,7 @@ class AgentRuntime:
                     "provider": type(provider).__name__,
                 })
             if hasattr(provider, "decide"):
-                return self._agent_loop(session_id, session, message, cancel_event=cancel_event)
+                return self._agent_loop(session_id, session, message, cancel_event=cancel_event, extend_on_progress=True)
             kwargs = {
                 "session": session,
                 "cancel_event": cancel_event,
@@ -2403,7 +2403,7 @@ class AgentRuntime:
         }
 
 
-    def _agent_loop(self, session_id, session, message, approved_invocation=None, max_turns=8, max_tools=12, cancel_event=None):
+    def _agent_loop(self, session_id, session, message, approved_invocation=None, max_turns=8, max_tools=12, cancel_event=None, extend_on_progress=False):
         is_subagent = self.store.is_subagent(session_id)
         if is_subagent:
             max_turns = min(max_turns, MAX_SUBAGENT_TURNS)
@@ -2413,7 +2413,12 @@ class AgentRuntime:
         tools = None
         if workspace is not None and workspace.is_dir():
             tools = WorkspaceTools(workspace, self._artifact_output_dir(workspace, session_id))
-        for _ in range(max_turns):
+        # Budget extensions require settled steps with verified evidence.
+        # Four additional decisions cover start, act, observe and settle.
+        progress_credits = 4 if extend_on_progress and not is_subagent else 0
+        remaining_turns = max_turns
+        while remaining_turns > 0:
+            remaining_turns -= 1
             if cancel_event is not None and cancel_event.is_set():
                 self._cancelled.add(session_id)
             if session_id in self._cancelled:
@@ -2655,7 +2660,7 @@ class AgentRuntime:
                     and permission == "computer.observe"
                 )
                 safe_launch_preflight = tool_id == "computer.launch"
-                if not (safe_preflight_observation or safe_launch_preflight):
+                if not (safe_preflight_observation or safe_launch_preflight or tool_id.startswith("agent.plan_")):
                     raise
                 validation_error = (
                     "Tool arguments were rejected before execution: "
@@ -3143,32 +3148,40 @@ class AgentRuntime:
                             "data": {"task_id": task_id, "todos": self.task_store.write_todos(task_id, decision["arguments"]["todos"])},
                             "status": "completed", "error": None,
                         })()
-                    elif tool_id == "agent.plan_write":
-                        data = self.task_store.write_plan(
-                            task_id,
-                            decision["arguments"]["steps"],
-                            decision["arguments"].get("rationale", ""),
-                        )
-                        result = type("ProgressResult", (), {
-                            "data": data, "status": "completed", "error": None,
-                        })()
-                    elif tool_id == "agent.plan_read":
-                        result = type("ProgressResult", (), {
-                            "data": self.task_store.read_plan(task_id),
-                            "status": "completed", "error": None,
-                        })()
-                    elif tool_id == "agent.plan_step_update":
+                    elif tool_id in {"agent.plan_write", "agent.plan_read", "agent.plan_step_update"}:
                         args = decision["arguments"]
-                        data = self.task_store.update_plan_step(
-                            task_id,
-                            args["step_key"],
-                            args["status"],
-                            evidence_step_ids=args.get("evidence_step_ids"),
-                            note=args.get("note", ""),
-                        )
-                        result = type("ProgressResult", (), {
-                            "data": data, "status": "completed", "error": None,
-                        })()
+                        try:
+                            if tool_id == "agent.plan_write":
+                                data = self.task_store.write_plan(task_id, args["steps"], args.get("rationale", ""))
+                            elif tool_id == "agent.plan_read":
+                                data = self.task_store.read_plan(task_id)
+                            else:
+                                data = self.task_store.update_plan_step(
+                                    task_id, args["step_key"], args["status"],
+                                    evidence_step_ids=args.get("evidence_step_ids"),
+                                    note=args.get("note", ""),
+                                )
+                        except (KeyError, ValueError) as exc:
+                            # The store rejected the proposed state change. Give
+                            # the model fresh readiness data without bypassing it.
+                            state = self.task_store.read_plan(task_id)
+                            result = OperationResult(tool_id, "failed", {
+                                "status": "plan_rejected",
+                                "ready_steps": state.get("ready_steps", []),
+                                "invalidated_steps": state.get("invalidated_steps", []),
+                                "next": "Read agent.plan_read and correct the proposal. Do not replay actions.",
+                            }, str(exc)[:420])
+                        else:
+                            result = OperationResult(tool_id, "completed", data)
+                            if (progress_credits and tool_id == "agent.plan_step_update"
+                                    and args["status"] == "completed"):
+                                progress_credits -= 1
+                                remaining_turns += 4
+                                max_tools += 4
+                                self._record(session_id, "task.plan.progress_budget", {
+                                    "turn_id": turn_id, "step_key": args["step_key"],
+                                    "additional_decisions": 4, "remaining_decisions": remaining_turns,
+                                })
                     else:
                         result = type("ProgressResult", (), {
                             "data": {}, "status": "failed", "error": "unsupported agent progress tool",
@@ -3840,7 +3853,7 @@ class AgentRuntime:
                 self.task_store.transition(task.task_id, "running")
             result = self._agent_loop(
                 session_id, session, self.store.messages(session_id)[-1],
-                max_turns=8, max_tools=11, cancel_event=cancel_event,
+                max_turns=8, max_tools=11, cancel_event=cancel_event, extend_on_progress=True,
             )
             if task:
                 current = self.store.session(session_id)
