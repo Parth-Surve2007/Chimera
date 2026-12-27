@@ -19,7 +19,7 @@ def _words(value):
     return set(re.findall(r"[\w-]{2,}", str(value)[:1024].casefold()))
 
 
-def _desktop_view(items, objective, current):
+def _desktop_view(items, objective, current, query):
     """Select usable controls from a single verified UIA generation."""
     view = {key: items.get(key) for key in ("observation_id", "session_id", "generation",
                                             "backend", "element_count", "limitation")}
@@ -35,6 +35,7 @@ def _desktop_view(items, objective, current):
         return dict(view, refresh_required=True)
 
     words = _words(objective)
+    query = str(query or "")[:96].strip().casefold()
     drawing = bool(words & {"paint", "draw", "drawing", "canvas", "sketch", "illustrate"})
     candidates = []
     for element in elements:
@@ -50,7 +51,10 @@ def _desktop_view(items, objective, current):
         terms = _words(element.get("name", "")) | _words(element.get("automation_id", ""))
         area = _area(element.get("rectangle"))
         surface = drawing and role in {"pane", "custom", "document", "canvas"} and area > 0
-        rank = (bool(surface and terms & {"canvas", "drawing"}), bool(surface),
+        labels = [str(element.get(key) or "")[:256].casefold()
+                  for key in ("control_type", "name", "automation_id")]
+        match = (2 if query in labels else int(any(query in label for label in labels))) if query else 0
+        rank = (match, bool(surface and terms & {"canvas", "drawing"}), bool(surface),
                 len(terms & words), element.get("focused") is True, area)
         candidates.append((rank, element))
     candidates.sort(key=lambda pair: pair[0], reverse=True)
@@ -83,7 +87,9 @@ def model_observation(message, *, objective="", current=False):
     if desktop and isinstance(data.get("items"), dict):
         usable = (current and status == "completed" and isinstance(check, dict)
                   and check.get("status") == "verified")
-        data = {"items": _desktop_view(data["items"], objective, usable)}
+        args = envelope.get("arguments")
+        query = args.get("query") if isinstance(args, dict) else None
+        data = {"items": _desktop_view(data["items"], objective, usable, query)}
     if status == "completed" and not tool.error and not check and not desktop:
         return data
 
