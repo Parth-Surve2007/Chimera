@@ -1056,7 +1056,7 @@ class AgentRuntime:
             "computer.list_installed_applications": {},
             "computer.list_windows": {},
             "computer.inspect_controls": {"session_id": str, "hwnd": int},
-            "computer.inspect_elements": {"session_id": str, "hwnd": int, "depth": int, "limit": int},
+            "computer.inspect_elements": {"session_id": str, "hwnd": int, "depth": int, "limit": int, "query": str},
             "computer.launch": {"executable": str},
             "computer.run_command": {"command": str, "cwd": str, "timeout_seconds": int},
             "computer.start_command": {"command": str, "cwd": str, "timeout_seconds": int},
@@ -1133,7 +1133,11 @@ class AgentRuntime:
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"invalid expected_state: {exc}") from exc
 
+        if operation == "computer.inspect_elements" and "query" in arguments:
+            if not arguments["query"].strip() or len(arguments["query"]) > 96:
+                raise ValueError("query must be nonempty text of at most 96 characters")
         required_arguments = {
+            "computer.inspect_elements": {"session_id"},
             "computer.run_command": {"command", "cwd", "timeout_seconds"},
             "computer.start_command": {"command", "cwd", "timeout_seconds"},
             "computer.command_status": {"command_session_id"},
