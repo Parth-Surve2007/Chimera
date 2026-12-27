@@ -89,3 +89,49 @@ class SkillPlanTests(unittest.TestCase):
         unrelated = {"name": "Document", "usage_count": 50}
         self.assertLess(rank_key(relevant, "Excel"), rank_key(unrelated, "Excel"))
         self.assertLess(rank_key(dict(unrelated, pinned=True), "Excel"), rank_key(relevant, "Excel"))
+
+    def test_reading_procedure_is_not_a_successful_run(self):
+        class Browser:
+            count = 0
+
+            def decide(self, messages, catalog, session=None):
+                self.count += 1
+                if self.count == 1:
+                    return call("agent.skill_read", skill_id="report")
+                return {"type": "message", "content": "Here is the procedure."}
+
+        self.runtime.provider = Browser()
+        sid = self.runtime.create_session(self.root, mode="build")
+        self.runtime.send(sid, "Show the note procedure.")
+        self.assertEqual(self.runtime.skill_store.get("report")["usage_count"], 0)
+
+    def test_restarted_approval_credits_only_the_bound_task_once(self):
+        sid = self.runtime.create_session(self.root, mode="build")
+        first = self.runtime.send(sid, "Create a note using the approved procedure.")
+        self.assertEqual(first["status"], "awaiting_approval")
+        restarted = AgentRuntime(self.runtime.store, self.model)
+        self.assertEqual(restarted.approve_pending(sid, True)["status"], "completed")
+        task = restarted.task_store.latest_for_session(sid)
+        store = restarted.skill_store
+        self.assertFalse(store.record_use("report", "completed", task_id=task.task_id))
+        self.assertEqual(store.get("report")["success_count"], 1)
+
+    def test_skipped_step_is_partial(self):
+        class Skipper:
+            calls = 0
+
+            def decide(self, messages, catalog, session=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return call("agent.skill_plan", skill_id="report")
+                if self.calls == 2:
+                    return call("agent.plan_step_update", step_key="procedure_1",
+                                status="skipped", note="User requested a preview only")
+                return {"type": "message", "content": "Skipped."}
+
+        self.runtime.provider = Skipper()
+        sid = self.runtime.create_session(self.root, mode="build")
+        self.runtime.send(sid, "Preview the procedure")
+        item = self.runtime.skill_store.get("report")
+        self.assertEqual(item["success_count"], 0)
+        self.assertEqual(item["last_outcome"], "partial")
