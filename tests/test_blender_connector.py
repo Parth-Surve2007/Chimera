@@ -26,6 +26,24 @@ def _recipe():
     })
 
 
+def _fake_inspection(command):
+    assert "--disable-autoexec" in command
+    assert Path(command[command.index("--python") + 1]).name == "inspect.py"
+    cube = json.loads(_recipe())["objects"][0]
+    mesh = dict(cube, geometry=[8, 6], metallic=0, roughness=0.45, bevel=0, framed=True)
+    Path(command[-1]).write_text(json.dumps({
+        "resolution": [1024, 1024], "samples": 8, "version": "fixture", "meshes": [mesh],
+    }), encoding="utf-8")
+    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def _fake_preview(config):
+    from PIL import Image
+    image = Image.new("RGB", tuple(config["resolution"]))
+    image.putpixel((0, 0), (255, 255, 255))
+    image.save(config["render_path"])
+
+
 def _arguments(tmp_path):
     return {
         "output_blend_path": str((tmp_path / "showcase.blend").resolve()),
@@ -70,9 +88,11 @@ def test_blender_scene_creation_uses_fixed_script_and_verifies_outputs(tmp_path,
     captured = {}
 
     def fake_run(command, **kwargs):
+        if "--config" not in command:
+            return _fake_inspection(command)
         assert kwargs["shell"] is False
         assert kwargs["timeout"] == 180
-        assert command[1:4] == ["--background", "--factory-startup", "--python"]
+        assert command[1:4] == ["--background", "--factory-startup", "--disable-autoexec"]
         script_path = Path(command[command.index("--python") + 1])
         assert script_path.is_file()
         script = script_path.read_text(encoding="utf-8")
@@ -81,7 +101,7 @@ def test_blender_scene_creation_uses_fixed_script_and_verifies_outputs(tmp_path,
         config = json.loads(config_path.read_text(encoding="utf-8"))
         captured["config"] = config
         Path(config["blend_path"]).write_bytes(b"verified blend artifact")
-        Path(config["render_path"]).write_bytes(b"verified png artifact")
+        _fake_preview(config)
         return SimpleNamespace(returncode=0, stdout="render complete", stderr="")
 
     monkeypatch.setattr(
@@ -92,6 +112,7 @@ def test_blender_scene_creation_uses_fixed_script_and_verifies_outputs(tmp_path,
 
     assert result["status"] == "completed"
     assert result["verified"] is True
+    assert result["evidence"]["camera_bounds_checked"] is True
     assert result["objects_created"] == 1
     assert Path(result["project_path"]).is_file()
     assert Path(result["render_path"]).is_file()
@@ -141,10 +162,12 @@ def test_agent_runtime_discovers_blender_and_requires_approval_before_creation(t
     monkeypatch.setenv("CHIMERA_BLENDER_EXECUTABLE", str(executable))
 
     def fake_run(command, **kwargs):
+        if "--config" not in command:
+            return _fake_inspection(command)
         config_path = Path(command[command.index("--config") + 1])
         config = json.loads(config_path.read_text(encoding="utf-8"))
         Path(config["blend_path"]).write_bytes(b"blend")
-        Path(config["render_path"]).write_bytes(b"png")
+        _fake_preview(config)
         return SimpleNamespace(returncode=0, stdout="done", stderr="")
 
     monkeypatch.setattr(
@@ -276,10 +299,12 @@ def test_agent_can_create_then_open_blender_project_with_separate_approvals(tmp_
     monkeypatch.setenv("CHIMERA_BLENDER_EXECUTABLE", str(executable))
 
     def fake_run(command, **kwargs):
+        if "--config" not in command:
+            return _fake_inspection(command)
         config_path = Path(command[command.index("--config") + 1])
         config = json.loads(config_path.read_text(encoding="utf-8"))
         Path(config["blend_path"]).write_bytes(b"verified blend project")
-        Path(config["render_path"]).write_bytes(b"verified png render")
+        _fake_preview(config)
         return SimpleNamespace(returncode=0, stdout="render complete", stderr="")
 
     opened = []
