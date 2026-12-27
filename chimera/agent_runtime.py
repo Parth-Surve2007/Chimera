@@ -2528,6 +2528,18 @@ class AgentRuntime:
 
             invocation = decision.get("invocation_id") or uuid.uuid4().hex
 
+            # Some local providers reuse a call ID. Task updates are keyed by
+            # invocation, so collisions would rewrite prior approval history.
+            active_task_id = self._tasks.get(session_id)
+            if active_task_id and decision.get("invocation_id"):
+                with sqlite3.connect(self.store.db_path) as db:
+                    collision = db.execute(
+                        "SELECT 1 FROM agent_task_steps WHERE task_id=? AND invocation_id=? LIMIT 1",
+                        (active_task_id, invocation),
+                    ).fetchone()
+                if collision:
+                    invocation = uuid.uuid4().hex
+
             # A small model can loop on the same failing tool call. Detect an
             # exact repeat within this user turn, feed back the original error,
             # and let it recover once. A third identical attempt terminates
@@ -2831,6 +2843,17 @@ class AgentRuntime:
                         "status": preflight.status,
                         "error": error,
                     }
+                    if tool_id == "workspace.edit_file" and preflight.data.get("conflict") is True:
+                        payload["recovery"] = {
+                            "kind": "stale_edit",
+                            "next": ["workspace.inspect_file", "workspace.read_text"],
+                            "instruction": (
+                                "Inspect the same path and read its current contents. Recheck the "
+                                "unique anchor and user intent. If still applicable, propose the "
+                                "same patch with the newly inspected hash for separate approval. "
+                                "If the plan excludes inspection, revise the plan first."
+                            ),
+                        }
                     self.store.add_message(session_id, "tool", json.dumps(payload, separators=(",", ":")))
                     self._record(session_id, "tool.failed", {
                         "turn_id": turn_id,
