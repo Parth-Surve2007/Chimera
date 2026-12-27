@@ -190,3 +190,111 @@ def read_back(path: Path, recipe_json: str, metadata: dict):
     if metadata.get("sha256") and hashlib.sha256(data).hexdigest() != metadata["sha256"]:
         raise ValueError("Workbook changed after creation")
     return inspect_workbook(data, validate_workbook(recipe_json))
+
+
+def _display_value(value):
+    """Bound text and normalize dates without executing workbook formulas."""
+    from datetime import date, time, timedelta
+
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("Non-finite spreadsheet number")
+        return value
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, timedelta):
+        return str(value)
+    if not isinstance(value, str):
+        raise ValueError("Unsupported spreadsheet value")
+    if len(value) > 512:
+        return {"prefix": value[:512], "truncated": True}
+    return value
+
+
+def _read_page(raw, args):
+    from openpyxl import load_workbook
+
+    first = args.get("start_row", 1)
+    column = args.get("start_column", 1)
+    limit = args.get("limit", 20)
+    for value, maximum in ((first, 10000), (column, 256), (limit, 50)):
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"Expected an integer in the range 1 to {maximum}")
+    with zipfile.ZipFile(io.BytesIO(raw)) as package:
+        entries = package.infolist()
+        names = {part.filename.casefold() for part in entries}
+        if (len(entries) > 200 or len(names) != len(entries)
+                or sum(part.file_size for part in entries) > 8_000_000
+                or any("externallinks/" in name or name.endswith(".bin") for name in names)):
+            raise ValueError("Unsupported workbook archive")
+        for part in entries:
+            if part.filename.lower().endswith((".xml", ".rels")):
+                text = package.read(part).replace(b"\x00", b"").upper()
+                if b"<!DOCTYPE" in text or b"<!ENTITY" in text:
+                    raise ValueError("Unsupported XML declarations")
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        def opened(values):
+            book = load_workbook(io.BytesIO(raw), read_only=True, data_only=values, keep_links=False)
+            stack.callback(book.close)
+            return book
+
+        book = opened(False)
+        if not 1 <= len(book.worksheets) <= 32:
+            raise ValueError("Expected 1 to 32 worksheets")
+        names = [tab.title for tab in book.worksheets]
+        selected = args.get("sheet", names[0])
+        if selected not in names:
+            raise ValueError("Worksheet not found. Omit sheet to inspect the first tab and list names.")
+        tab = book[selected]
+        last_col = min(column + 11, tab.max_column or 256, 256)
+        last_row = min(first + limit - 1, tab.max_row or 10000, 10000)
+        if last_col < column or last_row < first:
+            raise ValueError("Page starts outside the worksheet")
+        kwargs = dict(min_row=first, max_row=last_row, min_col=column, max_col=last_col)
+        rows, truncated = [], False
+        size = 0
+        for source, cached in zip(tab.iter_rows(**kwargs), opened(True)[selected].iter_rows(**kwargs)):
+            row = []
+            for cell, stored in zip(source, cached):
+                if cell.data_type == "f":
+                    row.append({"formula": _display_value(cell.value),
+                                "cached": _display_value(stored.value)})
+                else:
+                    row.append(_display_value(cell.value))
+            width = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+            if width + size > 24_000:
+                if not rows:
+                    raise ValueError("Single spreadsheet row exceeds the page size limit")
+                truncated = True
+                break
+            size += width
+            rows.append(row)
+        following = first + len(rows)
+        more = truncated or (following <= (tab.max_row or 10000) and bool(rows))
+        return {"sheet_names": names, "sheet": selected, "start_row": first,
+                "start_column": column, "rows": rows, "returned_rows": len(rows),
+                "next_row": following if more and following <= 10000 else None,
+                "next_column": last_col + 1 if last_col < min(tab.max_column or 256, 256) else None,
+                "outside_limits": (tab.max_row or 0) > 10000 or (tab.max_column or 0) > 256,
+                "cached_values_only": True, "untrusted_data": True}
+
+
+def read_workbook(path: Path, args: dict):
+    """Read a bounded XLSX slice. External links and macros are unsupported."""
+    info = path.lstat()
+    if path.suffix.lower() != ".xlsx" or not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_BYTES:
+        raise ValueError("Expected an existing .xlsx file up to 2 MB")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("Workbook size limit exceeded")
+    try:
+        page = _read_page(data, args)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Could not parse the workbook package") from exc
+    return {**page, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
