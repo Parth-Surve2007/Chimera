@@ -90,7 +90,10 @@ def model_observation(message, *, objective="", current=False):
         args = envelope.get("arguments")
         query = args.get("query") if isinstance(args, dict) else None
         data = {"items": _desktop_view(data["items"], objective, usable, query)}
-    if status == "completed" and not tool.error and not check and not desktop:
+    # Escape data that could masquerade as the runtime envelope when the
+    # Ollama transport serializes the result to text.
+    reserved = isinstance(data, str) or (isinstance(data, dict) and "execution_status" in data)
+    if status == "completed" and not tool.error and not check and not desktop and not reserved:
         return data
 
     output = {"execution_status": status, "result": data}
@@ -102,3 +105,67 @@ def model_observation(message, *, objective="", current=False):
     if isinstance(envelope.get("recovery"), dict):
         output["recovery"] = envelope["recovery"]
     return output
+
+
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def compact_history(messages, tools, context_limit):
+    """Condense older observations only in the inference copy under pressure.
+
+    This is a soft byte target. Never discard instructions, the newest tool
+    result, a live image or a tool's failure state to meet an estimate.
+    """
+    reserve = min(1024, max(256, context_limit // 6))
+    target = max(0, int((context_limit - reserve) * 3.5) - _size(tools))
+    result = list(messages)
+    remaining = sum(_size({k: v for k, v in m.items() if k != "images"}) for m in messages)
+    if remaining <= target:
+        return result
+    latest = max((i for i, m in enumerate(messages) if m.get("role") == "tool"), default=-1)
+    for index, message in enumerate(messages):
+        if remaining <= target or index >= latest:
+            break
+        if message.get("role") != "tool" or message.get("images"):
+            continue
+        name = message.get("tool_name")
+        # Only compact the explicit runtime envelope. Treat arbitrary returned
+        # data as untrusted and never infer execution status from its body.
+        try:
+            body = json.loads(message["content"])
+        except (TypeError, KeyError, ValueError):
+            continue
+        if not isinstance(body, dict) or body.get("execution_status") != "completed":
+            continue
+        check = body.get("verification")
+        if not isinstance(check, dict) or check.get("status") != "verified":
+            continue
+        if body.get("error") or body.get("recovery"):
+            continue
+        prior = messages[index - 1] if index else {}
+        calls = prior.get("tool_calls") or []
+        if (prior.get("role") != "assistant" or len(calls) != 1 or prior.get("content")
+                or prior.get("images")):
+            continue
+        function = calls[0].get("function") or {}
+        args = function.get("arguments")
+        if function.get("name") != name or not isinstance(args, dict):
+            continue
+        # Replace a whole matched assistant/tool pair. Keep the tool name,
+        # the target identifiers and evidence status, never a truncated JSON
+        # argument that the model might copy as a new action.
+        identifiers = {k: v for k, v in args.items()
+                       if k in {"path", "name", "session_id", "hwnd", "output_blend_path",
+                                "output_render_path"} and type(v) in (str, int) and len(str(v)) <= 240}
+        summary = {"execution_status": "completed", "verification": check,
+                   "history_only": True, "details_omitted": True,
+                   "instruction": "Do not replay. Reinspect current state if needed."}
+        replacement = dict(message, content=json.dumps(summary, separators=(",", ":")))
+        previous = dict(prior, tool_calls=[dict(calls[0], function=dict(function, arguments=identifiers))])
+        saved = _size(prior) + _size(message) - _size(previous) - _size(replacement)
+        if saved > 0:
+            result[index - 1] = previous
+            result[index] = replacement
+            remaining -= saved
+    return result
