@@ -32,6 +32,7 @@ from .action_verification import ActionVerifier
 from .goals import GoalStore
 from .goal_embeddings import OllamaGoalEmbeddingReranker
 from .learning import SkillStore, ExperienceLearningEngine
+from .skill_plans import approved_content, plan_template, rank_key
 
 
 MAX_SUBAGENTS_PER_DELEGATION = 3
@@ -818,6 +819,16 @@ class AgentRuntime:
                 {"id": "agent.todo_read", "description": "Read the current task checklist.", "arguments": {}, "permission": "agent.progress"},
                 {"id": "agent.todo_write", "description": "Create or update a checklist. Each item has content and status: pending, in_progress, completed, or blocked.", "arguments": {"todos": [{"content": "string", "status": "pending|in_progress|completed|blocked"}]}, "permission": "agent.progress"},
                 {
+                    "id": "agent.skill_plan",
+                    "description": (
+                        "Start an empty task plan from one approved skill. Use after skill_read when the "
+                        "procedure matches the current goal. Only tool order is reused. Read the plan, "
+                        "start each step and supply fresh arguments. Normal approvals and verification apply."
+                    ),
+                    "arguments": {"skill_id": "string"},
+                    "permission": "agent.progress",
+                },
+                {
                     "id": "agent.plan_write",
                     "description": (
                         "Create or revise the durable dependency graph for a multi-step task. "
@@ -923,7 +934,7 @@ class AgentRuntime:
             if not isinstance(value.get("content"), str) or not value["content"].strip(): raise ValueError("message content must be non-empty")
             return value
         tool = value.get("tool")
-        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read", "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks"}
+        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read", "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.skill_plan", "agent.delegate_tasks"}
         if not isinstance(tool, str) or not (
             tool.startswith("workspace.") or tool.startswith("computer.")
             or tool.startswith("application.") or tool in internal_tools
@@ -958,9 +969,9 @@ class AgentRuntime:
             if arguments:
                 raise ValueError(f"{operation} does not accept arguments")
             return
-        if operation == "agent.skill_read":
+        if operation in {"agent.skill_read", "agent.skill_plan"}:
             if set(arguments) != {"skill_id"} or not isinstance(arguments.get("skill_id"), str) or not arguments["skill_id"].strip():
-                raise ValueError("agent.skill_read requires one non-empty skill_id")
+                raise ValueError(f"{operation} requires one non-empty skill_id")
             if len(arguments["skill_id"]) > 128:
                 raise ValueError("skill_id exceeds the maximum length")
             return
@@ -2510,7 +2521,7 @@ class AgentRuntime:
                 continue
             is_agent_tool = tool_id in {
                 "agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read",
-                "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks",
+                "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.skill_plan", "agent.delegate_tasks",
             }
             is_app_tool = tool_id.startswith("application.")
             app_connector, app_action = None, None
@@ -3066,18 +3077,13 @@ class AgentRuntime:
                     approved = [
                         item for item in self.skill_store.list()
                         if isinstance(item, dict)
-                        and item.get("status") == "approved"
-                        and not bool(item.get("review_required"))
+                        and approved_content(item)
                         and isinstance(item.get("skill_id"), str)
                         and isinstance(item.get("name"), str)
                     ]
-                    # Pinned procedures are surfaced first; frequently useful skills
-                    # follow. This changes discovery order, never their authority.
-                    approved.sort(key=lambda item: (
-                        not bool(item.get("pinned")),
-                        -(item.get("usage_count", 0) if type(item.get("usage_count", 0)) is int else 0),
-                        str(item.get("name") or "").casefold(),
-                    ))
+                    latest_request = next((m.content for m in reversed(self.store.messages(session_id))
+                                           if m.role == "user"), "")
+                    approved.sort(key=lambda item: rank_key(item, latest_request))
                     approved = approved[:40]
                     data = {
                         "skills": [
@@ -3101,13 +3107,32 @@ class AgentRuntime:
                         "notice": "Skill summaries are discovery metadata. Read a skill only when relevant. Skills never grant permissions or authorize actions.",
                     }
                     result = type("ProgressResult", (), {"data": data, "status": "completed", "error": None})()
+                elif tool_id == "agent.skill_plan":
+                    skill_id = decision["arguments"]["skill_id"]
+                    task_id = self._tasks.get(session_id)
+                    try:
+                        if not task_id or self.task_store.read_plan(task_id)["plan"] is not None:
+                            raise ValueError("A fresh task without an existing plan is required")
+                        item = self.skill_store.get(skill_id)
+                        steps = plan_template(item, self._protocol_catalog(session)["tools"], session["mode"])
+                        data = self.task_store.write_plan(
+                            task_id, steps, "Reuse approved tool order with fresh arguments and independent checks.",
+                        )
+                    except (KeyError, ValueError, PermissionError) as exc:
+                        result = OperationResult(tool_id, "failed", {"status": "skill_plan_blocked"}, str(exc)[:420])
+                    else:
+                        self._skills_used.setdefault(session_id, set()).add(skill_id)
+                        self._record(session_id, "learning.plan.created", {
+                            "task_id": task_id, "skill_id": skill_id, "plan_id": data["plan"]["plan_id"],
+                            "content_hash": item["validated_content_hash"], "step_count": len(steps),
+                        })
+                        result = OperationResult(tool_id, "completed", data)
                 elif tool_id == "agent.skill_read":
                     skill_id = decision["arguments"]["skill_id"]
                     item = next((
                         value for value in self.skill_store.list()
                         if isinstance(value, dict) and value.get("skill_id") == skill_id
-                        and value.get("status") == "approved"
-                        and not bool(value.get("review_required"))
+                        and approved_content(value)
                     ), None)
                     if item is None:
                         result = type("ProgressResult", (), {
