@@ -76,7 +76,7 @@ _APPLICATION_HINTS: dict[str, tuple[str, ...]] = {
 
 _WORKSPACE_READ_IDS = {
     "workspace.list_files", "workspace.inspect_file", "workspace.search_files",
-    "workspace.search_text", "workspace.read_text",
+    "workspace.search_text", "workspace.read_text", "workspace.read_document",
 }
 _WORKSPACE_WRITE_IDS = {
     "workspace.create_artifact", "workspace.create_file", "workspace.edit_file",
