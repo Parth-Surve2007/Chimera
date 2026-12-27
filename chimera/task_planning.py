@@ -626,8 +626,65 @@ class OutcomeTaskStore(TaskStore):
             if item["status"] not in {"completed", "skipped"}
         ]
 
+    def _resolved_edit_conflicts(self, task_id: str) -> set[str]:
+        """Keep rejected preflights in history, never as completion evidence.
+
+        An edit stopped before approval can be superseded by the same patch
+        after verified inspection and separately approved execution. Derive
+        this from current verification rows so revoked evidence fails closed.
+        """
+        conflicts = {}
+        inspected = {}
+        resolved = set()
+        for step in self.steps(task_id):
+            tool = step["tool"]
+            if tool not in {"workspace.edit_file", "workspace.inspect_file"}:
+                continue
+            try:
+                args = json.loads(step["arguments"] or "{}")
+                result = json.loads(step["result"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(args, dict) or not isinstance(result, dict):
+                continue
+            path = args.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            patch = (path, args.get("old_text"), args.get("new_text"))
+            key = step["step_id"]
+            if tool == "workspace.edit_file":
+                if not all(isinstance(field, str) for field in patch):
+                    continue
+                if (step["status"] == "blocked" and not step["approval_required"]
+                        and result.get("conflict") is True
+                        and result.get("expected_sha256") == args.get("expected_sha256")):
+                    conflicts.setdefault(patch, []).append(key)
+                    inspected.pop(path, None)
+                    continue
+            if not conflicts or step["status"] != "completed":
+                continue
+            check = self.verification_for_step(task_id, key) or {}
+            if check.get("status") != "verified" or check.get("verifier_id") != tool + ".postcondition":
+                continue
+            evidence = check.get("evidence", {})
+            if tool == "workspace.inspect_file":
+                digest = evidence.get("sha256")
+                if isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest):
+                    inspected[path] = digest
+            else:
+                before = inspected.pop(path, None)
+                if (before and step["approval_required"]
+                        and args.get("expected_sha256") == before == evidence.get("sha256_before")
+                        and evidence.get("sha256") == result.get("sha256")
+                        and evidence.get("sha256") and before != evidence["sha256"]):
+                    resolved.update(conflicts.pop(patch, []))
+        return resolved
+
     def completion_blockers(self, task_id):
         blockers = super().completion_blockers(task_id)
+        if any(b.get("tool") == "workspace.edit_file" and b["status"] == "blocked" for b in blockers):
+            resolved = self._resolved_edit_conflicts(task_id)
+            blockers = [b for b in blockers if b["kind"] != "step" or b["id"] not in resolved]
         blockers.extend(self.plan_blockers(task_id))
         return blockers
 
