@@ -1050,6 +1050,7 @@ class AgentRuntime:
             "create_artifact": {"name": str, "content": str},
             "create_file": {"path": str, "content": str},
             "edit_file": {"path": str, "expected_sha256": str, "old_text": str, "new_text": str},
+            "read_workbook": {"path": str, "sheet": str, "start_row": int, "start_column": int, "limit": int},
             "create_workbook": {"path": str, "recipe_json": str},
             "create_document": {"path": str, "title": str, "content": str},
             "create_pdf": {"path": str, "title": str, "content": str},
