@@ -8,6 +8,7 @@ shell, global hook, or background-window injection path.
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import hashlib
 import math
 import os
@@ -388,17 +389,15 @@ class ScopedWindowsInputBackend:
 
         native = self._native()
         left, top, right, bottom = rect
-        mapped = [
-            (round(left + x * (right - left)), round(top + y * (bottom - top)))
-            for x, y in normalized
-        ]
-        mapped_strokes = [
-            [
-                (round(left + x * (right - left)), round(top + y * (bottom - top)))
-                for x, y in path
-            ]
-            for path in normalized_strokes
-        ]
+        def map_point(point):
+            x, y = point
+            # Win32 RECT excludes right and bottom. Rounding a point on
+            # a small control must not hit the neighboring control.
+            return (min(right - 1, round(left + x * (right - left))),
+                    min(bottom - 1, round(top + y * (bottom - top))))
+
+        mapped = [map_point(point) for point in normalized]
+        mapped_strokes = [[map_point(point) for point in path] for path in normalized_strokes]
         with self.lock:
             if not native.window_exists(hwnd) or native.window_pid(hwnd) != expected_pid:
                 return ScopedInputResult("blocked", False, False, "HWND no longer belongs to the authorized process", action).to_dict()
@@ -481,7 +480,7 @@ class ScopedWindowsInputBackend:
                 elif action == "scroll":
                     move(mapped[0])
                     guard()
-                    native.send_mouse_wheel(scroll_steps if scroll_direction == "down" else -scroll_steps)
+                    native.send_mouse_wheel(scroll_steps if scroll_direction == "up" else -scroll_steps)
                     events += 1
                 elif action == "type_text":
                     # The target has already been focused through UIA. Emit

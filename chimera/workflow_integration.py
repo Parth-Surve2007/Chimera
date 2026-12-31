@@ -5,9 +5,9 @@ never calls connector handlers or workspace tools directly.
 """
 from __future__ import annotations
 
+from .database import transaction
 import json
 import re
-import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -277,7 +277,7 @@ class AgenticWorkflowOrchestrator:
                 self.task_store.transition(plan.task_id, "paused")
                 session_state = "idle"
 
-            with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+            with transaction(self.agent_runtime.store.db_path) as db:
                 pending = db.execute(
                     "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
                     (task.session_id,),
@@ -337,7 +337,7 @@ class AgenticWorkflowOrchestrator:
         self.workspace = workspace
         self.task_store.transition(plan.task_id, "running")
         self.agent_runtime._tasks[task.session_id] = plan.task_id
-        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+        with transaction(self.agent_runtime.store.db_path) as db:
             db.execute(
                 "UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?",
                 (_now(), task.session_id),
@@ -623,7 +623,7 @@ class AgenticWorkflowOrchestrator:
             self.task_store.transition(plan.task_id, "blocked")
             resume_available = False
 
-        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+        with transaction(self.agent_runtime.store.db_path) as db:
             pending = db.execute(
                 "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
                 (task.session_id,),
@@ -768,7 +768,7 @@ class AgenticWorkflowOrchestrator:
             task_status = "blocked"
             resume_available = False
         self.task_store.transition(plan.task_id, task_status)
-        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+        with transaction(self.agent_runtime.store.db_path) as db:
             pending = db.execute(
                 "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
                 (task.session_id,),
@@ -831,11 +831,16 @@ class AgenticWorkflowOrchestrator:
         )
         self.task_store.transition(task_id, "running")
         self.agent_runtime._tasks[session_id] = task_id
-        plan = self.planner.create_plan(
-            task_id=task_id, objective=objective.strip(),
-            workspace=self.workspace, mode=active_mode,
-        )
-        self.plan_store.save_plan(plan)
+        try:
+            plan = self.planner.create_plan(
+                task_id=task_id, objective=objective.strip(),
+                workspace=self.workspace, mode=active_mode,
+            )
+            self.plan_store.save_plan(plan)
+        except Exception:
+            self.task_store.transition(task_id, "failed")
+            self.agent_runtime._tasks.pop(session_id, None)
+            raise
         self.agent_runtime._record(session_id, "workflow.created", {
             "plan_id": plan.plan_id, "task_id": task_id, "objective": objective.strip(),
         })
@@ -877,7 +882,7 @@ class AgenticWorkflowOrchestrator:
         self.task_store.transition(task_id, task_state)
         if status != "awaiting_approval":
             session_state = "idle" if status in {"completed", "blocked", "failed", "cancelled", "recovery_required", "interrupted"} else status
-            with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+            with transaction(self.agent_runtime.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state=?,updated_at=? WHERE session_id=?", (session_state, _now(), session_id))
             self.agent_runtime._tasks.pop(session_id, None)
 
@@ -1222,10 +1227,12 @@ class AgenticWorkflowOrchestrator:
             raise ValueError(f"unsupported or unresolved workflow placeholder for {key}: {value}")
         return resolved
 
-    def approve_pending(self, session_id: str, approved: bool) -> dict[str, Any]:
+    def approve_pending(self, session_id: str, approved: bool, *, expected=None) -> dict[str, Any]:
         pending = self.agent_runtime.store.pending_tool(session_id)
         if not pending:
             raise ValueError("no pending workflow approval")
+        if expected is not None and pending != expected:
+            raise ValueError("approval changed since review")
         match = re.fullmatch(r"wf:([0-9a-f]+):([0-9a-f]+):([0-9a-f]+)", pending.get("invocation_id", ""))
         if not match:
             raise ValueError("pending action does not belong to a workflow")
@@ -1236,13 +1243,19 @@ class AgenticWorkflowOrchestrator:
         step = next((item for item in plan.steps if item.step_id == step_id), None)
         if step is None or step.execution_state != StepState.AWAITING_APPROVAL:
             raise ValueError("workflow step is no longer awaiting approval")
+        task = self.task_store.get(plan.task_id)
+        if (not task or task.session_id != session_id or pending["turn_id"] != plan_id
+                or step.invocation_id != pending["invocation_id"]
+                or self._tool_id(step) != pending["tool"]
+                or (step.result_data or {}).get("arguments") != pending["arguments"]):
+            raise ValueError("approval no longer matches the stored workflow step")
         self.agent_runtime._tasks[session_id] = plan.task_id
 
         if not approved:
-            self.agent_runtime.store.clear_pending_tool(session_id)
+            self.agent_runtime._claim_approval(pending)
             self.agent_runtime.store.add_message(session_id, "tool", json.dumps({
                 "invocation_id": pending["invocation_id"], "tool": pending["tool"],
-                "status": "denied", "error": "operator denied workflow action",
+                "arguments": pending["arguments"], "status": "denied", "error": "operator denied workflow action",
             }, separators=(",", ":")))
             self.agent_runtime._record(session_id, "tool.permission.denied", {
                 "turn_id": plan_id, "invocation_id": pending["invocation_id"],
@@ -1256,11 +1269,12 @@ class AgenticWorkflowOrchestrator:
         else:
             result = self.agent_runtime.execute_workflow_tool(
                 session_id, pending["tool"], pending["arguments"],
-                plan_id=plan_id, invocation_id=pending["invocation_id"], approved=True,
+                plan_id=plan_id, invocation_id=pending["invocation_id"], approved=True, expected=pending,
             )
             if result.get("status") == "completed":
                 verification = self.verifier.verify(step.capability, step.tool or "", result, step.expected_output)
                 if verification.status == "failed":
+                    step.verification_status = "failed"
                     step.execution_state = StepState.FAILED
                     step.error = verification.reason or "approved step failed verification"
                 else:

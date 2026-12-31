@@ -7,6 +7,7 @@ recorded against the same durable task.
 """
 from __future__ import annotations
 
+from .database import transaction
 import json
 import re
 import sqlite3
@@ -29,7 +30,7 @@ class OutcomeTaskStore(TaskStore):
 
     def __init__(self, db_path: Path):
         super().__init__(db_path)
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS agent_task_plans (
@@ -209,7 +210,7 @@ class OutcomeTaskStore(TaskStore):
             raise ValueError("plan rationale must be a string of at most 800 characters")
         cleaned = self._normalise_definitions(steps)
 
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             previous = self._active_plan_row(db, task_id)
@@ -326,7 +327,7 @@ class OutcomeTaskStore(TaskStore):
         if self.get(task_id) is None:
             raise KeyError("task not found")
         self._recover_missing_verifications(task_id)
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             plan = self._active_plan_row(db, task_id)
             if plan is None:
                 return {"task_id": task_id, "plan": None, "ready_steps": [], "execution_evidence": []}
@@ -423,7 +424,7 @@ class OutcomeTaskStore(TaskStore):
             if not evidence_ids:
                 raise ValueError("completed plan steps require IDs of successful tool executions")
 
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             plan = self._active_plan_row(db, task_id)
@@ -567,7 +568,7 @@ class OutcomeTaskStore(TaskStore):
             raise ValueError("source_event_id must be non-empty text of at most 128 characters")
         verification_id = uuid.uuid4().hex
         created_at = _now()
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             if source_event_id is not None:
                 existing = db.execute(
@@ -607,7 +608,7 @@ class OutcomeTaskStore(TaskStore):
 
     def verification_for_step(self, task_id: str, execution_step_id: str) -> dict[str, Any] | None:
         """Return the latest append-only verification result for one task step."""
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute(
                 "SELECT verification_id,status,verifier_id,evidence,reason,created_at "
                 "FROM agent_task_verifications WHERE task_id=? AND execution_step_id=? "
@@ -631,7 +632,7 @@ class OutcomeTaskStore(TaskStore):
 
     def _recover_missing_verifications(self, task_id: str) -> None:
         """Rebuild verification rows from durable completion events after a crash."""
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(
                 "SELECT e.event_id,e.payload FROM agent_task_events e "
                 "WHERE e.task_id=? AND e.event_type='tool.completed' "
@@ -650,7 +651,7 @@ class OutcomeTaskStore(TaskStore):
             invocation_id = payload.get("invocation_id")
             if not isinstance(verification, dict) or not invocation_id:
                 continue
-            with sqlite3.connect(self.db_path) as db:
+            with transaction(self.db_path) as db:
                 step = db.execute(
                     "SELECT s.step_id,s.status,s.tool FROM agent_task_steps s "
                     "WHERE s.task_id=? AND s.invocation_id=? "
@@ -730,7 +731,7 @@ class OutcomeTaskStore(TaskStore):
             else:
                 before = inspected.pop(path, None)
                 if (before and step["approval_required"]
-                        and args.get("expected_sha256") == before == evidence.get("sha256_before")
+                        and str(args.get("expected_sha256")).casefold() == before == evidence.get("sha256_before")
                         and evidence.get("sha256") == result.get("sha256")
                         and evidence.get("sha256") and before != evidence["sha256"]):
                     resolved.update(conflicts.pop(patch, []))
@@ -756,7 +757,7 @@ class OutcomeTaskStore(TaskStore):
     def apply_runtime_event(self, task_id, runtime_event_id, event_type, payload):
         tool_id = str(payload.get("tool") or "")
         if tool_id.startswith("agent.plan_"):
-            with sqlite3.connect(self.db_path) as db:
+            with transaction(self.db_path) as db:
                 if db.execute(
                     "SELECT 1 FROM agent_task_processed_events WHERE runtime_event_id=?",
                     (runtime_event_id,),
@@ -768,7 +769,7 @@ class OutcomeTaskStore(TaskStore):
                     (runtime_event_id, task_id),
                 )
             return
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             already_processed = db.execute(
                 "SELECT 1 FROM agent_task_processed_events WHERE runtime_event_id=?",
                 (runtime_event_id,),

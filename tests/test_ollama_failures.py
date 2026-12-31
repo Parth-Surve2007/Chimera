@@ -112,3 +112,11 @@ class OllamaFailures(unittest.TestCase):
         resumed = runtime.send(sid, "resume task " + result["task_id"])
         self.assertEqual(resumed["status"], "completed", resumed)
         self.assertEqual(len(runtime.task_store.steps(result["task_id"])), 1)
+
+    def test_malformed_model_messages_raise_provider_error(self):
+        from chimera.providers.errors import ProviderMalformedResponseError
+        for message in ({"tool_calls": {"name": "x"}}, {"tool_calls": [{"function": None}]},
+                        {"content": " "}, {"content": False}):
+            self.http.return_value = response(**message)
+            with self.assertRaises(ProviderMalformedResponseError):
+                self.provider.decide(self.messages, self.catalog)

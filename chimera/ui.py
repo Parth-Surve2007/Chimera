@@ -154,7 +154,6 @@ class MainWindow:
         page.fonts = {"ChimeraDots": str(font)} if font.exists() else {}
         self.logo_font_family = "ChimeraDots" if font.exists() else "Segoe UI"
         self.task_busy = False; self.model_verifying = False; self.local_verification = None; self.model_boot_status = "checking"; self.last_turn_notice = None; self.pending_request = None; self.pending_session_id = None; self.pending_questions = (); self.pending_state = None; self.pending_reason = ""
-        self.clarification_field = ft.TextField(multiline=True, min_lines=3, max_lines=6, hint_text="Answer the clarification questions...", hint_style=ft.TextStyle(color=MUTED), bgcolor=BG, color=TEXT, border_color=BORDER, focused_border_color=FOCUS, border_radius=8, expand=True)
         self.task_field = ft.TextField(multiline=True, min_lines=3, max_lines=8, hint_text="Give Chimera the outcome. Keep talking as it works...", hint_style=ft.TextStyle(color=MUTED), bgcolor="#0A0A0A", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, border_radius=11, expand=True, text_size=14)
         self.agent_store = AgentSessionStore(registry.data_dir / "chimera.db")
         self.goal_store = GoalStore(registry.data_dir / "chimera.db")
@@ -452,6 +451,7 @@ class MainWindow:
             self._page_heading("Built-in toolkit", f"{len(BUILTIN_CAPABILITIES)} first-party capability groups are registered with the app.", eyebrow="READY WITHOUT EXTRA INSTALLS"),
             *self._builtin_capability_cards(),
             self._page_heading("Capability review queue", "Custom proposals stay separate from built-in tools. Nothing is silently promoted or marked accepted.", eyebrow="CUSTOM CAPABILITIES"),
+            *self._clarification_controls(),
             self._candidate_list(),
         ])
 
@@ -1163,8 +1163,6 @@ class MainWindow:
         except Exception as exc: return ft.Text(str(exc), color=TEXT)
         if not candidates: return ft.Text("No persisted candidates.", color=MUTED)
         return ft.Column([ft.Container(ft.Row([ft.Column([ft.Text(c.name, color=TEXT), ft.Text(c.candidate_id, color=MUTED, size=10)], expand=True), ft.Text(_upper(c.status), color=SECONDARY, size=10), ft.TextButton("INSPECT", on_click=lambda e, c=c: self._inspect(c), style=ft.ButtonStyle(color=TEXT))]), padding=ft.Padding.symmetric(vertical=12), border=ft.Border.only(bottom=ft.BorderSide(1, BORDER))) for c in candidates], spacing=0)
-    def _inspect(self, c):
-        self.selected = c; self._set([ft.Text(f"CANDIDATE / {c.candidate_id}", size=18, color=TEXT), ft.Text(f"{c.name}\nSTATE: {c.status}\nTASK: {c.task}\nMANIFEST: {c.digest or 'UNVERIFIED'}\nACCEPTANCE APPROVAL: {c.acceptance_approved}\n\nStatic verification is not behavioral verification. Candidate code is never executed during review.", color=SECONDARY), ft.Row([ft.TextButton("VERIFY", on_click=lambda e: self._action(lambda: self.review.verify(c.candidate_id)), style=ft.ButtonStyle(color=TEXT)), ft.TextButton("APPROVE ACCEPTANCE", on_click=lambda e: self._action(lambda: self.review.approve_acceptance(c.candidate_id)), style=ft.ButtonStyle(color=TEXT)), ft.TextButton("ACCEPT", on_click=lambda e: self._action(lambda: self.review.accept(c.candidate_id), True), style=ft.ButtonStyle(color=TEXT))])])
     def _action(self, action, refresh=False):
         try: action(); self._toast("Completed through ReviewService."); self._show_capabilities() if refresh else None
         except Exception as exc: self._toast(f"Action failed: {exc}")
@@ -1299,9 +1297,6 @@ class MainWindow:
         except Exception as exc:
             self._toast(f"Application authorization failed: {exc}")
 
-    def _show_runs(self, e=None):
-        self.active_page = "runs"
-        self._set([ft.Text("RUNS", size=18, color=TEXT), ft.Text("No executions recorded.", color=MUTED)])
     def _show_settings(self, e=None):
         self.active_page = "model"
         config = self.local_provider.config
@@ -2861,7 +2856,7 @@ class MainWindow:
                     self.agent_runtime, self.agent_runtime.task_store, self.workspace_path
                 )
                 result = await asyncio.to_thread(
-                    orchestrator.approve_pending, session_id, approved
+                    orchestrator.approve_pending, session_id, approved, expected=pending
                 )
                 if self.agent_session_id != session_id:
                     return
@@ -2900,12 +2895,26 @@ class MainWindow:
         self.task_busy = True
         try:
             self._toast("Planning with the local model and executing trusted workspace tools...")
-            data_dir = self.registry.data_dir; output = getattr(self, "pending_execution_output", None) or (data_dir / "executions" / "workspace-artifacts" / __import__("uuid").uuid4().hex)
-            result = await asyncio.to_thread(execute_objective, objective, self.workspace_path, output, LocalModelProvider(config_from_env()), approve_writes, getattr(self, "pending_execution_plan", None))
-            if result.get("status") == "awaiting_approval": self.pending_execution_plan = result.get("plan"); self.pending_execution_output = output
-            elif result.get("status") == "completed": self.pending_execution_plan = None
-            (output / "execution-trace.json").parent.mkdir(parents=True, exist_ok=True)
-            (output / "execution-trace.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+            workspace = Path(self.workspace_path).resolve()
+            scope = (workspace, objective)
+            plan = None
+            if approve_writes:
+                plan = getattr(self, "pending_execution_plan", None)
+                if not plan or getattr(self, "pending_execution_scope", None) != scope:
+                    return self._toast("Review a new plan for the current workspace and objective.")
+                output = self.pending_execution_output
+            else:
+                output = self.registry.data_dir / "executions" / "workspace-artifacts" / __import__("uuid").uuid4().hex
+            self.pending_execution_plan = self.pending_execution_output = self.pending_execution_scope = None
+            artifacts = output if output.resolve().is_relative_to(workspace) else workspace / ".chimera-agent-artifacts" / output.name
+            result = await asyncio.to_thread(
+                execute_objective, objective, workspace, output, LocalModelProvider(config_from_env()),
+                approve_writes, plan, artifact_output=artifacts,
+            )
+            if result.get("status") == "awaiting_approval":
+                self.pending_execution_plan = result.get("plan")
+                self.pending_execution_output = output
+                self.pending_execution_scope = scope
             self._toast(f"Workspace execution {result.get('status')}: {len(result.get('operations', []))} operations")
             self._show_runs()
         except Exception as exc: self._toast(f"Workspace execution failed: {exc}")
@@ -2946,20 +2955,61 @@ class MainWindow:
         if getattr(self, "drawer", None):
             self.drawer.visible = False
         self._show_overview()
+    def _clarification_controls(self):
+        if not self.pending_session_id:
+            return []
+        if self.pending_state != "pending":
+            return [ft.Text(self.pending_reason, color=ACCENT)]
+        controls = [ft.Text(self.pending_request, color=TEXT)]
+        fields = getattr(self, "_clarification_fields", {})
+        self._clarification_fields = {}
+        for question in self.pending_questions:
+            key = question.question_id
+            field = fields.get(key)
+            if field is None:
+                field = ft.TextField(multiline=True, min_lines=1, max_lines=5)
+            self._clarification_fields[key] = field
+            controls.extend([ft.Text(question.question, color=TEXT), field])
+        return [*controls, self._button("SUBMIT ANSWERS", self._submit_task)]
+
     async def _submit_task(self, e=None):
-        if self.pending_session_id and self.pending_state != "pending": return self._toast("This continuation requires recovery reconciliation before answers can be submitted.")
-        if self.task_busy: return self._toast("A request is already being analyzed.")
+        if self.pending_session_id and self.pending_state != "pending":
+            return self._toast("This continuation requires recovery reconciliation before answers can be submitted.")
+        if self.task_busy:
+            return self._toast("A request is already being analyzed.")
         request = self.pending_request or (self.task_field.value or "").strip()
-        if not request: return self._toast("Describe a capability request first.")
-        clarifications = {"answers": self.clarification_field.value.strip()} if self.pending_request else None
+        if not request:
+            return self._toast("Describe a capability request first.")
+        answers = {}
+        if self.pending_session_id:
+            fields = getattr(self, "_clarification_fields", {})
+            for question in self.pending_questions:
+                key = question.question_id
+                value = (getattr(fields.get(key), "value", "") or "").strip()
+                if not value:
+                    return self._toast("Answer each pending question before submitting.")
+                answers[key] = value
+            if not answers:
+                return self._toast("No pending questions were available.")
         self.task_busy = True
         try:
-            self._toast("Analyzing with the configured local model...")
-            workflow = CapabilityWorkflow(LocalModelProvider(config_from_env()), self.registry.data_dir / "candidates", registry=self.registry)
-            result = await asyncio.to_thread(workflow.resume_clarification, self.pending_session_id, {q.question_id: self.clarification_field.value.strip()} if self.pending_session_id else {}) if self.pending_session_id else await asyncio.to_thread(workflow.run, request, clarifications)
-            if result.state == "needs_clarification": self.pending_request, self.pending_questions, self.pending_session_id = request, result.readiness.questions, result.clarification_session_id
-            else: self.pending_request, self.pending_questions, self.pending_session_id = None, (), None
-            self._toast(result.message); self._show_overview() if result.state == "needs_clarification" else self._show_capabilities()
+            workflow = CapabilityWorkflow(LocalModelProvider(config_from_env()),
+                                          self.registry.data_dir / "candidates", registry=self.registry)
+            if self.pending_session_id:
+                result = await asyncio.to_thread(workflow.resume_clarification, self.pending_session_id, answers)
+            else:
+                result = await asyncio.to_thread(workflow.run, request, None)
+            self._clarification_fields = {}
+            if result.state == "needs_clarification":
+                self.pending_request = request
+                self.pending_questions = result.readiness.questions
+                self.pending_session_id = result.clarification_session_id
+                self.pending_state = "pending"
+            else:
+                self.pending_request, self.pending_questions = None, ()
+                self.pending_session_id, self.pending_state = None, None
+            self._toast(result.message)
+            self._show_capabilities()
         except Exception as exc:
             self._toast(f"Workflow failed: {exc}")
         finally:

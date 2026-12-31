@@ -72,18 +72,18 @@ class EvidenceScopeTests(unittest.TestCase):
             self.finish("second", self.proof())
 
     def test_crash_recovery_cannot_override_a_later_rejection(self):
-        import sqlite3
+        from chimera.database import transaction
         self.start("first")
         key = self.store.add_step(self.task, "Read", self.tool)
         self.store.step_transition(key, "completed", invocation_id="one")
-        with sqlite3.connect(self.db) as db:
+        with transaction(self.db) as db:
             self.store._event(db, self.task, "tool.completed", {
                 "tool": self.tool, "invocation_id": "one", "status": "completed",
                 "verification": {"status": "verified", "verifier_id": "fixture.observed"},
             })
         self.store.read_plan(self.task)
         self.assertEqual(self.store.verification_for_step(self.task, key)["status"], "verified")
-        with sqlite3.connect(self.db) as db:
+        with transaction(self.db) as db:
             db.execute("UPDATE agent_task_verifications SET source_event_id=NULL")
         self.check(key, "failed")
         self.store.read_plan(self.task)

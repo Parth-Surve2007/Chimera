@@ -1,6 +1,7 @@
 """Durable task and step state for the existing AgentRuntime tool lifecycle."""
 from __future__ import annotations
-import json, sqlite3, uuid
+from .database import transaction
+import json, uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +19,7 @@ class Task:
 class TaskStore:
     def __init__(self, db_path: Path):
         self.db_path=Path(db_path); self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS agent_tasks(task_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,objective TEXT NOT NULL,mode TEXT NOT NULL,status TEXT NOT NULL,provider TEXT,model TEXT,created_at TEXT NOT NULL,completed_at TEXT);
             CREATE TABLE IF NOT EXISTS agent_task_steps(step_id TEXT PRIMARY KEY,task_id TEXT NOT NULL,position INTEGER NOT NULL,description TEXT NOT NULL,tool TEXT,arguments TEXT,result TEXT,status TEXT NOT NULL,approval_required INTEGER NOT NULL DEFAULT 0,invocation_id TEXT,error TEXT,updated_at TEXT NOT NULL);
@@ -30,19 +31,19 @@ class TaskStore:
     def create(self, session_id, objective, mode="plan", provider=None, model=None):
         if mode not in {"plan","build"}: raise ValueError("task mode must be plan or build")
         task_id=uuid.uuid4().hex; now=_now()
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("INSERT INTO agent_tasks VALUES(?,?,?,?,?,?,?,?,?)",(task_id,session_id,objective,mode,"draft",provider,model,now,None)); self._event(db,task_id,"task.created",{"mode":mode})
         return task_id
     def get(self, task_id):
-        with sqlite3.connect(self.db_path) as db: row=db.execute("SELECT task_id,session_id,objective,mode,status,provider,model,created_at,completed_at FROM agent_tasks WHERE task_id=?",(task_id,)).fetchone()
+        with transaction(self.db_path) as db: row=db.execute("SELECT task_id,session_id,objective,mode,status,provider,model,created_at,completed_at FROM agent_tasks WHERE task_id=?",(task_id,)).fetchone()
         return Task(*row) if row else None
     def latest_for_session(self, session_id):
-        with sqlite3.connect(self.db_path) as db: row=db.execute("SELECT task_id FROM agent_tasks WHERE session_id=? ORDER BY created_at DESC LIMIT 1",(session_id,)).fetchone()
+        with transaction(self.db_path) as db: row=db.execute("SELECT task_id FROM agent_tasks WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",(session_id,)).fetchone()
         return self.get(row[0]) if row else None
 
     def active_for_session(self, session_id):
         """Return the newest unresolved task; terminal tasks are never resumed."""
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute(
                 "SELECT task_id FROM agent_tasks WHERE session_id=? "
                 "AND status IN ('draft','ready','running','waiting_approval','blocked') "
@@ -53,7 +54,7 @@ class TaskStore:
 
     def paused_for_session(self, session_id):
         """Return the most recently paused task for an explicit resume request."""
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute(
                 "SELECT task_id FROM agent_tasks WHERE session_id=? AND status='paused' "
                 "ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -65,7 +66,7 @@ class TaskStore:
         """Return recent paused tasks so the runtime can find work across conversations."""
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("paused task limit must be between 1 and 500")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(
                 "SELECT task_id FROM agent_tasks WHERE status='paused' "
                 "ORDER BY created_at DESC, rowid DESC LIMIT ?",
@@ -91,7 +92,7 @@ class TaskStore:
         if source_session_id == target_session_id:
             raise ValueError("task is already attached to this conversation")
 
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             task_row = db.execute(
                 "SELECT session_id, mode, status FROM agent_tasks WHERE task_id=?",
@@ -247,20 +248,20 @@ class TaskStore:
         task=self.get(task_id)
         if not task: raise KeyError("task not found")
         completed=_now() if status in {"completed","failed","cancelled"} else None
-        with sqlite3.connect(self.db_path) as db: db.execute("UPDATE agent_tasks SET status=?,completed_at=? WHERE task_id=?",(status,completed,task_id)); self._event(db,task_id,"task.state",{"status":status})
+        with transaction(self.db_path) as db: db.execute("UPDATE agent_tasks SET status=?,completed_at=? WHERE task_id=?",(status,completed,task_id)); self._event(db,task_id,"task.state",{"status":status})
     def add_step(self, task_id, description, tool=None, arguments=None, approval_required=False):
         task=self.get(task_id)
         if not task: raise KeyError("task not found")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             position=db.execute("SELECT COALESCE(MAX(position),0)+1 FROM agent_task_steps WHERE task_id=?",(task_id,)).fetchone()[0]; step_id=uuid.uuid4().hex
             db.execute("INSERT INTO agent_task_steps VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(step_id,task_id,position,description,tool,json.dumps(arguments or {},separators=(",",":")),None,"pending",int(approval_required),None,None,_now()))
         return step_id
     def steps(self, task_id):
-        with sqlite3.connect(self.db_path) as db: rows=db.execute("SELECT step_id,position,description,tool,arguments,result,status,approval_required,invocation_id,error,updated_at FROM agent_task_steps WHERE task_id=? ORDER BY position",(task_id,)).fetchall()
+        with transaction(self.db_path) as db: rows=db.execute("SELECT step_id,position,description,tool,arguments,result,status,approval_required,invocation_id,error,updated_at FROM agent_task_steps WHERE task_id=? ORDER BY position",(task_id,)).fetchall()
         return [dict(zip(("step_id","position","description","tool","arguments","result","status","approval_required","invocation_id","error","updated_at"),row)) for row in rows]
     def step_transition(self, step_id, status, result=None, error=None, invocation_id=None):
         if status not in STEP_STATES: raise ValueError("invalid step state")
-        with sqlite3.connect(self.db_path) as db: db.execute("UPDATE agent_task_steps SET status=?,result=?,error=?,invocation_id=?,updated_at=? WHERE step_id=?",(status,json.dumps(result) if result is not None else None,error,invocation_id,_now(),step_id))
+        with transaction(self.db_path) as db: db.execute("UPDATE agent_task_steps SET status=?,result=?,error=?,invocation_id=?,updated_at=? WHERE step_id=?",(status,json.dumps(result) if result is not None else None,error,invocation_id,_now(),step_id))
 
     def write_todos(self, task_id, todos):
         """Persist a bounded checklist; unchanged items retain stable IDs."""
@@ -286,7 +287,7 @@ class TaskStore:
         if active > 1:
             raise ValueError("only one todo may be in_progress at a time")
         now = _now()
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 "SELECT todo_id,content,status FROM agent_task_todos WHERE task_id=?", (task_id,)
@@ -326,13 +327,13 @@ class TaskStore:
         if not include_cancelled:
             query += " AND status!='cancelled'"
         query += " ORDER BY position,created_at,todo_id"
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(query, (task_id,)).fetchall()
         keys = ("todo_id","position","content","status","created_at","updated_at")
         return [dict(zip(keys, row)) for row in rows]
 
     def apply_runtime_event(self, task_id, runtime_event_id, event_type, payload):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             if db.execute("SELECT 1 FROM agent_task_processed_events WHERE runtime_event_id=?", (runtime_event_id,)).fetchone(): return
             self._event(db, task_id, event_type, payload); db.execute("INSERT INTO agent_task_processed_events VALUES(?,?)", (runtime_event_id, task_id))
             invocation = payload.get("invocation_id")
@@ -346,6 +347,12 @@ class TaskStore:
                 db.execute(
                     "UPDATE agent_task_steps SET status='waiting_approval',approval_required=1,error=NULL,updated_at=? "
                     "WHERE task_id=? AND invocation_id=?",
+                    (_now(), task_id, invocation),
+                )
+            elif invocation and event_type == "tool.permission.cancelled":
+                db.execute(
+                    "UPDATE agent_task_steps SET status='cancelled',updated_at=? "
+                    "WHERE task_id=? AND invocation_id=? AND status='waiting_approval'",
                     (_now(), task_id, invocation),
                 )
             elif invocation and event_type == "tool.permission.denied":

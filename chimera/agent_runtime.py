@@ -6,10 +6,10 @@ ordinary text; registered tools will be added behind an explicit protocol.
 """
 from __future__ import annotations
 
+from .database import transaction
 import json
 import os
 import hashlib
-import sqlite3
 import uuid
 import threading
 import weakref
@@ -76,7 +76,7 @@ class AgentSessionStore:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -141,15 +141,16 @@ class AgentSessionStore:
             )
 
     def create_session(self, workspace: Path | None, model: str | None, mode: str = "plan", title: str = "New conversation") -> str:
+        workspace = Path(workspace).expanduser().resolve() if workspace else None
         session_id = uuid.uuid4().hex
         now = _now()
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("INSERT INTO agent_sessions VALUES (?,?,?,?,?,?,?,?)", (session_id, str(workspace) if workspace else None, title, model, mode, "idle", now, now))
             self._event(db, session_id, "session.created", {"workspace": str(workspace) if workspace else None, "mode": mode})
         return session_id
 
     def session(self, session_id: str) -> dict | None:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute("SELECT session_id,workspace,title,model,mode,state,created_at,updated_at FROM agent_sessions WHERE session_id=?", (session_id,)).fetchone()
         if not row:
             return None
@@ -176,7 +177,7 @@ class AgentSessionStore:
             raise ValueError("a sub-agent cannot own itself")
         if type(ordinal) is not int or not 1 <= ordinal <= MAX_SUBAGENTS_PER_DELEGATION:
             raise ValueError("sub-agent ordinal is outside the supported bound")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             parent = db.execute(
                 "SELECT workspace FROM agent_sessions WHERE session_id=?",
@@ -222,7 +223,7 @@ class AgentSessionStore:
             )
 
     def subagent_for_session(self, child_session_id: str) -> dict | None:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute(
                 "SELECT child_session_id,parent_session_id,parent_task_id,delegation_id,ordinal,status,created_at,completed_at "
                 "FROM agent_subagents WHERE child_session_id=?",
@@ -239,14 +240,14 @@ class AgentSessionStore:
     def is_subagent(self, session_id: str | None) -> bool:
         if not isinstance(session_id, str) or not session_id:
             return False
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             return db.execute(
                 "SELECT 1 FROM agent_subagents WHERE child_session_id=?",
                 (session_id,),
             ).fetchone() is not None
 
     def active_subagents(self, parent_session_id: str) -> list[str]:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(
                 "SELECT child_session_id FROM agent_subagents "
                 "WHERE parent_session_id=? AND status='running' ORDER BY ordinal",
@@ -255,7 +256,7 @@ class AgentSessionStore:
         return [row[0] for row in rows]
 
     def subagent_count_for_task(self, parent_task_id: str) -> int:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             return int(db.execute(
                 "SELECT COUNT(*) FROM agent_subagents WHERE parent_task_id=?",
                 (parent_task_id,),
@@ -264,7 +265,7 @@ class AgentSessionStore:
     def update_subagent_status(self, child_session_id: str, status: str) -> None:
         if status not in {"running", "completed", "failed", "blocked", "cancelled"}:
             raise ValueError("unsupported sub-agent status")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             cursor = db.execute(
                 "UPDATE agent_subagents SET status=?,completed_at=? WHERE child_session_id=?",
                 (status, _now() if status != "running" else None, child_session_id),
@@ -280,9 +281,9 @@ class AgentSessionStore:
         )
         args: list[object] = []
         if workspace is not None:
-            query += " AND workspace=?"; args.append(str(workspace))
+            query += " AND workspace=?"; args.append(str(Path(workspace).expanduser().resolve()))
         query += " ORDER BY updated_at DESC LIMIT ?"; args.append(max(1, min(limit, 200)))
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(query, args).fetchall()
         keys = ("session_id", "workspace", "title", "model", "mode", "state", "created_at", "updated_at")
         return [dict(zip(keys, row)) for row in rows]
@@ -292,7 +293,10 @@ class AgentSessionStore:
         path = Path(workspace).expanduser().resolve()
         if not path.is_dir():
             raise ValueError("workspace must be an existing directory")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM agent_pending_tools WHERE session_id=?", (session_id,)).fetchone():
+                raise ValueError("Cannot move a pending action to another workspace")
             cursor = db.execute(
                 "UPDATE agent_sessions SET workspace=?, updated_at=? WHERE session_id=?",
                 (str(path), _now(), session_id),
@@ -306,7 +310,7 @@ class AgentSessionStore:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("message content must be non-empty")
         message = AgentMessage(uuid.uuid4().hex, session_id, role, content, _now())
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             if not db.execute("SELECT 1 FROM agent_sessions WHERE session_id=?", (session_id,)).fetchone():
                 raise KeyError("agent session not found")
             db.execute("INSERT INTO agent_messages VALUES (?,?,?,?,?)", (message.message_id, session_id, role, content, message.created_at))
@@ -314,49 +318,53 @@ class AgentSessionStore:
         return message
 
     def messages(self, session_id: str) -> list[AgentMessage]:
-        with sqlite3.connect(self.db_path) as db:
-            rows = db.execute("SELECT message_id,session_id,role,content,created_at FROM agent_messages WHERE session_id=? ORDER BY created_at,message_id", (session_id,)).fetchall()
+        with transaction(self.db_path) as db:
+            rows = db.execute("SELECT message_id,session_id,role,content,created_at FROM agent_messages WHERE session_id=? ORDER BY created_at,rowid", (session_id,)).fetchall()
         return [AgentMessage(*row) for row in rows]
 
     def events(self, session_id: str, after: int = 0) -> list[AgentEvent]:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute("SELECT event_id,session_id,event_type,sequence,payload,created_at FROM agent_events WHERE session_id=? AND sequence>? ORDER BY sequence", (session_id, after)).fetchall()
         return [AgentEvent(row[0], row[1], row[2], json.loads(row[4]), row[3], row[5]) for row in rows]
 
     def pending_tool(self, session_id: str) -> dict | None:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute("SELECT session_id,turn_id,invocation_id,tool,arguments,created_at FROM agent_pending_tools WHERE session_id=?", (session_id,)).fetchone()
         if not row: return None
         return dict(zip(("session_id", "turn_id", "invocation_id", "tool", "arguments", "created_at"), (row[0], row[1], row[2], row[3], json.loads(row[4]), row[5])))
 
     def set_pending_tool(self, session_id, turn_id, invocation_id, tool, arguments):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("INSERT OR REPLACE INTO agent_pending_tools VALUES (?,?,?,?,?,?)", (session_id, turn_id, invocation_id, tool, json.dumps(arguments, separators=(",", ":")), _now()))
 
     def clear_pending_tool(self, session_id):
-        with sqlite3.connect(self.db_path) as db: db.execute("DELETE FROM agent_pending_tools WHERE session_id=?", (session_id,))
+        with transaction(self.db_path) as db: db.execute("DELETE FROM agent_pending_tools WHERE session_id=?", (session_id,))
 
     def set_session_model(self, session_id: str, profile_id: str | None, local_only: bool = True):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("INSERT OR REPLACE INTO agent_session_models VALUES (?,?,?)", (session_id, profile_id, int(local_only)))
 
     def set_mode(self, session_id: str, mode: str) -> None:
         if mode not in {"plan", "build"}:
             raise ValueError("mode must be plan or build")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("UPDATE agent_sessions SET mode=?,updated_at=? WHERE session_id=? AND state NOT IN ('reasoning','awaiting_approval')", (mode, _now(), session_id))
             if db.total_changes != 1:
                 raise ValueError("session is missing or busy")
 
     def session_model(self, session_id: str) -> dict:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute("SELECT profile_id,local_only FROM agent_session_models WHERE session_id=?", (session_id,)).fetchone()
         return {"profile_id": row[0], "local_only": bool(row[1])} if row else {"profile_id": None, "local_only": True}
 
     @staticmethod
-    def _event(db, session_id: str, event_type: str, payload: dict) -> None:
+    def _event(db, session_id: str, event_type: str, payload: dict) -> AgentEvent:
         next_sequence = db.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM agent_events WHERE session_id=?", (session_id,)).fetchone()[0]
-        db.execute("INSERT INTO agent_events VALUES (?,?,?,?,?,?)", (uuid.uuid4().hex, session_id, event_type, next_sequence, json.dumps(payload, separators=(",", ":")), _now()))
+        event_id, created_at = uuid.uuid4().hex, _now()
+        encoded = json.dumps(payload, separators=(",", ":"))
+        db.execute("INSERT INTO agent_events VALUES (?,?,?,?,?,?)",
+                   (event_id, session_id, event_type, next_sequence, encoded, created_at))
+        return AgentEvent(event_id, session_id, event_type, json.loads(encoded), next_sequence, created_at)
 
 
 class AgentRuntime:
@@ -451,7 +459,7 @@ class AgentRuntime:
 
     def cancel(self, session_id: str) -> bool:
         event = self._cancel_events.get(session_id)
-        with sqlite3.connect(self.store.db_path) as db:
+        with transaction(self.store.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT s.state,p.invocation_id FROM agent_sessions s LEFT JOIN "
@@ -497,10 +505,9 @@ class AgentRuntime:
         # Sequence allocation and durable TaskStore projection must be atomic
         # with respect to other workflow workers sharing this conversation.
         with self._event_lock:
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute("BEGIN IMMEDIATE")
-                AgentSessionStore._event(db, session_id, event_type, payload)
-            event = self.store.events(session_id)[-1]
+                event = AgentSessionStore._event(db, session_id, event_type, payload)
             task_id = self._tasks.get(session_id)
             if task_id is None:
                 active_task = self.task_store.active_for_session(session_id)
@@ -1918,7 +1925,7 @@ class AgentRuntime:
         if not task_id or outcome == "partial":
             return
         try:
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 row = db.execute(
                     "SELECT payload FROM agent_task_events WHERE task_id=? AND "
                     "event_type='learning.plan.created' ORDER BY rowid DESC LIMIT 1",
@@ -2144,7 +2151,7 @@ class AgentRuntime:
             self.task_store.transition(task_id, "running")
         self._tasks[session_id] = task_id
 
-        with sqlite3.connect(self.store.db_path) as db:
+        with transaction(self.store.db_path) as db:
             db.execute(
                 "UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?",
                 (_now(), session_id),
@@ -2184,7 +2191,7 @@ class AgentRuntime:
                 response = type("ProviderResponse", (), {"text": result["text"], "metrics": result})()
             answer = response.text if hasattr(response, "text") else str(response)
             assistant = self.store.add_message(session_id, "assistant", answer)
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute(
                     "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
                     (_now(), session_id),
@@ -2193,7 +2200,7 @@ class AgentRuntime:
             self._record(session_id, "turn.completed", {"task_id": task_id})
             return {"status": "completed", "message": assistant, "reasoning": getattr(response, "metrics", {})}
         except InterruptedError as exc:
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute(
                     "UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
                     (_now(), session_id),
@@ -2204,7 +2211,7 @@ class AgentRuntime:
         except Exception as exc:
             from .providers.ollama_failures import OllamaRequestError
             if isinstance(exc, OllamaRequestError):
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
                                (_now(), session_id))
                 self.task_store.transition(task_id, "paused")
@@ -2217,7 +2224,7 @@ class AgentRuntime:
                 notice = self.store.add_message(session_id, "assistant",
                     f"{exc} Task paused. To continue, use 'resume task {task_id}'.")
                 return {"status": "paused", "message": notice, "task_id": task_id, "error": str(exc)}
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute(
                     "UPDATE agent_sessions SET state='failed',updated_at=? WHERE session_id=?",
                     (_now(), session_id),
@@ -2286,6 +2293,7 @@ class AgentRuntime:
         plan_id: str,
         invocation_id: str,
         approved: bool = False,
+        expected: dict | None = None,
     ) -> dict:
         """Execute a workflow step through the same policy boundary as agent tools."""
         session = self.store.session(session_id)
@@ -2348,10 +2356,26 @@ class AgentRuntime:
             permission = spec["permission"]
             needs_approval = permission not in {"workspace.read", "computer.observe"}
 
-        self._record(session_id, "tool.call.requested", {
-            "turn_id": plan_id, "invocation_id": invocation_id,
-            "tool": tool_id, "arguments": arguments, "source": "workflow",
-        })
+        pending = self.store.pending_tool(session_id)
+        matches = (
+            pending and pending.get("turn_id") == plan_id
+            and pending.get("tool") == tool_id
+            and pending.get("arguments") == arguments
+            and pending.get("invocation_id") == invocation_id
+        )
+        if approved:
+            if not needs_approval or not matches or (expected is not None and expected != pending):
+                raise PermissionError("approval does not match the exact pending workflow action")
+            self._claim_approval(pending)
+        elif needs_approval and pending:
+            if matches:
+                return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation_id, "arguments": arguments}
+            raise RuntimeError("another action is already awaiting approval in this session")
+        else:
+            self._record(session_id, "tool.call.requested", {
+                "turn_id": plan_id, "invocation_id": invocation_id,
+                "tool": tool_id, "arguments": arguments, "source": "workflow",
+            })
 
         if connector is not None:
             allowed, reason, action = connector.validate_action_call(
@@ -2382,18 +2406,9 @@ class AgentRuntime:
             })
             return {"status": "blocked", "error": str(exc)}
 
-        pending = self.store.pending_tool(session_id)
         if needs_approval and not approved:
-            if pending:
-                if (
-                    pending.get("tool") == tool_id
-                    and pending.get("arguments") == arguments
-                    and pending.get("invocation_id") == invocation_id
-                ):
-                    return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation_id, "arguments": arguments}
-                raise RuntimeError("another action is already awaiting approval in this session")
             self.store.set_pending_tool(session_id, plan_id, invocation_id, tool_id, arguments)
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='awaiting_approval',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "tool.permission.required", {
                 "turn_id": plan_id, "invocation_id": invocation_id,
@@ -2402,20 +2417,10 @@ class AgentRuntime:
             return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation_id, "arguments": arguments}
 
         if needs_approval:
-            if (
-                not pending
-                or pending.get("tool") != tool_id
-                or pending.get("arguments") != arguments
-                or pending.get("invocation_id") != invocation_id
-                or session.get("state") != "awaiting_approval"
-            ):
-                raise PermissionError("approval does not match the exact pending workflow action")
             self._record(session_id, "tool.permission.granted", {
                 "turn_id": plan_id, "invocation_id": invocation_id,
                 "tool": tool_id, "source": "operator",
             })
-        elif approved:
-            raise PermissionError("this workflow action is not awaiting approval")
 
         self._record(session_id, "tool.started", {
             "turn_id": plan_id, "invocation_id": invocation_id,
@@ -2443,11 +2448,6 @@ class AgentRuntime:
         except Exception as exc:
             status, data, error = "failed", {}, str(exc)
 
-        if needs_approval:
-            self.store.clear_pending_tool(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
-
         verification = None
         if status == "completed":
             verification = self._verify_action_result(
@@ -2456,7 +2456,7 @@ class AgentRuntime:
             )
         message_payload = {
             "invocation_id": invocation_id, "tool": tool_id,
-            "result": data, "status": status, "error": error,
+            "arguments": arguments, "result": data, "status": status, "error": error,
         }
         event_payload = {
             "turn_id": plan_id, "invocation_id": invocation_id,
@@ -2480,7 +2480,7 @@ class AgentRuntime:
             max_turns = min(max_turns, MAX_SUBAGENT_TURNS)
             max_tools = min(max_tools, MAX_SUBAGENT_TOOLS)
         turn_id = uuid.uuid4().hex
-        workspace = Path(session["workspace"]) if session.get("workspace") else None
+        workspace = Path(session["workspace"]).resolve() if session.get("workspace") else None
         tools = None
         if workspace is not None and workspace.is_dir():
             tools = WorkspaceTools(workspace, self._artifact_output_dir(workspace, session_id))
@@ -2494,7 +2494,7 @@ class AgentRuntime:
                 self._cancelled.add(session_id)
             if session_id in self._cancelled:
                 self._cancelled.discard(session_id)
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     db.execute(
                         "UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
                         (_now(), session_id),
@@ -2508,7 +2508,7 @@ class AgentRuntime:
                 self._cancelled.add(session_id)
             if session_id in self._cancelled:
                 self._cancelled.discard(session_id)
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     db.execute(
                         "UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
                         (_now(), session_id),
@@ -2545,7 +2545,7 @@ class AgentRuntime:
                         })
                         continue
                 assistant = self.store.add_message(session_id, "assistant", decision["content"])
-                with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
+                with transaction(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
                 self._record(session_id, "turn.completed", {"turn_id": turn_id})
                 active_task_id = self._tasks.get(session_id)
                 task_complete = bool(active_task_id and self.task_store.can_complete(active_task_id))
@@ -2609,11 +2609,14 @@ class AgentRuntime:
 
             invocation = decision.get("invocation_id") or uuid.uuid4().hex
 
+            if invocation.startswith("wf:"):
+                invocation = uuid.uuid4().hex  # Reserved for persisted workflow steps.
+
             # Some local providers reuse a call ID. Task updates are keyed by
             # invocation, so collisions would rewrite prior approval history.
             active_task_id = self._tasks.get(session_id)
             if active_task_id and decision.get("invocation_id"):
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     collision = db.execute(
                         "SELECT 1 FROM agent_task_steps WHERE task_id=? AND invocation_id=? LIMIT 1",
                         (active_task_id, invocation),
@@ -2697,7 +2700,7 @@ class AgentRuntime:
                             "assistant",
                             f"I couldn't complete the requested task. {blocked_reason}",
                         )
-                        with sqlite3.connect(self.store.db_path) as db:
+                        with transaction(self.store.db_path) as db:
                             db.execute(
                                 "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
                                 (_now(), session_id),
@@ -2911,7 +2914,7 @@ class AgentRuntime:
                     continue
                 decision["arguments"]["executable"] = launch_preflight["application"]
 
-            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook", "workspace.create_presentation"}:
+            if tool_id in {"workspace.create_artifact", "workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook", "workspace.create_presentation"}:
                 operation_name = tool_id.removeprefix("workspace.")
                 preflight = tools.run(operation_name, decision["arguments"], approved=False)
                 if preflight.status != "awaiting_approval":
@@ -2948,7 +2951,7 @@ class AgentRuntime:
                     continue
 
             if needs_approval:
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     updated = db.execute(
                         "UPDATE agent_sessions SET state='awaiting_approval',updated_at=? "
                         "WHERE session_id=? AND state='reasoning'", (_now(), session_id))
@@ -3358,7 +3361,7 @@ class AgentRuntime:
 
     def _claim_approval(self, pending):
         """Serialize Stop, Deny and Approve across workers at the dispatch boundary."""
-        with sqlite3.connect(self.store.db_path) as db:
+        with transaction(self.store.db_path) as db:
             updated = db.execute(
                 "UPDATE agent_sessions SET state='reasoning',updated_at=? "
                 "WHERE session_id=? AND state='awaiting_approval' AND EXISTS ("
@@ -3406,7 +3409,7 @@ class AgentRuntime:
                         error="Process restart interrupted this action after it started. " + reason,
                         invocation_id=pending["invocation_id"],
                     )
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     db.execute(
                         "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
                         (_now(), session_id),
@@ -3443,7 +3446,7 @@ class AgentRuntime:
                     "status": "blocked",
                     "error": plan_reason,
                 }, separators=(",", ":")))
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     db.execute(
                         "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
                         (_now(), session_id),
@@ -3471,15 +3474,18 @@ class AgentRuntime:
 
         if not approve:
             self._claim_approval(pending)
-            self.store.add_message(session_id, "tool", json.dumps({"invocation_id": pending["invocation_id"], "status": "denied", "error": "user denied approval"}))
-            with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
+            self.store.add_message(session_id, "tool", json.dumps({
+                "invocation_id": pending["invocation_id"], "tool": pending["tool"],
+                "arguments": pending["arguments"], "status": "denied", "error": "user denied approval",
+            }))
+            with transaction(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "tool.permission.denied", {"invocation_id": pending["invocation_id"]})
             if task:
                 self.task_store.transition(task.task_id, "blocked")
+                self._finish_skill_usage(session_id, "cancelled")
                 self._tasks.pop(session_id, None)
-            self._finish_skill_usage(session_id, "failed")
             return {"status": "denied"}
-        workspace = Path(session["workspace"]) if session.get("workspace") else None
+        workspace = Path(session["workspace"]).resolve() if session.get("workspace") else None
         connector = None
         action_id = None
         if pending["tool"].startswith("application."):
@@ -3716,7 +3722,7 @@ class AgentRuntime:
             })()
         elif pending["tool"].startswith("computer."):
             self._claim_approval(pending)
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "tool.permission.denied", {
                 "invocation_id": pending["invocation_id"], "tool": pending["tool"],
@@ -3848,14 +3854,17 @@ class AgentRuntime:
             if window_titles:
                 summary += " Visible window: " + "; ".join(window_titles[:3]) + "."
             assistant = self.store.add_message(session_id, "assistant", summary)
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "turn.completed", {
                 "turn_id": pending["turn_id"],
                 "completion": "confirmed_application_launch",
                 "tool": pending["tool"],
             })
+            if task:
+                self.task_store.reconcile_completion(task.task_id, "completed")
             self._finish_skill_usage(session_id, "completed")
+            self._tasks.pop(session_id, None)
             return {"status": "completed", "message": assistant, "tools": [pending["tool"]]}
 
         if (
@@ -3867,15 +3876,15 @@ class AgentRuntime:
         ):
             if result.status != "completed":
                 error = result.error or "file operation failed"
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
                 self._record(session_id, "turn.failed", {
                     "turn_id": pending["turn_id"], "reason": error, "tool": pending["tool"],
                 })
                 if task:
                     self.task_store.transition(task.task_id, "failed")
-                self._tasks.pop(session_id, None)
                 self._finish_skill_usage(session_id, "failed")
+                self._tasks.pop(session_id, None)
                 return {"status": "failed", "error": error, "tool": pending["tool"]}
 
             relative = result.data.get("path")
@@ -3897,15 +3906,15 @@ class AgentRuntime:
                 verified = False
             if not verified:
                 error = "the write operation returned success, but the resulting file could not be independently verified"
-                with sqlite3.connect(self.store.db_path) as db:
+                with transaction(self.store.db_path) as db:
                     db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
                 self._record(session_id, "turn.failed", {
                     "turn_id": pending["turn_id"], "tool": pending["tool"], "error": error,
                 })
                 if task:
                     self.task_store.transition(task.task_id, "failed")
-                self._tasks.pop(session_id, None)
                 self._finish_skill_usage(session_id, "failed")
+                self._tasks.pop(session_id, None)
                 return {"status": "failed", "error": error, "tool": pending["tool"]}
 
             file_kind = {
@@ -3918,7 +3927,7 @@ class AgentRuntime:
                 session_id, "assistant",
                 f"Created and verified the {file_kind}: {relative} ({result.data['bytes']} bytes)."
             )
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "turn.completed", {
                 "turn_id": pending["turn_id"], "completion": "verified_file_creation",
@@ -3947,7 +3956,7 @@ class AgentRuntime:
         cancel_event = threading.Event()
         self._cancel_events[session_id] = cancel_event
         try:
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute(
                     "UPDATE agent_sessions SET state='reasoning',updated_at=? "
                     "WHERE session_id=? AND state='awaiting_approval'",
@@ -3973,7 +3982,7 @@ class AgentRuntime:
             return result
         except InterruptedError:
             self._cancelled.discard(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
                            (_now(), session_id))
             if task:
@@ -3985,7 +3994,7 @@ class AgentRuntime:
             # retry the action if inference is interrupted after execution.
             if not task or self.store.pending_tool(session_id):
                 raise
-            with sqlite3.connect(self.store.db_path) as db:
+            with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
                            (_now(), session_id))
             self.task_store.transition(task.task_id, "paused")

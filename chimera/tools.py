@@ -1,6 +1,7 @@
 """Trusted workspace operations and approval-gated local computer capabilities."""
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from io import StringIO
 import fnmatch, hashlib, json, ntpath, os, stat as stat_module, uuid
 
 MAX_FILE = 2_000_000
@@ -151,7 +152,6 @@ OPERATIONS = {
         "permission": "computer.observe",
     },
     "computer.inspect_window": {"description": "List authorized app windows. Pass only session_id; returns hwnd/title. Use returned hwnd with computer.inspect_elements, not this tool.", "arguments": {"session_id": "string"}, "permission": "computer.observe"},
-    "computer.inspect_pattern_support": {"description": "Inspect supported semantic patterns for an observed element", "arguments": {"session_id": "string", "reference_id": "string"}, "permission": "computer.observe"},
     "computer.launch": {"description": "Launch one installed Windows app after approval. EXACTLY one argument: executable (string), e.g. Notepad. Never pass browser_name or app_name.", "arguments": {"executable": "string"}, "permission": "computer.launch"},
     "computer.run_command": {"description": "Run an exact local shell command as the signed-in user in an existing absolute working directory. Broad command-line access for scripts, development tools, package managers and OS utilities. Always requires Build Mode and a separate approval showing the exact command, cwd and timeout (1-1800 seconds). Stdout/stderr are streamed into separate 24K-character bounded captures, so large logs cannot consume unbounded memory. Times out and attempts to terminate observed child processes. Reports truncation and whether output pipes drained. No hidden elevation or approval bypass.", "arguments": {"command": "string", "cwd": "string", "timeout_seconds": "integer"}, "permission": "computer.execute"},
     "computer.start_command": {"description": "Start an interactive local terminal command that remains alive for development servers, watchers and CLI prompts. Returns an opaque command_session_id. Always requires Build Mode and exact command/cwd/runtime approval. Output is continuously drained into a bounded buffer; no hidden elevation.", "arguments": {"command": "string", "cwd": "string", "timeout_seconds": "integer"}, "permission": "computer.execute"},
@@ -213,7 +213,12 @@ class WorkspaceTools:
         # With the system drive as workspace, "Desktop/..." is a known-folder
         # alias rather than a literal C:\\Desktop directory. Do not apply
         # this alias inside project workspaces or non-workspace output roots.
+        value = value.replace(chr(92), "/")
         relative = Path(value)
+        if relative.is_absolute() or ntpath.splitdrive(value)[0] or ".." in relative.parts:
+            raise ValueError("path escapes the selected workspace or is not workspace-relative")
+        if any(":" in part for part in relative.parts):
+            raise ValueError("path must identify a workspace file")
         if (
             root is None
             and self.workspace == Path(self.workspace.anchor).resolve()
@@ -221,15 +226,33 @@ class WorkspaceTools:
             and relative.parts[0].casefold() == "desktop"
         ):
             desktop = self._known_desktop_directory()
-            target = (desktop.joinpath(*relative.parts[1:])).resolve()
-        else:
-            target = (base / value).resolve()
+            base = desktop
+            relative = Path(*relative.parts[1:])
+        cursor = base
+        for part in relative.parts:
+            cursor /= part
+            if cursor.is_symlink() or (os.name == "nt" and cursor.exists()
+                                       and getattr(cursor.lstat(), "st_file_attributes", 0) & 0x400):
+                raise ValueError("workspace refuses symlinked paths and junctions")
+        target = cursor.resolve()
         if target != self.workspace and self.workspace not in target.parents:
             raise ValueError("path escapes the selected workspace")
         return target
 
-    def _iter_files(self, root: Path, recursive=True, max_files=MAX_SCAN_FILES):
+    @staticmethod
+    def _read_bounded(path, purpose):
+        if not path.is_file():
+            raise ValueError("Expected a regular workspace file")
+        with path.open("rb") as stream:
+            data = stream.read(MAX_FILE + 1)
+        if len(data) > MAX_FILE:
+            raise ValueError(f"file exceeds the 2 MB {purpose} limit")
+        return data
+
+    def _iter_files(self, root: Path, recursive=True, max_files=MAX_SCAN_FILES, *, scan=None):
         """Walk a workspace without following links or failing on protected folders."""
+        if scan is None:
+            scan = {}
         pending = [Path(root)]
         visited_dirs = 0
         yielded = 0
@@ -240,6 +263,7 @@ class WorkspaceTools:
                 with os.scandir(current) as iterator:
                     entries = sorted(iterator, key=lambda item: item.name.casefold())
             except OSError:
+                scan["truncated"] = True
                 continue
             child_dirs = []
             for entry in entries:
@@ -257,34 +281,39 @@ class WorkspaceTools:
                     if entry.is_dir(follow_symlinks=False):
                         if recursive and visited_dirs + len(pending) + len(child_dirs) < MAX_SCAN_DIRS:
                             child_dirs.append(Path(entry.path))
+                        elif recursive:
+                            scan["truncated"] = True
                     elif entry.is_file(follow_symlinks=False):
                         yield Path(entry.path)
                         yielded += 1
                         if yielded >= max_files:
+                            scan["truncated"] = True
                             return
                 except OSError:
+                    scan["truncated"] = True
                     continue
             pending.extend(reversed(child_dirs))
 
     def run(self, operation_id: str, arguments: dict, approved=False) -> OperationResult:
-        if operation_id not in OPERATIONS: return OperationResult(operation_id, "failed", {}, "unknown operation")
+        if operation_id not in OPERATIONS or operation_id.startswith("computer."): return OperationResult(operation_id, "failed", {}, "unknown operation")
         if not isinstance(arguments, dict): return OperationResult(operation_id, "failed", {}, "arguments must be an object")
+        scan = {"truncated": False}
         try:
             if operation_id == "list_files":
                 root = self._path(arguments.get("relative", "."))
                 if not root.is_dir():
                     raise ValueError("the requested listing path is not a directory")
                 items = sorted(
-                    self._iter_files(root, recursive=arguments.get("recursive", True), max_files=MAX_RESULTS)
+                    self._iter_files(root, recursive=arguments.get("recursive", True), max_files=MAX_RESULTS, scan=scan)
                 )
                 return OperationResult(operation_id, "completed", {
                     "files": [p.relative_to(self.workspace).as_posix() for p in items],
-                    "truncated": len(items) >= MAX_RESULTS,
+                    "truncated": scan["truncated"] or len(items) >= MAX_RESULTS,
                 })
             if operation_id == "inspect_file":
-                path = self._path(arguments.get("path")); stat = path.stat()
-                if stat.st_size > MAX_FILE: raise ValueError("file exceeds the inspect limit")
-                return OperationResult(operation_id, "completed", {"path": str(path.relative_to(self.workspace)), "bytes": stat.st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "is_text_candidate": path.suffix.casefold() in {".py", ".js", ".ts", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}})
+                path = self._path(arguments.get("path"))
+                data = self._read_bounded(path, "inspect")
+                return OperationResult(operation_id, "completed", {"path": str(path.relative_to(self.workspace)), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "is_text_candidate": path.suffix.casefold() in {".py", ".js", ".ts", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}})
             if operation_id == "edit_file":
                 relative = arguments.get("path")
                 expected_sha256 = arguments.get("expected_sha256")
@@ -315,22 +344,7 @@ class WorkspaceTools:
                 target = self._path(relative)
                 if target.suffix.casefold() not in CREATE_FILE_SUFFIXES:
                     raise ValueError("edit_file supports only known text and source-code extensions")
-                # Do not edit a symlink or traverse a linked directory, even if
-                # the resolved target happens to remain inside the workspace.
-                cursor = self.workspace
-                for part in parts:
-                    cursor = cursor / part
-                    if cursor.is_symlink():
-                        raise ValueError("edit_file refuses symlinked paths")
-                    if os.name == "nt" and cursor.exists():
-                        attributes = getattr(cursor.lstat(), "st_file_attributes", 0)
-                        if attributes & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
-                            raise ValueError("edit_file refuses Windows reparse points and junctions")
-                if not target.is_file():
-                    raise ValueError("edit_file target must be an existing regular file")
-                source_bytes = target.read_bytes()
-                if len(source_bytes) > MAX_FILE:
-                    raise ValueError("file exceeds the 2 MB edit limit")
+                source_bytes = self._read_bounded(target, "edit")
                 source_text = source_bytes.decode("utf-8")
                 current_sha256 = hashlib.sha256(source_bytes).hexdigest()
                 if current_sha256.casefold() != expected_sha256.casefold():
@@ -343,6 +357,9 @@ class WorkspaceTools:
                         "file changed since it was inspected; no edit was made. Re-read the current file and prepare a fresh patch.",
                     )
                 match_count = source_text.count(old_text)
+                position = source_text.find(old_text)
+                if match_count == 1 and source_text.find(old_text, position + 1) >= 0:
+                    match_count = 2
                 if match_count != 1:
                     return OperationResult(
                         operation_id, "failed",
@@ -381,7 +398,7 @@ class WorkspaceTools:
                     os.chmod(temporary, stat_module.S_IMODE(target.stat().st_mode))
                     # Recheck immediately before the atomic swap so a user
                     # edit made after preflight/approval is never overwritten.
-                    latest_bytes = target.read_bytes()
+                    latest_bytes = self._read_bounded(target, "edit")
                     latest_sha256 = hashlib.sha256(latest_bytes).hexdigest()
                     if latest_sha256 != current_sha256:
                         return OperationResult(
@@ -398,7 +415,7 @@ class WorkspaceTools:
                         temporary.unlink(missing_ok=True)
                     except OSError:
                         pass
-                result_bytes = target.read_bytes()
+                result_bytes = self._read_bounded(target, "edit")
                 result_sha256 = hashlib.sha256(result_bytes).hexdigest()
                 return OperationResult(
                     operation_id, "completed",
@@ -407,7 +424,7 @@ class WorkspaceTools:
                      "bytes_after": len(result_bytes),
                      "sha256_before": current_sha256,
                      "sha256": result_sha256,
-                     "matches_replaced": 1,
+                     "matches_replaced": 1, "replacement_offset": position,
                      "atomic_write": True,
                      "independent_verification": result_bytes == updated_bytes},
                 )
@@ -417,18 +434,20 @@ class WorkspaceTools:
                 if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > 240:
                     raise ValueError("pattern must be a non-empty filename pattern of at most 240 characters")
                 matches = []
-                for candidate in self._iter_files(self.workspace, recursive=True, max_files=MAX_SCAN_FILES):
+                scanned = 0
+                for candidate in self._iter_files(self.workspace, recursive=True, max_files=MAX_SCAN_FILES, scan=scan):
+                    scanned += 1
                     if fnmatch.fnmatch(candidate.name.casefold(), pattern.casefold()):
                         matches.append(candidate.relative_to(self.workspace).as_posix())
                         if len(matches) >= MAX_RESULTS:
                             break
                 return OperationResult(operation_id, "completed", {
                     "files": matches,
-                    "truncated": len(matches) >= MAX_RESULTS,
+                    "truncated": scan["truncated"] or len(matches) >= MAX_RESULTS or scanned >= MAX_SCAN_FILES,
                 })
             if operation_id == "read_text":
-                path = self._path(arguments.get("path")); data = path.read_bytes()
-                if len(data) > MAX_FILE: raise ValueError("file exceeds the read limit")
+                path = self._path(arguments.get("path"))
+                data = self._read_bounded(path, "read")
                 return OperationResult(operation_id, "completed", {"path": str(path.relative_to(self.workspace)), "content": data.decode("utf-8")})
             if operation_id == "search_text":
                 query = arguments.get("query")
@@ -439,7 +458,7 @@ class WorkspaceTools:
                 scanned_bytes = 0
                 text_suffixes = {".py", ".js", ".ts", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}
                 for candidate in self._iter_files(
-                    self.workspace, recursive=True, max_files=MAX_SCAN_FILES
+                    self.workspace, recursive=True, max_files=MAX_SCAN_FILES, scan=scan
                 ):
                     if len(hits) >= MAX_RESULTS or scanned_files >= MAX_SCAN_FILES or scanned_bytes >= MAX_SCAN_BYTES:
                         break
@@ -449,10 +468,15 @@ class WorkspaceTools:
                         path = self._path(str(candidate.relative_to(self.workspace)))
                         size = path.stat().st_size
                         if size > MAX_FILE or scanned_bytes + size > MAX_SCAN_BYTES:
+                            scan["truncated"] = True
                             continue
+                        raw = self._read_bounded(path, "search")
+                        if scanned_bytes + len(raw) > MAX_SCAN_BYTES:
+                            scan["truncated"] = True
+                            break
                         scanned_files += 1
-                        scanned_bytes += size
-                        with path.open("r", encoding="utf-8") as stream:
+                        scanned_bytes += len(raw)
+                        with StringIO(raw.decode("utf-8"), newline=None) as stream:
                             for number, line in enumerate(stream, 1):
                                 if query.casefold() in line.casefold():
                                     hits.append({
@@ -463,20 +487,22 @@ class WorkspaceTools:
                                     if len(hits) >= MAX_RESULTS:
                                         break
                     except (OSError, UnicodeError, ValueError):
+                        scan["truncated"] = True
                         continue
                 return OperationResult(operation_id, "completed", {
                     "matches": hits,
                     "scanned_files": scanned_files,
                     "scanned_bytes": scanned_bytes,
-                    "truncated": scanned_files >= MAX_SCAN_FILES or scanned_bytes >= MAX_SCAN_BYTES or len(hits) >= MAX_RESULTS,
+                    "truncated": scan["truncated"] or scanned_files >= MAX_SCAN_FILES or scanned_bytes >= MAX_SCAN_BYTES or len(hits) >= MAX_RESULTS,
                 })
             if operation_id == "create_artifact":
-                if not approved: return OperationResult(operation_id, "awaiting_approval", {}, "explicit write approval is required")
                 name, content = arguments.get("name"), arguments.get("content")
-                if not isinstance(name, str) or Path(name).name != name or Path(name).suffix.casefold() not in {".md", ".txt", ".json"}: raise ValueError("artifact name must be a simple .md, .txt, or .json filename")
-                if not isinstance(content, str) or len(content) > MAX_FILE: raise ValueError("artifact content exceeds the limit")
+                if not isinstance(name, str) or chr(92) in name or Path(name).name != name or Path(name).suffix.casefold() not in {".md", ".txt", ".json"}: raise ValueError("artifact name must be a simple .md, .txt, or .json filename")
+                if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_FILE: raise ValueError("artifact content exceeds the limit")
                 target = self._path(name, self.output)
                 if target.exists(): raise ValueError("artifact already exists; refusing to overwrite")
+                if not approved:
+                    return OperationResult(operation_id, "awaiting_approval", {}, "explicit write approval is required")
                 self.output.mkdir(parents=True, exist_ok=True)
                 with target.open("x", encoding="utf-8", newline="") as stream: stream.write(content)
                 return OperationResult(operation_id, "completed", {"artifact": str(target), "bytes": len(content.encode("utf-8"))})

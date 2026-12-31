@@ -228,7 +228,7 @@ def test_scoped_scroll_is_directional_and_bounded():
     )
 
     assert result["status"] == "completed"
-    assert ("wheel", -2) in native.events
+    assert ("wheel", 2) in native.events
 
 
 
@@ -289,7 +289,7 @@ def test_windows_shell_navigation_chords_are_rejected(chord):
         ScopedWindowsInputBackend._key_chord(chord)
 
 
-def test_scroll_up_encodes_negative_wheel_delta_for_win32():
+def test_scroll_down_encodes_negative_wheel_delta_for_win32():
     from chimera.scoped_input import Win32InputNative
 
     native = object.__new__(Win32InputNative)

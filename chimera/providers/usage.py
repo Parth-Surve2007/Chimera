@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import time
+import tempfile
+import threading
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,10 @@ DEFAULT_PRICING: dict[str, tuple[float, float, float]] = {
     "gemini-1.5-pro": (1.25, 5.00, 0.30),
     "gemini-1.5-flash": (0.075, 0.30, 0.01875),
 }
+
+
+# Multiple local adapters can share one ledger in a desktop process.
+_USAGE_LOCK = threading.Lock()
 
 
 class UniversalUsageAccountant:
@@ -42,7 +48,16 @@ class UniversalUsageAccountant:
 
     def _save(self, records: list[dict[str, Any]]) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.db_path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.db_path.parent,
+                                             delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(records, stream, indent=2)
+            os.replace(temporary, self.db_path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def record_usage(
         self,
@@ -94,9 +109,10 @@ class UniversalUsageAccountant:
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
-        records = self._load()
-        records.append(record)
-        self._save(records)
+        with _USAGE_LOCK:
+            records = self._load()
+            records.append(record)
+            self._save(records)
         return metrics
 
     def summary(self, provider_id: str | None = None) -> dict[str, Any]:

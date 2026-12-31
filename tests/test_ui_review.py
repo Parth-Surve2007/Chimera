@@ -78,7 +78,8 @@ def test_non_chat_pages_keep_left_navigation_mounted():
     assert window.body.content.controls[0].width == 238
 
 
-def test_resuming_legacy_conversation_migrates_it_to_default_drive(tmp_path, monkeypatch):
+@pytest.mark.parametrize("has_scope", [False, True])
+def test_resume_only_assigns_default_drive_to_unscoped_sessions(tmp_path, monkeypatch, has_scope):
     from types import SimpleNamespace
     from chimera import ui
     from chimera.ui import MainWindow
@@ -91,7 +92,7 @@ def test_resuming_legacy_conversation_migrates_it_to_default_drive(tmp_path, mon
 
     class Store:
         def session(self, session_id):
-            return {"workspace": str(old_workspace)}
+            return {"workspace": str(old_workspace) if has_scope else None}
 
         def set_workspace(self, session_id, workspace):
             saved["workspace"] = workspace
@@ -114,5 +115,5 @@ def test_resuming_legacy_conversation_migrates_it_to_default_drive(tmp_path, mon
     monkeypatch.setattr(ui, "default_workspace_root", lambda: target_root)
     window._resume_agent_session("legacy-session")
 
-    assert window.workspace_path == target_root
-    assert saved["workspace"] == target_root
+    assert window.workspace_path == (old_workspace if has_scope else target_root)
+    assert saved == ({} if has_scope else {"workspace": target_root})

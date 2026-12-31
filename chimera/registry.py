@@ -1,5 +1,6 @@
 """Tamperevident, versioned capability storage."""
-import hashlib, json, os, shutil, sqlite3, uuid
+from .database import transaction
+import hashlib, json, os, shutil, uuid
 from pathlib import Path
 from .models import Capability, Lifecycle, now_iso, transition_allowed
 
@@ -16,7 +17,7 @@ class Registry:
             db.execute("CREATE TABLE IF NOT EXISTS versions (id TEXT NOT NULL, version TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, artifact_hash TEXT NOT NULL, manifest TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(id, version))")
             db.execute("CREATE TABLE IF NOT EXISTS registry_events (event_id TEXT PRIMARY KEY, capability_id TEXT, version TEXT, event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL)"); db.commit()
     def _connect(self):
-        db = sqlite3.connect(self.db_path); db.row_factory = sqlite3.Row; return db
+        return transaction(self.db_path, rows=True)
     @staticmethod
     def canonical_manifest(source: Path):
         source = Path(source).resolve()
@@ -39,7 +40,12 @@ class Registry:
     def _event(self, db, cid, version, event, detail=""):
         db.execute("INSERT INTO registry_events VALUES (?, ?, ?, ?, ?, ?)", (str(uuid.uuid4()), cid, version, event, detail, now_iso()))
     def verify(self, capability_id: str, version: str | None = None):
-        with self._connect() as db: row = db.execute("SELECT version, artifact_hash, manifest FROM versions WHERE id=? AND version=COALESCE(?, version)", (capability_id, version)).fetchone()
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT version, artifact_hash, manifest FROM versions WHERE id=? AND "
+                "version=COALESCE(?, (SELECT version FROM capabilities WHERE id=?))",
+                (capability_id, version, capability_id),
+            ).fetchone()
         if not row: raise IntegrityError("capability version not found")
         actual, digest = self._manifest(self.artifacts / capability_id / row["version"])
         if digest != row["artifact_hash"] or actual != json.loads(row["manifest"]): raise IntegrityError(f"artifact integrity failure: {capability_id}@{row['version']}")
@@ -94,5 +100,6 @@ class Registry:
         old = self.get(capability_id); data = json.loads(row["payload"]); data["status"] = "accepted"
         with self._connect() as db:
             db.execute("INSERT OR REPLACE INTO capabilities VALUES (?, ?, 'accepted', ?, ?, ?, ?)", (capability_id, version, json.dumps(data), row["artifact_hash"], row["manifest"], now_iso())); self._event(db, capability_id, version, "rollback", f"from {old.version if old else 'none'}"); db.commit()
+        data["status"] = Lifecycle.ACCEPTED
         return Capability(**data)
     def incomplete_candidates(self): return [p for p in self.candidates.iterdir() if p.is_dir()]
