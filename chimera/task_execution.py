@@ -38,7 +38,7 @@ class TaskStore:
         with transaction(self.db_path) as db: row=db.execute("SELECT task_id,session_id,objective,mode,status,provider,model,created_at,completed_at FROM agent_tasks WHERE task_id=?",(task_id,)).fetchone()
         return Task(*row) if row else None
     def latest_for_session(self, session_id):
-        with transaction(self.db_path) as db: row=db.execute("SELECT task_id FROM agent_tasks WHERE session_id=? ORDER BY created_at DESC LIMIT 1",(session_id,)).fetchone()
+        with transaction(self.db_path) as db: row=db.execute("SELECT task_id FROM agent_tasks WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",(session_id,)).fetchone()
         return self.get(row[0]) if row else None
 
     def active_for_session(self, session_id):

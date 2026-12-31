@@ -37,6 +37,11 @@ class ResultVerifier:
                 reason="Operation did not complete successfully",
             )
 
+        verification = result.get("verification")
+        if isinstance(verification, dict) and verification.get("status") == "failed":
+            return VerificationResult("failed", verification.get("evidence") or {},
+                                      verification.get("reason") or "Action verification failed")
+
         # Route to specific verifier
         if capability == "workspace":
             return self._verify_workspace_operation(tool, result, expected_output)
@@ -97,7 +102,17 @@ class ResultVerifier:
 
             # Read back and verify content
             try:
-                actual_content = path.read_text(encoding="utf-8")
+                from .tools import MAX_FILE
+                with path.open("rb") as stream:
+                    raw = stream.read(MAX_FILE + 1)
+                if len(raw) > MAX_FILE or len(raw) != file_size:
+                    return VerificationResult("failed", {"size": len(raw)}, "Artifact size changed or exceeds the limit")
+                verification = result.get("verification")
+                evidence = verification.get("evidence") if isinstance(verification, dict) else None
+                digest = evidence.get("sha256") if isinstance(evidence, dict) else None
+                if digest and hashlib.sha256(raw).hexdigest() != digest:
+                    return VerificationResult("failed", {"path": str(path)}, "Artifact content changed")
+                actual_content = raw.decode("utf-8")
                 return VerificationResult(
                     status="verified",
                     evidence={
@@ -116,18 +131,11 @@ class ResultVerifier:
         elif tool == "read_text":
             # Verify content was returned
             content = data.get("content")
-            if not content or not isinstance(content, str):
+            if not isinstance(content, str):
                 return VerificationResult(
                     status="failed",
                     evidence=data,
                     reason="Content not in result or not a string",
-                )
-
-            if len(content) == 0:
-                return VerificationResult(
-                    status="failed",
-                    evidence={"length": 0},
-                    reason="Returned content is empty",
                 )
 
             return VerificationResult(

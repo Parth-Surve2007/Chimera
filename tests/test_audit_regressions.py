@@ -39,6 +39,37 @@ class DesktopChecks(unittest.IsolatedAsyncioTestCase):
             native.send_mouse_move.assert_called_with(27, 37)
             native.send_mouse_wheel.assert_called_with(delta)
 
+    async def test_legacy_workspace_review_is_scoped_to_project_and_objective(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            project = root / "project"
+            project.mkdir()
+            window = MainWindow.__new__(MainWindow)
+            window.registry = SimpleNamespace(data_dir=root / "data")
+            window.task_busy = False
+            window.workspace_path = project
+            window.task_field = SimpleNamespace(value="Make report")
+            window._toast, window._show_runs = Mock(), Mock()
+            plan = {"operations": [{"operation_id": "create_artifact",
+                                    "arguments": {"name": "x.txt", "content": "hello"}}]}
+            with patch("chimera.ui.LocalModelProvider") as provider, patch("chimera.ui.config_from_env"):
+                provider.return_value.status.return_value.state = "ready"
+                provider.return_value.structured_with_metrics.return_value = (plan, {})
+                await window._execute_workspace()
+                self.assertEqual(window.pending_execution_plan, plan)
+                window.workspace_path = root
+                await window._execute_workspace(approve_writes=True)
+                self.assertFalse(list(root.rglob("x.txt")))
+                window.workspace_path = project
+                window.task_field.value = "Different"
+                await window._execute_workspace(approve_writes=True)
+                self.assertFalse(list(root.rglob("x.txt")))
+                window.task_field.value = "Make report"
+                await window._execute_workspace(approve_writes=True)
+                self.assertEqual([p.read_bytes() for p in project.rglob("x.txt")], [b"hello"])
+                self.assertIsNone(window.pending_execution_plan)
+                provider.return_value.structured_with_metrics.assert_called_once()
+
     async def test_individual_clarifications_are_not_copied_between_questions(self):
         window = MainWindow.__new__(MainWindow)
         window.pending_request = "Generate a report"
@@ -69,6 +100,98 @@ class PersistenceChecks(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.tools = WorkspaceTools(self.root, self.root / "out")
+
+    def test_workflow_review_after_restart_updates_only_the_original_step(self):
+        from chimera.workflow_engine import WorkflowPlan, WorkflowStep, RiskLevel
+        from chimera.workflow_integration import AgenticWorkflowOrchestrator
+
+        runtime = AgentRuntime(AgentSessionStore(self.root / "db"), None)
+        sid = runtime.create_session(self.root, mode="build")
+        workflow = AgenticWorkflowOrchestrator(runtime, runtime.task_store, self.root)
+        def plan(task_id, **kwargs):
+            step = WorkflowStep("b1", 0, "report", "workspace", "create_artifact",
+                dict(name="x.txt", content="hello"), [], None, RiskLevel.LOW, ["execution.write"], True)
+            return WorkflowPlan("a1", task_id, "report", [step], "2026-12-31T00:00:00+00:00")
+        with patch.object(workflow.planner, "create_plan", side_effect=plan):
+            result = workflow.execute_objective(sid, "Make a report")
+        self.assertEqual(result["status"], "awaiting_approval", result)
+        pending = runtime.store.pending_tool(sid)
+        runtime = AgentRuntime(AgentSessionStore(self.root / "db"), None)
+        workflow = AgenticWorkflowOrchestrator(runtime, runtime.task_store, self.root)
+        for approved in (True, False):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                workflow.approve_pending(sid, approved, expected=dict(pending, created_at="stale"))
+        self.assertEqual(runtime.store.pending_tool(sid), pending)
+        self.assertEqual(workflow.approve_pending(sid, True, expected=pending)["status"], "completed")
+        with self.assertRaisesRegex(ValueError, "no pending"):
+            workflow.approve_pending(sid, True, expected=pending)
+        steps = runtime.task_store.steps(result["task_id"])
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["status"], "completed")
+        self.assertIsNone(runtime.store.pending_tool(sid))
+
+    def test_workspace_plan_validated_before_first_write(self):
+        from chimera.agent_loop import execute_objective, plan_prompt
+        provider = Mock()
+        provider.status.return_value.state = "ready"
+        write = {"operation_id": "create_file", "arguments": {"path": "x.txt", "content": "hello"}}
+        read = {"operation_id": "list_files"}
+        for items in ([], [write] + [read] * 6, [write, {"operation_id": "computer.launch"}],
+                      [write, dict(read, arguments=42)]):
+            trace = execute_objective("report", self.root, self.root / "runs" / "artifacts" / "1",
+                                      provider, True, {"operations": items})
+            self.assertEqual(trace["status"], "blocked")
+            self.assertFalse((self.root / "x.txt").exists())
+        self.assertNotIn("computer.launch", plan_prompt("report"))
+        self.assertEqual(self.tools.run("computer.launch", {}).status, "failed")
+
+    def test_independent_verification_failure_cannot_be_overridden(self):
+        from chimera.result_verification import ResultVerifier
+        verify = ResultVerifier().verify
+        result = {"status": "completed", "data": {"content": ""}}
+        self.assertEqual(verify("workspace", "read_text", result).status, "verified")
+        result["verification"] = {"status": "failed", "reason": "changed"}
+        self.assertEqual(verify("workspace", "read_text", result).status, "failed")
+        path = self.root / "x.txt"
+        path.write_bytes(b"wrong")
+        result = {"status": "completed", "data": {"artifact": str(path), "bytes": 5},
+                  "verification": {"status": "verified", "evidence": {
+                      "sha256": hashlib.sha256(b"right").hexdigest()}}}
+        self.assertEqual(verify("workspace", "create_artifact", result).status, "failed")
+
+    def test_event_notification_uses_exact_insert_without_reloading_history(self):
+        store = AgentSessionStore(self.root / "db")
+        runtime = AgentRuntime(store, None)
+        sid = runtime.create_session(self.root)
+        seen = []
+        runtime.subscribe(sid, seen.append)
+        with patch.object(store, "events", side_effect=AssertionError("full history read")):
+            runtime._record(sid, "test", {"n": 1})
+        self.assertEqual(seen, [store.events(sid)[-1]])
+        self.assertEqual(store.list_sessions(self.root / "child" / "..")[0]["session_id"], sid)
+
+    def test_planning_exception_releases_task(self):
+        from chimera.workflow_integration import AgenticWorkflowOrchestrator
+        runtime = AgentRuntime(AgentSessionStore(self.root / "db"), None)
+        sid = runtime.create_session(self.root, mode="build")
+        workflow = AgenticWorkflowOrchestrator(runtime, runtime.task_store, self.root)
+        with patch.object(workflow.planner, "create_plan", side_effect=ValueError("bad plan")):
+            with self.assertRaisesRegex(ValueError, "bad plan"):
+                workflow.execute_objective(sid, "Make a report")
+        self.assertEqual(runtime.task_store.latest_for_session(sid).status, "failed")
+        self.assertNotIn(sid, runtime._tasks)
+
+    def test_search_reports_excluded_directories_and_nontext_scan_limit(self):
+        (self.root / "a.bin").touch()
+        (self.root / "b").mkdir()
+        (self.root / "b" / "c.txt").write_bytes(b"match")
+        with patch("chimera.tools.MAX_SCAN_DIRS", 1):
+            for op, args in [("list_files", {}), ("search_files", {"pattern": "*.txt"}),
+                             ("search_text", {"query": "match"})]:
+                self.assertTrue(self.tools.run(op, args).data["truncated"])
+        with patch("chimera.tools.MAX_SCAN_FILES", 1):
+            self.assertTrue(self.tools.run("search_text", {"query": "match"}).data["truncated"])
+        self.assertFalse(self.tools.run("search_text", {"query": "match"}).data["truncated"])
 
     def test_concurrent_adapters_preserve_usage(self):
         path = self.root / "usage.json"

@@ -2856,7 +2856,7 @@ class MainWindow:
                     self.agent_runtime, self.agent_runtime.task_store, self.workspace_path
                 )
                 result = await asyncio.to_thread(
-                    orchestrator.approve_pending, session_id, approved
+                    orchestrator.approve_pending, session_id, approved, expected=pending
                 )
                 if self.agent_session_id != session_id:
                     return
@@ -2895,12 +2895,26 @@ class MainWindow:
         self.task_busy = True
         try:
             self._toast("Planning with the local model and executing trusted workspace tools...")
-            data_dir = self.registry.data_dir; output = getattr(self, "pending_execution_output", None) or (data_dir / "executions" / "workspace-artifacts" / __import__("uuid").uuid4().hex)
-            result = await asyncio.to_thread(execute_objective, objective, self.workspace_path, output, LocalModelProvider(config_from_env()), approve_writes, getattr(self, "pending_execution_plan", None))
-            if result.get("status") == "awaiting_approval": self.pending_execution_plan = result.get("plan"); self.pending_execution_output = output
-            elif result.get("status") == "completed": self.pending_execution_plan = None
-            (output / "execution-trace.json").parent.mkdir(parents=True, exist_ok=True)
-            (output / "execution-trace.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+            workspace = Path(self.workspace_path).resolve()
+            scope = (workspace, objective)
+            plan = None
+            if approve_writes:
+                plan = getattr(self, "pending_execution_plan", None)
+                if not plan or getattr(self, "pending_execution_scope", None) != scope:
+                    return self._toast("Review a new plan for the current workspace and objective.")
+                output = self.pending_execution_output
+            else:
+                output = self.registry.data_dir / "executions" / "workspace-artifacts" / __import__("uuid").uuid4().hex
+            self.pending_execution_plan = self.pending_execution_output = self.pending_execution_scope = None
+            artifacts = output if output.resolve().is_relative_to(workspace) else workspace / ".chimera-agent-artifacts" / output.name
+            result = await asyncio.to_thread(
+                execute_objective, objective, workspace, output, LocalModelProvider(config_from_env()),
+                approve_writes, plan, artifact_output=artifacts,
+            )
+            if result.get("status") == "awaiting_approval":
+                self.pending_execution_plan = result.get("plan")
+                self.pending_execution_output = output
+                self.pending_execution_scope = scope
             self._toast(f"Workspace execution {result.get('status')}: {len(result.get('operations', []))} operations")
             self._show_runs()
         except Exception as exc: self._toast(f"Workspace execution failed: {exc}")

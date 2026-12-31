@@ -1,6 +1,7 @@
 """Trusted workspace operations and approval-gated local computer capabilities."""
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from io import StringIO
 import fnmatch, hashlib, json, ntpath, os, stat as stat_module, uuid
 
 MAX_FILE = 2_000_000
@@ -248,8 +249,10 @@ class WorkspaceTools:
             raise ValueError(f"file exceeds the 2 MB {purpose} limit")
         return data
 
-    def _iter_files(self, root: Path, recursive=True, max_files=MAX_SCAN_FILES):
+    def _iter_files(self, root: Path, recursive=True, max_files=MAX_SCAN_FILES, *, scan=None):
         """Walk a workspace without following links or failing on protected folders."""
+        if scan is None:
+            scan = {}
         pending = [Path(root)]
         visited_dirs = 0
         yielded = 0
@@ -260,6 +263,7 @@ class WorkspaceTools:
                 with os.scandir(current) as iterator:
                     entries = sorted(iterator, key=lambda item: item.name.casefold())
             except OSError:
+                scan["truncated"] = True
                 continue
             child_dirs = []
             for entry in entries:
@@ -277,29 +281,34 @@ class WorkspaceTools:
                     if entry.is_dir(follow_symlinks=False):
                         if recursive and visited_dirs + len(pending) + len(child_dirs) < MAX_SCAN_DIRS:
                             child_dirs.append(Path(entry.path))
+                        elif recursive:
+                            scan["truncated"] = True
                     elif entry.is_file(follow_symlinks=False):
                         yield Path(entry.path)
                         yielded += 1
                         if yielded >= max_files:
+                            scan["truncated"] = True
                             return
                 except OSError:
+                    scan["truncated"] = True
                     continue
             pending.extend(reversed(child_dirs))
 
     def run(self, operation_id: str, arguments: dict, approved=False) -> OperationResult:
-        if operation_id not in OPERATIONS: return OperationResult(operation_id, "failed", {}, "unknown operation")
+        if operation_id not in OPERATIONS or operation_id.startswith("computer."): return OperationResult(operation_id, "failed", {}, "unknown operation")
         if not isinstance(arguments, dict): return OperationResult(operation_id, "failed", {}, "arguments must be an object")
+        scan = {"truncated": False}
         try:
             if operation_id == "list_files":
                 root = self._path(arguments.get("relative", "."))
                 if not root.is_dir():
                     raise ValueError("the requested listing path is not a directory")
                 items = sorted(
-                    self._iter_files(root, recursive=arguments.get("recursive", True), max_files=MAX_RESULTS)
+                    self._iter_files(root, recursive=arguments.get("recursive", True), max_files=MAX_RESULTS, scan=scan)
                 )
                 return OperationResult(operation_id, "completed", {
                     "files": [p.relative_to(self.workspace).as_posix() for p in items],
-                    "truncated": len(items) >= MAX_RESULTS,
+                    "truncated": scan["truncated"] or len(items) >= MAX_RESULTS,
                 })
             if operation_id == "inspect_file":
                 path = self._path(arguments.get("path"))
@@ -426,7 +435,7 @@ class WorkspaceTools:
                     raise ValueError("pattern must be a non-empty filename pattern of at most 240 characters")
                 matches = []
                 scanned = 0
-                for candidate in self._iter_files(self.workspace, recursive=True, max_files=MAX_SCAN_FILES):
+                for candidate in self._iter_files(self.workspace, recursive=True, max_files=MAX_SCAN_FILES, scan=scan):
                     scanned += 1
                     if fnmatch.fnmatch(candidate.name.casefold(), pattern.casefold()):
                         matches.append(candidate.relative_to(self.workspace).as_posix())
@@ -434,7 +443,7 @@ class WorkspaceTools:
                             break
                 return OperationResult(operation_id, "completed", {
                     "files": matches,
-                    "truncated": len(matches) >= MAX_RESULTS or scanned >= MAX_SCAN_FILES,
+                    "truncated": scan["truncated"] or len(matches) >= MAX_RESULTS or scanned >= MAX_SCAN_FILES,
                 })
             if operation_id == "read_text":
                 path = self._path(arguments.get("path"))
@@ -449,7 +458,7 @@ class WorkspaceTools:
                 scanned_bytes = 0
                 text_suffixes = {".py", ".js", ".ts", ".json", ".md", ".txt", ".toml", ".yaml", ".yml"}
                 for candidate in self._iter_files(
-                    self.workspace, recursive=True, max_files=MAX_SCAN_FILES
+                    self.workspace, recursive=True, max_files=MAX_SCAN_FILES, scan=scan
                 ):
                     if len(hits) >= MAX_RESULTS or scanned_files >= MAX_SCAN_FILES or scanned_bytes >= MAX_SCAN_BYTES:
                         break
@@ -459,10 +468,15 @@ class WorkspaceTools:
                         path = self._path(str(candidate.relative_to(self.workspace)))
                         size = path.stat().st_size
                         if size > MAX_FILE or scanned_bytes + size > MAX_SCAN_BYTES:
+                            scan["truncated"] = True
                             continue
+                        raw = self._read_bounded(path, "search")
+                        if scanned_bytes + len(raw) > MAX_SCAN_BYTES:
+                            scan["truncated"] = True
+                            break
                         scanned_files += 1
-                        scanned_bytes += size
-                        with path.open("r", encoding="utf-8") as stream:
+                        scanned_bytes += len(raw)
+                        with StringIO(raw.decode("utf-8"), newline=None) as stream:
                             for number, line in enumerate(stream, 1):
                                 if query.casefold() in line.casefold():
                                     hits.append({
@@ -473,12 +487,13 @@ class WorkspaceTools:
                                     if len(hits) >= MAX_RESULTS:
                                         break
                     except (OSError, UnicodeError, ValueError):
+                        scan["truncated"] = True
                         continue
                 return OperationResult(operation_id, "completed", {
                     "matches": hits,
                     "scanned_files": scanned_files,
                     "scanned_bytes": scanned_bytes,
-                    "truncated": scanned_files >= MAX_SCAN_FILES or scanned_bytes >= MAX_SCAN_BYTES or len(hits) >= MAX_RESULTS,
+                    "truncated": scan["truncated"] or scanned_files >= MAX_SCAN_FILES or scanned_bytes >= MAX_SCAN_BYTES or len(hits) >= MAX_RESULTS,
                 })
             if operation_id == "create_artifact":
                 name, content = arguments.get("name"), arguments.get("content")

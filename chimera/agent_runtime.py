@@ -281,7 +281,7 @@ class AgentSessionStore:
         )
         args: list[object] = []
         if workspace is not None:
-            query += " AND workspace=?"; args.append(str(workspace))
+            query += " AND workspace=?"; args.append(str(Path(workspace).expanduser().resolve()))
         query += " ORDER BY updated_at DESC LIMIT ?"; args.append(max(1, min(limit, 200)))
         with transaction(self.db_path) as db:
             rows = db.execute(query, args).fetchall()
@@ -319,7 +319,7 @@ class AgentSessionStore:
 
     def messages(self, session_id: str) -> list[AgentMessage]:
         with transaction(self.db_path) as db:
-            rows = db.execute("SELECT message_id,session_id,role,content,created_at FROM agent_messages WHERE session_id=? ORDER BY created_at,message_id", (session_id,)).fetchall()
+            rows = db.execute("SELECT message_id,session_id,role,content,created_at FROM agent_messages WHERE session_id=? ORDER BY created_at,rowid", (session_id,)).fetchall()
         return [AgentMessage(*row) for row in rows]
 
     def events(self, session_id: str, after: int = 0) -> list[AgentEvent]:
@@ -358,9 +358,13 @@ class AgentSessionStore:
         return {"profile_id": row[0], "local_only": bool(row[1])} if row else {"profile_id": None, "local_only": True}
 
     @staticmethod
-    def _event(db, session_id: str, event_type: str, payload: dict) -> None:
+    def _event(db, session_id: str, event_type: str, payload: dict) -> AgentEvent:
         next_sequence = db.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM agent_events WHERE session_id=?", (session_id,)).fetchone()[0]
-        db.execute("INSERT INTO agent_events VALUES (?,?,?,?,?,?)", (uuid.uuid4().hex, session_id, event_type, next_sequence, json.dumps(payload, separators=(",", ":")), _now()))
+        event_id, created_at = uuid.uuid4().hex, _now()
+        encoded = json.dumps(payload, separators=(",", ":"))
+        db.execute("INSERT INTO agent_events VALUES (?,?,?,?,?,?)",
+                   (event_id, session_id, event_type, next_sequence, encoded, created_at))
+        return AgentEvent(event_id, session_id, event_type, json.loads(encoded), next_sequence, created_at)
 
 
 class AgentRuntime:
@@ -503,8 +507,7 @@ class AgentRuntime:
         with self._event_lock:
             with transaction(self.store.db_path) as db:
                 db.execute("BEGIN IMMEDIATE")
-                AgentSessionStore._event(db, session_id, event_type, payload)
-            event = self.store.events(session_id)[-1]
+                event = AgentSessionStore._event(db, session_id, event_type, payload)
             task_id = self._tasks.get(session_id)
             if task_id is None:
                 active_task = self.task_store.active_for_session(session_id)
@@ -2290,6 +2293,7 @@ class AgentRuntime:
         plan_id: str,
         invocation_id: str,
         approved: bool = False,
+        expected: dict | None = None,
     ) -> dict:
         """Execute a workflow step through the same policy boundary as agent tools."""
         session = self.store.session(session_id)
@@ -2352,10 +2356,26 @@ class AgentRuntime:
             permission = spec["permission"]
             needs_approval = permission not in {"workspace.read", "computer.observe"}
 
-        self._record(session_id, "tool.call.requested", {
-            "turn_id": plan_id, "invocation_id": invocation_id,
-            "tool": tool_id, "arguments": arguments, "source": "workflow",
-        })
+        pending = self.store.pending_tool(session_id)
+        matches = (
+            pending and pending.get("turn_id") == plan_id
+            and pending.get("tool") == tool_id
+            and pending.get("arguments") == arguments
+            and pending.get("invocation_id") == invocation_id
+        )
+        if approved:
+            if not needs_approval or not matches or (expected is not None and expected != pending):
+                raise PermissionError("approval does not match the exact pending workflow action")
+            self._claim_approval(pending)
+        elif needs_approval and pending:
+            if matches:
+                return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation_id, "arguments": arguments}
+            raise RuntimeError("another action is already awaiting approval in this session")
+        else:
+            self._record(session_id, "tool.call.requested", {
+                "turn_id": plan_id, "invocation_id": invocation_id,
+                "tool": tool_id, "arguments": arguments, "source": "workflow",
+            })
 
         if connector is not None:
             allowed, reason, action = connector.validate_action_call(
@@ -2386,16 +2406,7 @@ class AgentRuntime:
             })
             return {"status": "blocked", "error": str(exc)}
 
-        pending = self.store.pending_tool(session_id)
         if needs_approval and not approved:
-            if pending:
-                if (
-                    pending.get("tool") == tool_id
-                    and pending.get("arguments") == arguments
-                    and pending.get("invocation_id") == invocation_id
-                ):
-                    return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation_id, "arguments": arguments}
-                raise RuntimeError("another action is already awaiting approval in this session")
             self.store.set_pending_tool(session_id, plan_id, invocation_id, tool_id, arguments)
             with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='awaiting_approval',updated_at=? WHERE session_id=?", (_now(), session_id))
@@ -2406,20 +2417,10 @@ class AgentRuntime:
             return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation_id, "arguments": arguments}
 
         if needs_approval:
-            if (
-                not pending
-                or pending.get("tool") != tool_id
-                or pending.get("arguments") != arguments
-                or pending.get("invocation_id") != invocation_id
-                or session.get("state") != "awaiting_approval"
-            ):
-                raise PermissionError("approval does not match the exact pending workflow action")
             self._record(session_id, "tool.permission.granted", {
                 "turn_id": plan_id, "invocation_id": invocation_id,
                 "tool": tool_id, "source": "operator",
             })
-        elif approved:
-            raise PermissionError("this workflow action is not awaiting approval")
 
         self._record(session_id, "tool.started", {
             "turn_id": plan_id, "invocation_id": invocation_id,
@@ -2447,11 +2448,6 @@ class AgentRuntime:
         except Exception as exc:
             status, data, error = "failed", {}, str(exc)
 
-        if needs_approval:
-            self.store.clear_pending_tool(session_id)
-            with transaction(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
-
         verification = None
         if status == "completed":
             verification = self._verify_action_result(
@@ -2460,7 +2456,7 @@ class AgentRuntime:
             )
         message_payload = {
             "invocation_id": invocation_id, "tool": tool_id,
-            "result": data, "status": status, "error": error,
+            "arguments": arguments, "result": data, "status": status, "error": error,
         }
         event_payload = {
             "turn_id": plan_id, "invocation_id": invocation_id,
@@ -2612,6 +2608,9 @@ class AgentRuntime:
                 permission = tool_catalog()["operations"][operation]["permission"]
 
             invocation = decision.get("invocation_id") or uuid.uuid4().hex
+
+            if invocation.startswith("wf:"):
+                invocation = uuid.uuid4().hex  # Reserved for persisted workflow steps.
 
             # Some local providers reuse a call ID. Task updates are keyed by
             # invocation, so collisions would rewrite prior approval history.
