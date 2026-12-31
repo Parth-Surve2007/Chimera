@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from http.client import IncompleteRead, RemoteDisconnected
 import json
 import time
 import urllib.error
@@ -25,7 +26,7 @@ from ..schemas import (
 from ..usage import UniversalUsageAccountant
 from ..tool_schemas import openai_tool
 from ..ollama_manager import OllamaModelManager
-from ..ollama_failures import OllamaRequestError, diagnostic, failure_kind
+from ..ollama_failures import OllamaRequestError, classify_reason, diagnostic, failure_kind, request_report
 from ..observation_context import compact_history, model_observation
 
 
@@ -285,6 +286,8 @@ class OllamaAdapter(ModelProvider):
         request: GenerationRequest,
         cancel_event: Any = None,
         on_delta: Callable[[str], None] | None = None,
+        *,
+        diagnostics: dict | None = None,
     ) -> GenerationResponse:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("inference cancelled")
@@ -343,60 +346,64 @@ class OllamaAdapter(ModelProvider):
             raise ProviderConnectionError(str(exc), self.config.provider_id, request.model) from exc
 
         started = time.perf_counter()
-        try:
-            for attempt in range(2):
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("inference cancelled")
-                http_request = urllib.request.Request(
-                    self.base_url + "/api/chat",
-                    data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
+
+        def failure(kind, code=None):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("inference cancelled") from None
+            report = request_report(payload, len(encoded), started, kind, attempt)
+            return OllamaRequestError(diagnostic(code, report), self.config.provider_id,
+                                      request.model, code, report=report)
+
+        for attempt in range(2):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("inference cancelled")
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            http_request = urllib.request.Request(
+                self.base_url + "/api/chat", data=encoded,
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            try:
+                with urllib.request.urlopen(http_request, timeout=self.config.timeout_seconds) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                if isinstance(data, dict) and data.get("error"):
+                    raise failure(classify_reason(data["error"]), 200)
+                break
+            except urllib.error.HTTPError as exc:
                 try:
-                    with urllib.request.urlopen(http_request, timeout=self.config.timeout_seconds) as response:
-                        data = json.loads(response.read().decode("utf-8"))
-                    break
-                except urllib.error.HTTPError as exc:
-                    try:
-                        kind = failure_kind(exc)
-                    finally:
-                        exc.close()
-                    if cancel_event and cancel_event.is_set():
-                        raise InterruptedError("inference cancelled") from None
-                    if exc.code == 404:
-                        raise ProviderConnectionError(
-                            "Ollama could not find the selected model. Download it from Model Hub first.",
-                            self.config.provider_id, request.model, exc.code,
-                        ) from None
-                    # Retry only inference, before any tool can be dispatched.
-                    # Keep the model, context, instructions, tool schemas and history intact.
-                    if attempt == 0 and exc.code == 500 and kind == "allocation":
-                        payload["options"]["num_batch"] = 64
-                        continue
-                    raise OllamaRequestError(
-                        diagnostic(exc.code, kind, payload), self.config.provider_id,
-                        request.model, exc.code,
+                    kind = failure_kind(exc)
+                finally:
+                    exc.close()
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("inference cancelled") from None
+                if exc.code == 404:
+                    raise ProviderConnectionError(
+                        "Ollama could not find the selected model. Download it from Model Hub first.",
+                        self.config.provider_id, request.model, exc.code,
                     ) from None
-        except (InterruptedError, ProviderConnectionError):
-            raise
-        except TimeoutError:
-            raise OllamaRequestError(
-                "Local Ollama inference timed out. Check ollama ps and the server log.",
-                self.config.provider_id, request.model,
-            ) from None
-        except (OSError, urllib.error.URLError) as exc:
-            raise ProviderConnectionError(
-                "Local Ollama server is unavailable. Start Ollama and retry.",
-                self.config.provider_id,
-                request.model,
-            ) from exc
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ProviderMalformedResponseError(
-                "Ollama returned an invalid response.",
-                self.config.provider_id,
-                request.model,
-            ) from exc
+                # Retry only inference, before any tool can be dispatched.
+                if attempt == 0 and exc.code == 500 and kind == "allocation":
+                    payload["options"]["num_batch"] = 64
+                    continue
+                raise failure(kind, exc.code) from None
+            except InterruptedError:
+                raise
+            except (OSError, IncompleteRead) as exc:
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                if isinstance(reason, TimeoutError):
+                    raise failure("timeout") from None
+                if isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                                       RemoteDisconnected, IncompleteRead)):
+                    raise failure("interrupted") from None
+                raise ProviderConnectionError(
+                    "Local Ollama server is unavailable. Start Ollama and retry.",
+                    self.config.provider_id, request.model,
+                ) from exc
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ProviderMalformedResponseError(
+                    "Ollama returned an invalid response.",
+                    self.config.provider_id,
+                    request.model,
+                ) from exc
 
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("inference cancelled")
@@ -468,6 +475,8 @@ class OllamaAdapter(ModelProvider):
             session_id=request.session_id,
             provenance=self.provenance,
         )
+        if diagnostics is not None:
+            diagnostics.update(request_report(payload, len(encoded), started, "success", attempt))
         return GenerationResponse(
             content=content,
             tool_calls=tuple(parsed_calls),
