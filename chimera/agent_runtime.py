@@ -1574,6 +1574,20 @@ class AgentRuntime:
             "",
         )
         catalog = route_tool_catalog(eligible_catalog, objective)
+        discover = getattr(provider, "supports_local_tool_discovery", False) is True
+        if discover:
+            from .providers.ollama_discovery import LOOKUP, focus, select
+            context_limit = getattr(provider.config, "context_limit", None)
+            task_id = self._tasks.get(session["session_id"])
+            plan = self.task_store.read_plan(task_id).get("plan") if task_id else None
+            pinned = []
+            if plan:
+                pinned.extend(("agent.plan_read", "agent.plan_step_update"))
+                for step in plan["steps"]:
+                    if step["status"] == "in_progress":
+                        pinned.extend(step["allowed_tools"])
+            catalog = focus(catalog, eligible_catalog, objective, context_limit, pinned)
+            discover = any(item["id"] == LOOKUP for item in catalog["tools"])
         routing = catalog.get("routing", {})
         self._record(session["session_id"], "capability.route.selected", {
             "turn_id": turn_id,
@@ -1607,9 +1621,16 @@ class AgentRuntime:
             "utilization_percent": budget["utilization_percent"],
             "action": budget["action"],
         })
-        try:
-            raw = provider.decide(messages, catalog, **call_kwargs)
+
+        def decide(history):
+            raw = provider.decide(history, catalog, **call_kwargs)
+            if (discover and isinstance(raw, dict) and raw.get("type") == "tool_call"
+                    and raw.get("tool") == LOOKUP):
+                return raw
             return self._decision(raw)
+
+        try:
+            decision = decide(messages)
         except ValueError as exc:
             # Small local models occasionally return a fabricated tool-result
             # envelope ({tool, arguments, status, result}) instead of a
@@ -1633,8 +1654,41 @@ class AgentRuntime:
                 ),
                 created_at=_now(),
             )
-            repaired = provider.decide([*messages, repair], catalog, **call_kwargs)
-            return self._decision(repaired)
+            decision = decide([*messages, repair])
+
+        if not discover or decision.get("tool") != LOOKUP or decision["type"] != "tool_call":
+            return decision
+
+        args = decision.get("arguments")
+        query = args.get("query") if isinstance(args, dict) else None
+        if (not isinstance(query, str) or not query.strip() or len(query) > 160
+                or set(args) != {"query"}):
+            raise ValueError("tool discovery requires one short, nonempty query")
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("inference cancelled")
+        # Refresh the eligible set because desktop authorization can change
+        # while the model is thinking. Never store the model's search text.
+        current = self.store.session(session["session_id"])
+        if not current or current.get("workspace") != session.get("workspace") or current.get("mode") != session.get("mode"):
+            raise ValueError("session changed during tool discovery")
+        fresh = self._protocol_catalog(current)
+        matches = select(fresh, query, context_limit, lookup=True)
+        self._record(session["session_id"], "capability.lookup", {
+            "turn_id": turn_id, "matched_count": len(matches),
+            "selected_tool_ids": [item["id"] for item in matches][:40],
+        })
+        notice = AgentMessage(
+            message_id=uuid.uuid4().hex, session_id=session["session_id"], role="system",
+            content=("Tool lookup finished. No action ran. Use the matching tools now supplied."
+                     if matches else "No eligible tool matched. No action ran. Explain the limitation."),
+            created_at=_now(),
+        )
+        answer = provider.decide([notice, *messages], dict(fresh, tools=matches), **call_kwargs)
+        decision = self._decision(answer)
+        if decision["type"] == "tool_call" and decision["tool"] not in {t["id"] for t in matches}:
+            raise ValueError("tool was not returned by discovery")
+        return decision
+
 
     @staticmethod
     def _is_explicit_new_task(content: str) -> bool:

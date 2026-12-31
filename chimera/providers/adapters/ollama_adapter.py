@@ -76,6 +76,8 @@ class OllamaAdapter(ModelProvider):
     cannot silently turn this local provider into a remote inference endpoint.
     """
 
+    supports_local_tool_discovery = True
+
     def __init__(
         self,
         config: ProviderConfig,
