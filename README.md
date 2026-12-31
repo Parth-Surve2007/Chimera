@@ -137,6 +137,10 @@ Chimera may start the installed Ollama server. It sends synthetic inputs through
 
 The JSON lines contain counters and classified errors. Request bytes include all serialized fields. Tool bytes measure the serialized tool list alone. Neither is a token count. Two attempts indicate that Ollama first returned HTTP 500 with an allocation error and Chimera retried once with a smaller batch. An unknown 500 alone cannot establish memory pressure.
 
+The Ollama adapter budgets for the actual tool schemas and message formatting. It reserves space for replies and allows 512 tokens per image as a rough planning estimate. The model and resolution determine actual image cost. Under pressure, it first shortens older verified tool exchanges in the inference copy. If needed, it then retains marked excerpts of older assistant replies. It keeps the latest plain reply, user and system instructions, current turn, latest tool exchange, images, and failed or uncertain tool evidence. Stored conversations remain unchanged.
+
+Check `history_bytes_saved` and `estimated_excess_tokens` in the diagnostic output. A positive excess means the estimate still exceeds the window after compaction. Chimera sends the protected content intact because the estimate is approximate. A zero excess cannot rule out a context error.
+
 For a paused chat, match the UTC time in the notice with the Windows server log at `%LOCALAPPDATA%\Ollama\server.log`. The local `turn.paused` event also stores the diagnostic counters. Share the diagnostic rows instead of raw server logs, which may contain private information.
 
 ### Persistent agent runtime
