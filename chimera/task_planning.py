@@ -59,6 +59,10 @@ class OutcomeTaskStore(TaskStore):
                 );
                 CREATE INDEX IF NOT EXISTS idx_agent_task_plan_steps_plan
                     ON agent_task_plan_steps(plan_id, position);
+                CREATE TABLE IF NOT EXISTS agent_plan_execution_windows (
+                    plan_step_id TEXT PRIMARY KEY,
+                    last_position INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS agent_task_verifications (
                     verification_id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL,
@@ -288,6 +292,35 @@ class OutcomeTaskStore(TaskStore):
             })
         return self.read_plan(task_id)
 
+    @staticmethod
+    def _invalidated_steps(db, task_id, steps):
+        """Return settled steps whose evidence no longer proves completion."""
+        invalid = set()
+        for item in steps:
+            if item["status"] != "completed":
+                continue
+            if not item["evidence_step_ids"]:
+                invalid.add(item["step_key"])
+                continue
+            for evidence_id in item["evidence_step_ids"]:
+                row = db.execute(
+                    "SELECT s.status, v.status FROM agent_task_steps s "
+                    "JOIN agent_task_verifications v ON v.task_id=s.task_id "
+                    "AND v.execution_step_id=s.step_id WHERE s.task_id=? AND s.step_id=? "
+                    "ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1",
+                    (task_id, evidence_id),
+                ).fetchone()
+                if not row or row[0] != "completed" or row[1] != "verified":
+                    invalid.add(item["step_key"])
+                    break
+        # Plans are small and dependency order need not match display order.
+        for _ in range(len(steps)):
+            before = len(invalid)
+            invalid.update(item["step_key"] for item in steps if invalid.intersection(item["depends_on"]))
+            if len(invalid) == before:
+                break
+        return invalid
+
     def read_plan(self, task_id: str) -> dict[str, Any]:
         """Return the active dependency graph, ready steps, and bounded execution evidence."""
         if self.get(task_id) is None:
@@ -298,11 +331,13 @@ class OutcomeTaskStore(TaskStore):
             if plan is None:
                 return {"task_id": task_id, "plan": None, "ready_steps": [], "execution_evidence": []}
             rows = self._plan_step_rows(db, plan[0])
-        steps = [self._decode_plan_step(row) for row in rows]
+            steps = [self._decode_plan_step(row) for row in rows]
+            invalid = self._invalidated_steps(db, task_id, steps)
         by_key = {item["step_key"]: item for item in steps}
         ready = [
             item["step_key"] for item in steps
             if item["status"] in {"pending", "blocked"}
+            and item["step_key"] not in invalid
             and all(by_key[dep]["status"] in {"completed", "skipped"} for dep in item["depends_on"])
         ]
         evidence = []
@@ -325,6 +360,7 @@ class OutcomeTaskStore(TaskStore):
                 "steps": steps,
             },
             "ready_steps": ready,
+            "invalidated_steps": sorted(invalid),
             "execution_evidence": evidence,
         }
 
@@ -346,6 +382,8 @@ class OutcomeTaskStore(TaskStore):
         if len(active) != 1:
             return False, "a dependency plan is active, but no single plan step is marked in progress"
         step = active[0]
+        if step["step_key"] in context.get("invalidated_steps", []):
+            return False, "Dependency verification changed. Reinspect prior outputs before continuing."
         if tool_id not in step["allowed_tools"]:
             return False, (
                 f"tool {tool_id} is outside active plan step {step['step_key']}; "
@@ -397,6 +435,10 @@ class OutcomeTaskStore(TaskStore):
             if step is None:
                 raise KeyError(f"unknown plan step: {step_key}")
             current = step["status"]
+            if status in {"in_progress", "completed"} and step_key in self._invalidated_steps(
+                db, task_id, list(steps.values())
+            ):
+                raise ValueError("Dependency verification no longer supports this plan step")
             if current in {"completed", "skipped"}:
                 raise ValueError(f"settled plan step {step_key} is immutable; create a new plan version")
             if status == "in_progress":
@@ -416,6 +458,14 @@ class OutcomeTaskStore(TaskStore):
                     raise ValueError(
                         f"plan step {step_key} is not ready; dependencies remain: {unresolved}"
                     )
+                # Record the boundary in the same transaction as activation.
+                # A restarted process must not borrow earlier results from another
+                # step with the same tool allowlist.
+                db.execute(
+                    "INSERT OR REPLACE INTO agent_plan_execution_windows "
+                    "SELECT ?, COALESCE(MAX(position),0) FROM agent_task_steps WHERE task_id=?",
+                    (step["plan_step_id"], task_id),
+                )
             if status == "completed":
                 if current != "in_progress":
                     raise ValueError("a plan step must be in progress before it can be completed")
@@ -426,6 +476,12 @@ class OutcomeTaskStore(TaskStore):
                 if not settled_dependencies:
                     raise ValueError("plan step dependencies are not settled")
 
+                boundary = db.execute(
+                    "SELECT last_position FROM agent_plan_execution_windows WHERE plan_step_id=?",
+                    (step["plan_step_id"],),
+                ).fetchone()
+                if boundary is None:
+                    raise ValueError("Missing legacy activation boundary. Review the previous outcome before replanning. Do not replay it.")
                 actual_steps = {item["step_id"]: item for item in self.steps(task_id)}
                 for evidence_id in evidence_ids:
                     evidence = actual_steps.get(evidence_id)
@@ -437,6 +493,8 @@ class OutcomeTaskStore(TaskStore):
                         raise ValueError(
                             f"evidence tool {evidence['tool']} is not allowed for plan step {step_key}"
                         )
+                    if evidence["position"] <= boundary[0]:
+                        raise ValueError(f"evidence step {evidence_id} was recorded before step {step_key} started")
                     verification = db.execute(
                         "SELECT status,verifier_id FROM agent_task_verifications "
                         "WHERE task_id=? AND execution_step_id=? "
@@ -575,9 +633,10 @@ class OutcomeTaskStore(TaskStore):
         """Rebuild verification rows from durable completion events after a crash."""
         with sqlite3.connect(self.db_path) as db:
             rows = db.execute(
-                "SELECT event_id,payload FROM agent_task_events "
-                "WHERE task_id=? AND event_type='tool.completed' "
-                "ORDER BY rowid DESC LIMIT 500",
+                "SELECT e.event_id,e.payload FROM agent_task_events e "
+                "WHERE e.task_id=? AND e.event_type='tool.completed' "
+                "AND NOT EXISTS (SELECT 1 FROM agent_task_verifications v "
+                "WHERE v.source_event_id=e.event_id) ORDER BY e.rowid DESC LIMIT 500",
                 (task_id,),
             ).fetchall()
         for event_id, encoded_payload in reversed(rows):
@@ -592,15 +651,12 @@ class OutcomeTaskStore(TaskStore):
             if not isinstance(verification, dict) or not invocation_id:
                 continue
             with sqlite3.connect(self.db_path) as db:
-                already_recorded = db.execute(
-                    "SELECT 1 FROM agent_task_verifications WHERE source_event_id=?",
-                    (event_id,),
-                ).fetchone()
-                if already_recorded:
-                    continue
                 step = db.execute(
-                    "SELECT step_id,status,tool FROM agent_task_steps "
-                    "WHERE task_id=? AND invocation_id=? ORDER BY position DESC LIMIT 1",
+                    "SELECT s.step_id,s.status,s.tool FROM agent_task_steps s "
+                    "WHERE s.task_id=? AND s.invocation_id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM agent_task_verifications v "
+                    "WHERE v.task_id=s.task_id AND v.execution_step_id=s.step_id) "
+                    "ORDER BY s.position DESC LIMIT 1",
                     (task_id, invocation_id),
                 ).fetchone()
             if not step or step[1] != "completed" or step[2] != payload.get("tool"):
@@ -619,15 +675,72 @@ class OutcomeTaskStore(TaskStore):
                 "kind": "plan_step",
                 "id": item["plan_step_id"],
                 "step_key": item["step_key"],
-                "status": item["status"],
+                "status": "blocked" if item["step_key"] in context["invalidated_steps"] else item["status"],
                 "description": item["description"],
             }
             for item in plan["steps"]
-            if item["status"] not in {"completed", "skipped"}
+            if item["status"] not in {"completed", "skipped"} or item["step_key"] in context["invalidated_steps"]
         ]
+
+    def _resolved_edit_conflicts(self, task_id: str) -> set[str]:
+        """Keep rejected preflights in history, never as completion evidence.
+
+        An edit stopped before approval can be superseded by the same patch
+        after verified inspection and separately approved execution. Derive
+        this from current verification rows so revoked evidence fails closed.
+        """
+        conflicts = {}
+        inspected = {}
+        resolved = set()
+        for step in self.steps(task_id):
+            tool = step["tool"]
+            if tool not in {"workspace.edit_file", "workspace.inspect_file"}:
+                continue
+            try:
+                args = json.loads(step["arguments"] or "{}")
+                result = json.loads(step["result"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(args, dict) or not isinstance(result, dict):
+                continue
+            path = args.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            patch = (path, args.get("old_text"), args.get("new_text"))
+            key = step["step_id"]
+            if tool == "workspace.edit_file":
+                if not all(isinstance(field, str) for field in patch):
+                    continue
+                if (step["status"] == "blocked" and not step["approval_required"]
+                        and result.get("conflict") is True
+                        and result.get("expected_sha256") == args.get("expected_sha256")):
+                    conflicts.setdefault(patch, []).append(key)
+                    inspected.pop(path, None)
+                    continue
+            if not conflicts or step["status"] != "completed":
+                continue
+            check = self.verification_for_step(task_id, key) or {}
+            if check.get("status") != "verified" or check.get("verifier_id") != tool + ".postcondition":
+                continue
+            evidence = check.get("evidence", {})
+            if tool == "workspace.inspect_file":
+                digest = evidence.get("sha256")
+                if isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest):
+                    inspected[path] = digest
+            else:
+                before = inspected.pop(path, None)
+                if (before and step["approval_required"]
+                        and args.get("expected_sha256") == before == evidence.get("sha256_before")
+                        and evidence.get("sha256") == result.get("sha256")
+                        and evidence.get("sha256") and before != evidence["sha256"]):
+                    resolved.update(conflicts.pop(patch, []))
+        return resolved
 
     def completion_blockers(self, task_id):
         blockers = super().completion_blockers(task_id)
+        if any(b.get("tool") == "workspace.edit_file" and b["status"] == "blocked" for b in blockers):
+            resolved = self._resolved_edit_conflicts(task_id)
+            blockers = [b for b in blockers if b["kind"] != "step" or b["id"] not in resolved]
         blockers.extend(self.plan_blockers(task_id))
         return blockers
 

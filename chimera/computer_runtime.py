@@ -1329,6 +1329,11 @@ class ComputerSessionManager:
         ]
         backend = "uia" if self.uia is not None and uia_elements else "win32"
         elements = []
+        # A new generation invalidates all older references in this session.
+        # Prune only this session so other windows' sessions remain usable.
+        for key, previous in list(self.references.items()):
+            if previous.session_id == session_id and previous.generation < generation:
+                self.references.pop(key, None)
         if backend == "uia":
             for element in uia_elements:
                 reference = ElementReference(
@@ -1738,6 +1743,7 @@ class ComputerSessionManager:
             fields = (
                 "runtime_id", "process_id", "automation_id", "class_name",
                 "control_type", "name", "rectangle", "enabled", "offscreen", "patterns",
+                "parent", "focused", "selected", "toggle_state",
             )
             def signature(items):
                 return [

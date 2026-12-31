@@ -76,7 +76,7 @@ _APPLICATION_HINTS: dict[str, tuple[str, ...]] = {
 
 _WORKSPACE_READ_IDS = {
     "workspace.list_files", "workspace.inspect_file", "workspace.search_files",
-    "workspace.search_text", "workspace.read_text",
+    "workspace.search_text", "workspace.read_text", "workspace.read_document",
 }
 _WORKSPACE_WRITE_IDS = {
     "workspace.create_artifact", "workspace.create_file", "workspace.edit_file",
@@ -146,6 +146,8 @@ def _tool_category(tool: dict[str, Any]) -> str:
         return "workspace_read"
     if tool_id == "workspace.create_document":
         return "documents"
+    if tool_id in {"workspace.create_workbook", "workspace.read_workbook"}:
+        return "spreadsheets"
     if tool_id == "workspace.create_pdf":
         return "pdf"
     if tool_id in _WORKSPACE_WRITE_IDS:
@@ -234,7 +236,7 @@ def route_tool_catalog(catalog: dict[str, Any], objective: str) -> dict[str, Any
     selected_categories = set(scores)
     if "workspace_write" in selected_categories:
         selected_categories.add("workspace_read")
-    if "documents" in selected_categories or "pdf" in selected_categories:
+    if selected_categories & {"documents", "pdf", "spreadsheets"}:
         selected_categories.add("workspace_read")
     if "terminal" in selected_categories:
         selected_categories.add("workspace_read")

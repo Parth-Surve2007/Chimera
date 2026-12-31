@@ -48,6 +48,7 @@ class ProposedSkill:
     source_task_ids: list[str] = field(default_factory=list)
     revision: int = 1
     usage_count: int = 0
+    usage_task_ids: list[str] = field(default_factory=list)
     success_count: int = 0
     failure_count: int = 0
     last_used_at: str | None = None
@@ -183,7 +184,7 @@ class SkillStore:
                 for key in (
                     "status", "usage_count", "success_count", "failure_count",
                     "last_used_at", "last_outcome", "review_required", "locked", "pinned",
-                    "evidence_count", "source_task_ids",
+                    "evidence_count", "source_task_ids", "usage_task_ids",
                 ):
                     if key in previous:
                         data[key] = previous[key]
@@ -333,7 +334,7 @@ class SkillStore:
             self._history(key, skill_id, before, target)
             return True
 
-    def record_use(self, skill_id: str, outcome: str) -> bool:
+    def record_use(self, skill_id: str, outcome: str, *, task_id=None, expected_hash=None) -> bool:
         """Track outcomes; repeated failures flag a skill for human review."""
         if outcome not in {"completed", "failed", "partial", "cancelled"}:
             raise ValueError("outcome must be completed, failed, partial, or cancelled")
@@ -342,7 +343,16 @@ class SkillStore:
             target = next((item for item in skills if item.get("skill_id") == skill_id), None)
             if not target or target.get("status") != "approved":
                 return False
+            if expected_hash and (target.get("review_required")
+                                  or skill_content_sha256(target) != expected_hash
+                                  or target.get("validated_content_hash") != expected_hash):
+                return False
             before = dict(target)
+            if task_id:
+                previous_ids = target.get("usage_task_ids", [])
+                if task_id in previous_ids:
+                    return False
+                target["usage_task_ids"] = [*previous_ids[-99:], task_id]
             target["usage_count"] = int(target.get("usage_count", 0)) + 1
             if outcome == "completed":
                 target["success_count"] = int(target.get("success_count", 0)) + 1

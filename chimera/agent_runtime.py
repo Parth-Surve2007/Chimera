@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from .tools import WorkspaceTools, tool_catalog
+from .tools import OperationResult, WorkspaceTools, tool_catalog
 from .context_budget import estimate_context_budget
 from .capability_routing import route_tool_catalog
 from .computer_use import WindowsComputerUse
@@ -32,6 +32,7 @@ from .action_verification import ActionVerifier
 from .goals import GoalStore
 from .goal_embeddings import OllamaGoalEmbeddingReranker
 from .learning import SkillStore, ExperienceLearningEngine
+from .skill_plans import approved_content, plan_template, rank_key
 
 
 MAX_SUBAGENTS_PER_DELEGATION = 3
@@ -370,7 +371,6 @@ class AgentRuntime:
         self.goal_embedding_reranker = OllamaGoalEmbeddingReranker()
         self.skill_store = SkillStore(store.db_path.parent / "skills.json")
         self.learning_engine = ExperienceLearningEngine(self.skill_store)
-        self._skills_used: dict[str, set[str]] = {}
         self._tasks = {}
         self._listeners = {}
         self._listener_lock = threading.Lock()
@@ -450,17 +450,35 @@ class AgentRuntime:
         register(session_id, on_events)
 
     def cancel(self, session_id: str) -> bool:
-        if not self.store.session(session_id):
-            return False
-        self._cancelled.add(session_id)
-        if session_id in self._cancel_events:
-            self._cancel_events[session_id].set()
+        event = self._cancel_events.get(session_id)
         with sqlite3.connect(self.store.db_path) as db:
-            db.execute(
-                "UPDATE agent_sessions SET state='cancelled',updated_at=? "
-                "WHERE session_id=? AND state IN ('reasoning','awaiting_approval')",
-                (_now(), session_id),
-            )
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT s.state,p.invocation_id FROM agent_sessions s LEFT JOIN "
+                "agent_pending_tools p USING(session_id) WHERE s.session_id=?", (session_id,)
+            ).fetchone()
+            if not row or row[0] not in ("reasoning", "awaiting_approval"):
+                return False
+            waiting = row[0] == "awaiting_approval"
+            if waiting and str(row[1]).startswith("wf:"):
+                # Workflow checkpoints are owned by the workflow orchestrator.
+                return False
+            if waiting:
+                db.execute("DELETE FROM agent_pending_tools WHERE session_id=?", (session_id,))
+            db.execute("UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
+                       (_now(), session_id))
+        if event is not None:
+            event.set()
+        if waiting:
+            task = self.task_store.active_for_session(session_id)
+            if task:
+                self._tasks[session_id] = task.task_id
+                self.task_store.transition(task.task_id, "cancelled")
+                self._finish_skill_usage(session_id, "cancelled")
+            if row[1]:
+                self._record(session_id, "tool.permission.cancelled", {"invocation_id": row[1]})
+        else:
+            self._cancelled.add(session_id)
         # A parent cancellation cascades only to its persisted, currently
         # running children. Child sessions have no delegation authority of
         # their own, so this cannot recursively fan out.
@@ -471,6 +489,8 @@ class AgentRuntime:
                 pass
             self.cancel(child_session_id)
         self._record(session_id, "turn.cancelled", {})
+        if waiting:
+            self._tasks.pop(session_id, None)
         return True
 
     def _record(self, session_id: str, event_type: str, payload: dict):
@@ -818,6 +838,16 @@ class AgentRuntime:
                 {"id": "agent.todo_read", "description": "Read the current task checklist.", "arguments": {}, "permission": "agent.progress"},
                 {"id": "agent.todo_write", "description": "Create or update a checklist. Each item has content and status: pending, in_progress, completed, or blocked.", "arguments": {"todos": [{"content": "string", "status": "pending|in_progress|completed|blocked"}]}, "permission": "agent.progress"},
                 {
+                    "id": "agent.skill_plan",
+                    "description": (
+                        "Start an empty task plan from one approved skill. Use after skill_read when the "
+                        "procedure matches the current goal. Only tool order is reused. Read the plan, "
+                        "start each step and supply fresh arguments. Normal approvals and verification apply."
+                    ),
+                    "arguments": {"skill_id": "string"},
+                    "permission": "agent.progress",
+                },
+                {
                     "id": "agent.plan_write",
                     "description": (
                         "Create or revise the durable dependency graph for a multi-step task. "
@@ -923,7 +953,7 @@ class AgentRuntime:
             if not isinstance(value.get("content"), str) or not value["content"].strip(): raise ValueError("message content must be non-empty")
             return value
         tool = value.get("tool")
-        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read", "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks"}
+        internal_tools = {"agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read", "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.skill_plan", "agent.delegate_tasks"}
         if not isinstance(tool, str) or not (
             tool.startswith("workspace.") or tool.startswith("computer.")
             or tool.startswith("application.") or tool in internal_tools
@@ -958,9 +988,9 @@ class AgentRuntime:
             if arguments:
                 raise ValueError(f"{operation} does not accept arguments")
             return
-        if operation == "agent.skill_read":
+        if operation in {"agent.skill_read", "agent.skill_plan"}:
             if set(arguments) != {"skill_id"} or not isinstance(arguments.get("skill_id"), str) or not arguments["skill_id"].strip():
-                raise ValueError("agent.skill_read requires one non-empty skill_id")
+                raise ValueError(f"{operation} requires one non-empty skill_id")
             if len(arguments["skill_id"]) > 128:
                 raise ValueError("skill_id exceeds the maximum length")
             return
@@ -1050,13 +1080,16 @@ class AgentRuntime:
             "create_artifact": {"name": str, "content": str},
             "create_file": {"path": str, "content": str},
             "edit_file": {"path": str, "expected_sha256": str, "old_text": str, "new_text": str},
+            "read_document": {"path": str, "page": int, "offset": int, "limit": int, "expected_sha256": str},
+            "read_workbook": {"path": str, "sheet": str, "start_row": int, "start_column": int, "limit": int},
+            "create_workbook": {"path": str, "recipe_json": str},
             "create_document": {"path": str, "title": str, "content": str},
             "create_pdf": {"path": str, "title": str, "content": str},
             "computer.list_applications": {},
             "computer.list_installed_applications": {},
             "computer.list_windows": {},
             "computer.inspect_controls": {"session_id": str, "hwnd": int},
-            "computer.inspect_elements": {"session_id": str, "hwnd": int, "depth": int, "limit": int},
+            "computer.inspect_elements": {"session_id": str, "hwnd": int, "depth": int, "limit": int, "query": str},
             "computer.launch": {"executable": str},
             "computer.run_command": {"command": str, "cwd": str, "timeout_seconds": int},
             "computer.start_command": {"command": str, "cwd": str, "timeout_seconds": int},
@@ -1133,7 +1166,11 @@ class AgentRuntime:
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"invalid expected_state: {exc}") from exc
 
+        if operation == "computer.inspect_elements" and "query" in arguments:
+            if not arguments["query"].strip() or len(arguments["query"]) > 96:
+                raise ValueError("query must be nonempty text of at most 96 characters")
         required_arguments = {
+            "computer.inspect_elements": {"session_id"},
             "computer.run_command": {"command", "cwd", "timeout_seconds"},
             "computer.start_command": {"command", "cwd", "timeout_seconds"},
             "computer.command_status": {"command_session_id"},
@@ -1875,17 +1912,40 @@ class AgentRuntime:
         }
 
     def _finish_skill_usage(self, session_id: str, outcome: str) -> None:
-        """Close usage records for skills read during this task."""
-        skill_ids = self._skills_used.pop(session_id, set())
-        for skill_id in skill_ids:
-            try:
-                self.skill_store.record_use(skill_id, outcome)
-            except Exception as exc:
-                self._record(session_id, "learning.skill_usage_failed", {
-                    "skill_id": skill_id,
-                    "outcome": outcome,
-                    "error": str(exc)[:300],
+        """Count actual skill plans, including ones resumed after a restart."""
+        task_id = self._tasks.get(session_id)
+        if not task_id or outcome == "partial":
+            return
+        try:
+            with sqlite3.connect(self.store.db_path) as db:
+                row = db.execute(
+                    "SELECT payload FROM agent_task_events WHERE task_id=? AND "
+                    "event_type='learning.plan.created' ORDER BY rowid DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+            if not row:
+                return
+            origin = json.loads(row[0])
+            state = self.task_store.read_plan(task_id)
+            plan = state.get("plan")
+            if not plan or plan["plan_id"] != origin["plan_id"]:
+                return
+            if outcome == "completed" and (
+                not self.task_store.can_complete(task_id)
+                or len(plan["steps"]) != origin["step_count"]
+                or any(step["status"] != "completed" for step in plan["steps"])
+            ):
+                outcome = "partial"
+            if self.skill_store.record_use(
+                origin["skill_id"], outcome, task_id=task_id, expected_hash=origin["content_hash"],
+            ):
+                self._record(session_id, "learning.plan.outcome", {
+                    "skill_id": origin["skill_id"], "task_id": task_id, "outcome": outcome,
                 })
+        except Exception as exc:
+            self._record(session_id, "learning.skill_usage_failed", {
+                "task_id": task_id, "outcome": outcome, "error": type(exc).__name__,
+            })
 
     def _propose_skill_from_completed_task(self, session_id: str, task_id: str | None):
         """Turn a settled task trace into a pending proposal, never an auto-approved skill."""
@@ -2062,7 +2122,6 @@ class AgentRuntime:
             active_task = None
 
         selected_task = resume_task or active_task
-        self._skills_used.setdefault(session_id, set())
         message = self.store.add_message(session_id, "user", content)
         cancel_event = threading.Event()
         self._cancel_events[session_id] = cancel_event
@@ -2103,7 +2162,7 @@ class AgentRuntime:
                     "provider": type(provider).__name__,
                 })
             if hasattr(provider, "decide"):
-                return self._agent_loop(session_id, session, message, cancel_event=cancel_event)
+                return self._agent_loop(session_id, session, message, cancel_event=cancel_event, extend_on_progress=True)
             kwargs = {
                 "session": session,
                 "cancel_event": cancel_event,
@@ -2152,6 +2211,7 @@ class AgentRuntime:
             return {"status": "failed", "error": str(exc)}
         finally:
             self._cancel_events.pop(session_id, None)
+            self._cancelled.discard(session_id)
             self._active_providers.pop(session_id, None)
             task_id = self._tasks.pop(session_id, None)
             if task_id:
@@ -2398,7 +2458,7 @@ class AgentRuntime:
         }
 
 
-    def _agent_loop(self, session_id, session, message, approved_invocation=None, max_turns=8, max_tools=12, cancel_event=None):
+    def _agent_loop(self, session_id, session, message, approved_invocation=None, max_turns=8, max_tools=12, cancel_event=None, extend_on_progress=False):
         is_subagent = self.store.is_subagent(session_id)
         if is_subagent:
             max_turns = min(max_turns, MAX_SUBAGENT_TURNS)
@@ -2408,7 +2468,12 @@ class AgentRuntime:
         tools = None
         if workspace is not None and workspace.is_dir():
             tools = WorkspaceTools(workspace, self._artifact_output_dir(workspace, session_id))
-        for _ in range(max_turns):
+        # Budget extensions require settled steps with verified evidence.
+        # Four additional decisions cover start, act, observe and settle.
+        progress_credits = 4 if extend_on_progress and not is_subagent else 0
+        remaining_turns = max_turns
+        while remaining_turns > 0:
+            remaining_turns -= 1
             if cancel_event is not None and cancel_event.is_set():
                 self._cancelled.add(session_id)
             if session_id in self._cancelled:
@@ -2499,7 +2564,7 @@ class AgentRuntime:
                 continue
             is_agent_tool = tool_id in {
                 "agent.todo_read", "agent.todo_write", "agent.plan_write", "agent.plan_read",
-                "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.delegate_tasks",
+                "agent.plan_step_update", "agent.skill_list", "agent.skill_read", "agent.skill_plan", "agent.delegate_tasks",
             }
             is_app_tool = tool_id.startswith("application.")
             app_connector, app_action = None, None
@@ -2527,6 +2592,18 @@ class AgentRuntime:
                 permission = tool_catalog()["operations"][operation]["permission"]
 
             invocation = decision.get("invocation_id") or uuid.uuid4().hex
+
+            # Some local providers reuse a call ID. Task updates are keyed by
+            # invocation, so collisions would rewrite prior approval history.
+            active_task_id = self._tasks.get(session_id)
+            if active_task_id and decision.get("invocation_id"):
+                with sqlite3.connect(self.store.db_path) as db:
+                    collision = db.execute(
+                        "SELECT 1 FROM agent_task_steps WHERE task_id=? AND invocation_id=? LIMIT 1",
+                        (active_task_id, invocation),
+                    ).fetchone()
+                if collision:
+                    invocation = uuid.uuid4().hex
 
             # A small model can loop on the same failing tool call. Detect an
             # exact repeat within this user turn, feed back the original error,
@@ -2638,7 +2715,7 @@ class AgentRuntime:
                     and permission == "computer.observe"
                 )
                 safe_launch_preflight = tool_id == "computer.launch"
-                if not (safe_preflight_observation or safe_launch_preflight):
+                if not (safe_preflight_observation or safe_launch_preflight or tool_id.startswith("agent.plan_")):
                     raise
                 validation_error = (
                     "Tool arguments were rejected before execution: "
@@ -2818,7 +2895,7 @@ class AgentRuntime:
                     continue
                 decision["arguments"]["executable"] = launch_preflight["application"]
 
-            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf"}:
+            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook"}:
                 operation_name = tool_id.removeprefix("workspace.")
                 preflight = tools.run(operation_name, decision["arguments"], approved=False)
                 if preflight.status != "awaiting_approval":
@@ -2831,6 +2908,17 @@ class AgentRuntime:
                         "status": preflight.status,
                         "error": error,
                     }
+                    if tool_id == "workspace.edit_file" and preflight.data.get("conflict") is True:
+                        payload["recovery"] = {
+                            "kind": "stale_edit",
+                            "next": ["workspace.inspect_file", "workspace.read_text"],
+                            "instruction": (
+                                "Inspect the same path and read its current contents. Recheck the "
+                                "unique anchor and user intent. If still applicable, propose the "
+                                "same patch with the newly inspected hash for separate approval. "
+                                "If the plan excludes inspection, revise the plan first."
+                            ),
+                        }
                     self.store.add_message(session_id, "tool", json.dumps(payload, separators=(",", ":")))
                     self._record(session_id, "tool.failed", {
                         "turn_id": turn_id,
@@ -2844,8 +2932,15 @@ class AgentRuntime:
                     continue
 
             if needs_approval:
-                self.store.set_pending_tool(session_id, turn_id, invocation, tool_id, decision["arguments"])
-                with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='awaiting_approval',updated_at=? WHERE session_id=?", (_now(), session_id))
+                with sqlite3.connect(self.store.db_path) as db:
+                    updated = db.execute(
+                        "UPDATE agent_sessions SET state='awaiting_approval',updated_at=? "
+                        "WHERE session_id=? AND state='reasoning'", (_now(), session_id))
+                    if not updated.rowcount:
+                        raise InterruptedError("Turn stopped before requesting approval")
+                    db.execute("INSERT INTO agent_pending_tools VALUES (?,?,?,?,?,?)",
+                               (session_id, turn_id, invocation, tool_id,
+                                json.dumps(decision["arguments"], separators=(",", ":")), _now()))
                 self._record(session_id, "tool.permission.required", {"turn_id": turn_id, "invocation_id": invocation, "tool": tool_id, "arguments": decision["arguments"]})
                 return {"status": "awaiting_approval", "tool": tool_id, "invocation_id": invocation, "arguments": decision["arguments"]}
             self._record(session_id, "tool.started", {"turn_id": turn_id, "invocation_id": invocation, "tool": tool_id, "arguments": decision["arguments"]})
@@ -3032,18 +3127,13 @@ class AgentRuntime:
                     approved = [
                         item for item in self.skill_store.list()
                         if isinstance(item, dict)
-                        and item.get("status") == "approved"
-                        and not bool(item.get("review_required"))
+                        and approved_content(item)
                         and isinstance(item.get("skill_id"), str)
                         and isinstance(item.get("name"), str)
                     ]
-                    # Pinned procedures are surfaced first; frequently useful skills
-                    # follow. This changes discovery order, never their authority.
-                    approved.sort(key=lambda item: (
-                        not bool(item.get("pinned")),
-                        -(item.get("usage_count", 0) if type(item.get("usage_count", 0)) is int else 0),
-                        str(item.get("name") or "").casefold(),
-                    ))
+                    latest_request = next((m.content for m in reversed(self.store.messages(session_id))
+                                           if m.role == "user"), "")
+                    approved.sort(key=lambda item: rank_key(item, latest_request))
                     approved = approved[:40]
                     data = {
                         "skills": [
@@ -3067,13 +3157,31 @@ class AgentRuntime:
                         "notice": "Skill summaries are discovery metadata. Read a skill only when relevant. Skills never grant permissions or authorize actions.",
                     }
                     result = type("ProgressResult", (), {"data": data, "status": "completed", "error": None})()
+                elif tool_id == "agent.skill_plan":
+                    skill_id = decision["arguments"]["skill_id"]
+                    task_id = self._tasks.get(session_id)
+                    try:
+                        if not task_id or self.task_store.read_plan(task_id)["plan"] is not None:
+                            raise ValueError("A fresh task without an existing plan is required")
+                        item = self.skill_store.get(skill_id)
+                        steps = plan_template(item, self._protocol_catalog(session)["tools"], session["mode"])
+                        data = self.task_store.write_plan(
+                            task_id, steps, "Reuse approved tool order with fresh arguments and independent checks.",
+                        )
+                    except (KeyError, ValueError, PermissionError) as exc:
+                        result = OperationResult(tool_id, "failed", {"status": "skill_plan_blocked"}, str(exc)[:420])
+                    else:
+                        self._record(session_id, "learning.plan.created", {
+                            "task_id": task_id, "skill_id": skill_id, "plan_id": data["plan"]["plan_id"],
+                            "content_hash": item["validated_content_hash"], "step_count": len(steps),
+                        })
+                        result = OperationResult(tool_id, "completed", data)
                 elif tool_id == "agent.skill_read":
                     skill_id = decision["arguments"]["skill_id"]
                     item = next((
                         value for value in self.skill_store.list()
                         if isinstance(value, dict) and value.get("skill_id") == skill_id
-                        and value.get("status") == "approved"
-                        and not bool(value.get("review_required"))
+                        and approved_content(value)
                     ), None)
                     if item is None:
                         result = type("ProgressResult", (), {
@@ -3099,7 +3207,6 @@ class AgentRuntime:
                             data["reusable_steps"] = data["reusable_steps"][:8]
                             data["description"] = data["description"][:400]
                             data["truncated"] = True
-                        self._skills_used.setdefault(session_id, set()).add(skill_id)
                         result = type("ProgressResult", (), {"data": data, "status": "completed", "error": None})()
                 else:
                     task_id = self._tasks.get(session_id)
@@ -3115,32 +3222,40 @@ class AgentRuntime:
                             "data": {"task_id": task_id, "todos": self.task_store.write_todos(task_id, decision["arguments"]["todos"])},
                             "status": "completed", "error": None,
                         })()
-                    elif tool_id == "agent.plan_write":
-                        data = self.task_store.write_plan(
-                            task_id,
-                            decision["arguments"]["steps"],
-                            decision["arguments"].get("rationale", ""),
-                        )
-                        result = type("ProgressResult", (), {
-                            "data": data, "status": "completed", "error": None,
-                        })()
-                    elif tool_id == "agent.plan_read":
-                        result = type("ProgressResult", (), {
-                            "data": self.task_store.read_plan(task_id),
-                            "status": "completed", "error": None,
-                        })()
-                    elif tool_id == "agent.plan_step_update":
+                    elif tool_id in {"agent.plan_write", "agent.plan_read", "agent.plan_step_update"}:
                         args = decision["arguments"]
-                        data = self.task_store.update_plan_step(
-                            task_id,
-                            args["step_key"],
-                            args["status"],
-                            evidence_step_ids=args.get("evidence_step_ids"),
-                            note=args.get("note", ""),
-                        )
-                        result = type("ProgressResult", (), {
-                            "data": data, "status": "completed", "error": None,
-                        })()
+                        try:
+                            if tool_id == "agent.plan_write":
+                                data = self.task_store.write_plan(task_id, args["steps"], args.get("rationale", ""))
+                            elif tool_id == "agent.plan_read":
+                                data = self.task_store.read_plan(task_id)
+                            else:
+                                data = self.task_store.update_plan_step(
+                                    task_id, args["step_key"], args["status"],
+                                    evidence_step_ids=args.get("evidence_step_ids"),
+                                    note=args.get("note", ""),
+                                )
+                        except (KeyError, ValueError) as exc:
+                            # The store rejected the proposed state change. Give
+                            # the model fresh readiness data without bypassing it.
+                            state = self.task_store.read_plan(task_id)
+                            result = OperationResult(tool_id, "failed", {
+                                "status": "plan_rejected",
+                                "ready_steps": state.get("ready_steps", []),
+                                "invalidated_steps": state.get("invalidated_steps", []),
+                                "next": "Read agent.plan_read and correct the proposal. Do not replay actions.",
+                            }, str(exc)[:420])
+                        else:
+                            result = OperationResult(tool_id, "completed", data)
+                            if (progress_credits and tool_id == "agent.plan_step_update"
+                                    and args["status"] == "completed"):
+                                progress_credits -= 1
+                                remaining_turns += 4
+                                max_tools += 4
+                                self._record(session_id, "task.plan.progress_budget", {
+                                    "turn_id": turn_id, "step_key": args["step_key"],
+                                    "additional_decisions": 4, "remaining_decisions": remaining_turns,
+                                })
                     else:
                         result = type("ProgressResult", (), {
                             "data": {}, "status": "failed", "error": "unsupported agent progress tool",
@@ -3207,16 +3322,43 @@ class AgentRuntime:
         text = str(request or "").strip().casefold()
         if not re.match(r"^(?:please\s+)?(?:create|make|write|generate|draft)\b", text):
             return False
-        follow_up = re.compile(
-            r"\b(?:(?:and\s+)?then|after that|and)\s+"
-            r"(?:open|launch|run|send|email|upload|download|print|share|attach|"
-            r"install|execute|verify|inspect)\b"
+        # Multiple named outputs or format pairs need another decision even
+        # when the second request omits the verb ("a.docx and b.pdf").
+        outputs = re.findall(r"\b[\w-]+\.[a-z0-9]{1,10}\b", text)
+        formats = set(re.findall(r"\b(?:docx|word|pdf|csv|xlsx|excel|markdown)\b", text))
+        aliases = {"word": "docx", "excel": "xlsx"}
+        if len(outputs) > 1 or len({aliases.get(fmt, fmt) for fmt in formats}) > 1:
+            return False
+        if re.search(r"\b(?:both|multiple|two|three|separate|\d+)\s+(?:files|reports|documents|copies)\b", text):
+            return False
+        return not re.search(
+            r"(?:\b(?:then|after that|and|also|next|before)\b|[.!?;,\n])\s*"
+            r"(?:please\s+)?(?:open|launch|run|send|email|upload|download|print|share|attach|"
+            r"install|execute|verify|inspect|create|make|write|generate|draft|save|export|"
+            r"convert|copy|edit|read|check|test|compile|build|render|compare|summari[sz]e)\b",
+            text,
         )
-        return not bool(follow_up.search(text))
 
-    def approve_pending(self, session_id: str, approve: bool) -> dict:
+    def _claim_approval(self, pending):
+        """Serialize Stop, Deny and Approve across workers at the dispatch boundary."""
+        with sqlite3.connect(self.store.db_path) as db:
+            updated = db.execute(
+                "UPDATE agent_sessions SET state='reasoning',updated_at=? "
+                "WHERE session_id=? AND state='awaiting_approval' AND EXISTS ("
+                "SELECT 1 FROM agent_pending_tools WHERE session_id=? AND turn_id=? "
+                "AND invocation_id=? AND tool=? AND arguments=? AND created_at=?)",
+                (_now(), pending["session_id"], pending["session_id"], pending["turn_id"],
+                 pending["invocation_id"], pending["tool"],
+                 json.dumps(pending["arguments"], separators=(",", ":")), pending["created_at"]))
+            if not updated.rowcount:
+                raise ValueError("approval changed or already handled")
+            db.execute("DELETE FROM agent_pending_tools WHERE session_id=?", (pending["session_id"],))
+
+    def approve_pending(self, session_id: str, approve: bool, *, expected=None) -> dict:
         pending = self.store.pending_tool(session_id)
         if not pending: raise ValueError("no pending tool approval")
+        if expected is not None and expected != pending:
+            raise ValueError("approval changed since review")
         session = self.store.session(session_id)
         if not session or session["state"] != "awaiting_approval": raise ValueError("session is not awaiting approval")
         task = self.task_store.active_for_session(session_id)
@@ -3239,6 +3381,7 @@ class AgentRuntime:
                     "Its side-effect outcome must be verified from current application/file state; "
                     "it will not be replayed from the stale approval card."
                 )
+                self._claim_approval(pending)
                 if started_step["status"] == "running":
                     self.task_store.step_transition(
                         started_step["step_id"], "blocked",
@@ -3246,7 +3389,6 @@ class AgentRuntime:
                         error="Process restart interrupted this action after it started. " + reason,
                         invocation_id=pending["invocation_id"],
                     )
-                self.store.clear_pending_tool(session_id)
                 with sqlite3.connect(self.store.db_path) as db:
                     db.execute(
                         "UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
@@ -3270,7 +3412,7 @@ class AgentRuntime:
                 task.task_id, pending["tool"]
             )
             if not plan_allowed:
-                self.store.clear_pending_tool(session_id)
+                self._claim_approval(pending)
                 result_data = {
                     "status": "blocked_by_plan",
                     "reason": plan_reason,
@@ -3311,7 +3453,7 @@ class AgentRuntime:
                 }
 
         if not approve:
-            self.store.clear_pending_tool(session_id)
+            self._claim_approval(pending)
             self.store.add_message(session_id, "tool", json.dumps({"invocation_id": pending["invocation_id"], "status": "denied", "error": "user denied approval"}))
             with sqlite3.connect(self.store.db_path) as db: db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "tool.permission.denied", {"invocation_id": pending["invocation_id"]})
@@ -3351,6 +3493,7 @@ class AgentRuntime:
             TaskPolicy.validate(session.get("mode", "plan"), pending["tool"], action.permission)
             if not (action.requires_approval or action.permission not in APPLICATION_READ_PERMISSIONS):
                 raise PermissionError("the action no longer requires approval")
+            self._claim_approval(pending)
             self._record(session_id, "tool.permission.granted", {
                 "invocation_id": pending["invocation_id"], "tool": pending["tool"], "source": "operator",
             })
@@ -3358,9 +3501,6 @@ class AgentRuntime:
                 "invocation_id": pending["invocation_id"], "tool": pending["tool"],
                 "arguments": pending["arguments"],
             })
-            self.store.clear_pending_tool(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             try:
                 self._bind_filewatch_event_sink(connector, session_id)
                 context_factory = getattr(connector, "execution_context", None)
@@ -3399,15 +3539,13 @@ class AgentRuntime:
             TaskPolicy.validate(
                 session.get("mode", "plan"), operation, computer_spec["permission"]
             )
+            self._claim_approval(pending)
             self._record(session_id, "tool.permission.granted", {
                 "invocation_id": pending["invocation_id"], "tool": operation, "source": "operator",
             })
             self._record(session_id, "tool.started", {
                 "invocation_id": pending["invocation_id"], "tool": operation, "arguments": args,
             })
-            self.store.clear_pending_tool(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             if operation == "computer.launch":
                 try:
                     result_data = WindowsComputerUse(workspace).launch(args["executable"], approved=True)
@@ -3560,7 +3698,7 @@ class AgentRuntime:
                 "error": result_data.get("reason"),
             })()
         elif pending["tool"].startswith("computer."):
-            self.store.clear_pending_tool(session_id)
+            self._claim_approval(pending)
             with sqlite3.connect(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
             self._record(session_id, "tool.permission.denied", {
@@ -3578,6 +3716,7 @@ class AgentRuntime:
             TaskPolicy.validate(session.get("mode", "plan"), pending["tool"], spec["permission"])
             if spec["permission"] == "workspace.read":
                 raise PermissionError("workspace reads do not require approval")
+            self._claim_approval(pending)
             self._record(session_id, "tool.permission.granted", {
                 "invocation_id": pending["invocation_id"],
                 "tool": pending["tool"],
@@ -3588,9 +3727,6 @@ class AgentRuntime:
                 "tool": pending["tool"],
                 "arguments": pending["arguments"],
             })
-            self.store.clear_pending_tool(session_id)
-            with sqlite3.connect(self.store.db_path) as db:
-                db.execute("UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?", (_now(), session_id))
             result = WorkspaceTools(
                 workspace, self._artifact_output_dir(workspace, session_id)
             ).run(operation, pending["arguments"], approved=True)
@@ -3641,7 +3777,6 @@ class AgentRuntime:
                 session_id, pending["tool"], pending["arguments"], result.status, result.data,
                 workspace=workspace, connector=connector, action_id=action_id if connector else None,
             )
-        self.store.clear_pending_tool(session_id)
         message_payload = {
             "invocation_id": pending["invocation_id"], "tool": pending["tool"],
             "arguments": pending["arguments"], "result": result.data,
@@ -3662,12 +3797,21 @@ class AgentRuntime:
             event_payload,
         )
 
+        if self.store.session(session_id)["state"] == "cancelled":
+            self._cancelled.discard(session_id)
+            if task:
+                self.task_store.transition(task.task_id, "cancelled")
+            self._finish_skill_usage(session_id, "cancelled")
+            self._tasks.pop(session_id, None)
+            return {"status": "cancelled", "last_tool_status": result.status}
+
         # A standalone launch request is complete when Windows confirms that
         # the requested application window appeared. Avoid an unnecessary
         # second model turn that can leave a successful launch looking stuck.
         if (
             pending["tool"] == "computer.launch"
             and result.status == "completed"
+            and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_launch_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
             )
@@ -3698,7 +3842,8 @@ class AgentRuntime:
             return {"status": "completed", "message": assistant, "tools": [pending["tool"]]}
 
         if (
-            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf"}
+            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook"}
+            and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_file_creation_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
             )
@@ -3747,6 +3892,7 @@ class AgentRuntime:
                 return {"status": "failed", "error": error, "tool": pending["tool"]}
 
             file_kind = {
+                "workspace.create_workbook": "Excel workbook",
                 "workspace.create_document": "Word document",
                 "workspace.create_pdf": "PDF document",
             }.get(pending["tool"], "text file")
@@ -3775,17 +3921,70 @@ class AgentRuntime:
                 },
             }
 
-        self.store.add_message(session_id, "system", "The approved tool operation completed. Decide the next step using its actual result.")
-        session = self.store.session(session_id)
+        self.store.add_message(
+            session_id, "system",
+            "The approved attempt has returned. Check its actual status and verification "
+            "before deciding the next step. Do not repeat uncertain side effects.",
+        )
+        cancel_event = threading.Event()
+        self._cancel_events[session_id] = cancel_event
         try:
-            result = self._agent_loop(session_id, session, self.store.messages(session_id)[-1], max_turns=8, max_tools=11)
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute(
+                    "UPDATE agent_sessions SET state='reasoning',updated_at=? "
+                    "WHERE session_id=? AND state='awaiting_approval'",
+                    (_now(), session_id),
+                )
+            session = self.store.session(session_id)
+            if session["state"] == "cancelled":
+                raise InterruptedError("Continuation cancelled")
+            # send() releases its provider while waiting for approval. Resolve
+            # the session again, including its local-only and enabled checks.
+            self._active_providers[session_id] = self._provider_for(session_id)
+            if task:
+                self.task_store.transition(task.task_id, "running")
+            result = self._agent_loop(
+                session_id, session, self.store.messages(session_id)[-1],
+                max_turns=8, max_tools=11, cancel_event=cancel_event, extend_on_progress=True,
+            )
             if task:
                 current = self.store.session(session_id)
-                mapped = {"idle": "completed", "cancelled": "cancelled", "awaiting_approval": "waiting_approval", "failed": "failed"}.get(current.get("state"), "failed")
-                if mapped == "completed":
-                    self.task_store.reconcile_completion(task.task_id, mapped)
-                else:
-                    self.task_store.transition(task.task_id, mapped)
+                mapped = {"idle": "completed", "cancelled": "cancelled",
+                          "awaiting_approval": "waiting_approval", "failed": "failed"}
+                self.task_store.reconcile_completion(task.task_id, mapped.get(current["state"], "failed"))
             return result
+        except InterruptedError:
+            self._cancelled.discard(session_id)
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute("UPDATE agent_sessions SET state='cancelled',updated_at=? WHERE session_id=?",
+                           (_now(), session_id))
+            if task:
+                self.task_store.transition(task.task_id, "cancelled")
+            self._finish_skill_usage(session_id, "cancelled")
+            return {"status": "cancelled"}
+        except Exception as exc:
+            # The preceding approval was consumed. Never restore its card or
+            # retry the action if inference is interrupted after execution.
+            if not task or self.store.pending_tool(session_id):
+                raise
+            with sqlite3.connect(self.store.db_path) as db:
+                db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                           (_now(), session_id))
+            self.task_store.transition(task.task_id, "paused")
+            self._record(session_id, "turn.paused", {
+                "task_id": task.task_id, "reason": type(exc).__name__,
+                "after_invocation_id": pending["invocation_id"],
+            })
+            self._finish_skill_usage(session_id, "partial")
+            message = self.store.add_message(
+                session_id, "assistant",
+                f"Continuation paused ({type(exc).__name__}). The previous approval was "
+                f"consumed. Check the recorded result, then use 'resume task {task.task_id}'.",
+            )
+            return {"status": "paused", "message": message, "task_id": task.task_id,
+                    "error": type(exc).__name__}
         finally:
+            self._active_providers.pop(session_id, None)
+            self._cancel_events.pop(session_id, None)
+            self._cancelled.discard(session_id)
             self._tasks.pop(session_id, None)

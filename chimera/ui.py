@@ -2329,6 +2329,14 @@ class MainWindow:
 
         if self.pending_agent_approval:
             pending = self.pending_agent_approval
+            card = self._approval_identity(self.agent_session_id, pending)
+
+            async def approve_card(e):
+                await self._approve_agent_tool(True, card)
+
+            async def reject_card(e):
+                await self._approve_agent_tool(False, card)
+
             content.append(
                 ft.Container(
                     ft.Column([
@@ -2337,8 +2345,8 @@ class MainWindow:
                         ft.Text(json.dumps(pending.get("arguments", {}), ensure_ascii=False, indent=2), color=SECONDARY, size=10),
                         ft.Text("Review the exact operation before allowing it to run.", color=MUTED, size=10),
                         ft.Row([
-                            self._button("APPROVE THIS ACTION", self._approve_agent_tool_yes),
-                            ft.TextButton("Reject", on_click=self._approve_agent_tool_no, style=ft.ButtonStyle(color=SECONDARY)),
+                            self._button("APPROVE THIS ACTION", approve_card),
+                            ft.TextButton("Reject", on_click=reject_card, style=ft.ButtonStyle(color=SECONDARY)),
                         ], spacing=10),
                     ], spacing=9),
                     bgcolor="#0B0B0B", border=ft.Border.all(1, ACCENT),
@@ -2397,7 +2405,7 @@ class MainWindow:
             except Exception:
                 pass
         if self.stop_button is not None:
-            self.stop_button.visible = self.task_busy
+            self.stop_button.visible = self.task_busy or self._can_cancel_approval()
             try:
                 self.stop_button.update()
             except Exception:
@@ -2475,7 +2483,7 @@ class MainWindow:
         self.send_button = self._button("SEND  ↑", self._send_conversation)
         self.stop_button = self._button("STOP  ■", self._cancel_conversation)
         self.send_button.visible = not self.task_busy
-        self.stop_button.visible = self.task_busy
+        self.stop_button.visible = self.task_busy or self._can_cancel_approval()
 
         composer = ft.Container(
             ft.Column([
@@ -2570,7 +2578,7 @@ class MainWindow:
         try:
             result = await asyncio.to_thread(self.agent_runtime.send, self.agent_session_id, content)
             if result.get("status") == "awaiting_approval":
-                self.pending_agent_approval = result
+                self.pending_agent_approval = self.agent_store.pending_tool(self.agent_session_id)
             elif result.get("status") == "task_selection_required":
                 candidates = result.get("tasks", [])
                 details = "\n".join(
@@ -2811,31 +2819,50 @@ class MainWindow:
             self.live_status_text.update()
         except Exception:
             pass
+    def _can_cancel_approval(self):
+        pending = self.pending_agent_approval
+        return bool(pending and not str(pending.get("invocation_id")).startswith("wf:"))
+
     async def _cancel_conversation(self, e=None):
-        if self.task_busy:
+        if not self.task_busy and self._can_cancel_approval():
+            if self.agent_runtime.cancel(self.agent_session_id):
+                self.pending_agent_approval = None
+                self._sync_chat_controls()
+                self._refresh_chat_feed()
+                self._toast("Cancelled the pending action.")
+        elif self.task_busy:
             self.agent_runtime.cancel(self.agent_session_id)
             self._toast("Cancellation requested; the active model/tool boundary will stop safely.")
-    async def _approve_agent_tool_yes(self, e=None):
-        await self._approve_agent_tool(True)
+    @staticmethod
+    def _approval_identity(session_id, pending):
+        if not pending:
+            return None
+        return (session_id, pending.get("invocation_id"), pending.get("tool"),
+                json.dumps(pending.get("arguments"), sort_keys=True, ensure_ascii=False),
+                pending.get("created_at"))
 
-    async def _approve_agent_tool_no(self, e=None):
-        await self._approve_agent_tool(False)
-
-    async def _approve_agent_tool(self, approved):
-        if self.task_busy: return
+    async def _approve_agent_tool(self, approved, card=None):
+        if self.task_busy:
+            return
+        session_id = self.agent_session_id
+        expected = card or self._approval_identity(session_id, self.pending_agent_approval)
         self.task_busy = True
         self._sync_chat_controls()
         self._refresh_chat_feed()
         try:
-            pending = self.agent_store.pending_tool(self.agent_session_id)
+            pending = self.agent_store.pending_tool(session_id)
+            if not expected or self._approval_identity(session_id, pending) != expected:
+                self._toast("The approval request changed. Review the current action.")
+                return
             if pending and str(pending.get("invocation_id", "")).startswith("wf:"):
                 orchestrator = AgenticWorkflowOrchestrator(
                     self.agent_runtime, self.agent_runtime.task_store, self.workspace_path
                 )
                 result = await asyncio.to_thread(
-                    orchestrator.approve_pending, self.agent_session_id, approved
+                    orchestrator.approve_pending, session_id, approved
                 )
-                self.pending_agent_approval = self.agent_store.pending_tool(self.agent_session_id)
+                if self.agent_session_id != session_id:
+                    return
                 if result.get("status") == "completed":
                     self.conversation_messages.append(("assistant", f"Workflow completed: {result.get('steps_executed', 0)}/{result.get('steps_total', 0)} steps. Plan {result.get('plan_id')}"))
                 elif result.get("status") == "awaiting_approval":
@@ -2843,15 +2870,25 @@ class MainWindow:
                 elif result.get("status") != "denied":
                     self.conversation_messages.append(("assistant", f"Workflow {result.get('status')}: inspect the persisted workflow timeline for details."))
             else:
-                result = await asyncio.to_thread(self.agent_runtime.approve_pending, self.agent_session_id, approved)
-                self.pending_agent_approval = None
-                if result.get("status") == "completed": self.conversation_messages.append(("assistant", result["message"].content))
-                elif result.get("status") not in {"denied"}: self.conversation_messages.append(("assistant", f"The approved operation did not complete: {result.get('error', 'unknown error')}"))
-        except Exception as exc: self._toast(f"Approval handling failed: {exc}")
+                result = await asyncio.to_thread(self.agent_runtime.approve_pending, session_id, approved, expected=pending)
+                if self.agent_session_id != session_id:
+                    return
+                status = result.get("status")
+                if status in {"completed", "paused"} and result.get("message"):
+                    self.conversation_messages.append(("assistant", result["message"].content))
+                elif status == "cancelled":
+                    self.last_turn_notice = "Continuation cancelled. Check the last recorded action."
+                elif status not in {"denied", "awaiting_approval"}:
+                    self.last_turn_notice = result.get("error") or "Review the last recorded action."
+        except Exception as exc:
+            self._toast(f"Approval handling failed: {exc}")
         finally:
             self.task_busy = False
+            if self.agent_session_id == session_id:
+                self.pending_agent_approval = self.agent_store.pending_tool(session_id)
             self._sync_chat_controls()
             self._refresh_chat_feed()
+
     def _metric(self, label, value): return ft.Container(ft.Column([ft.Text(label, color=MUTED, size=9), ft.Text(value, color=TEXT, size=13, weight=ft.FontWeight.BOLD)], spacing=5), width=180, bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=6, padding=ft.Padding.all(14))
     async def _execute_workspace(self, e=None, approve_writes=False):
         if self.task_busy: return self._toast("A request is already running.")
@@ -2886,13 +2923,19 @@ class MainWindow:
         session = self.agent_store.session(session_id)
         if not session:
             return self._toast("That session is no longer available.")
-        self.agent_session_id = session_id
-        self.workspace_path = validate_workspace_path(default_workspace_root())
-        # The folder-picker workflow has been retired. Migrate older threads
-        # from their former project subfolder to the default system-drive scope.
+        # A relative path on a pending card must keep its original meaning.
+        # Apply the default drive only to sessions without a saved scope.
         previous_workspace = session.get("workspace")
-        if not previous_workspace or Path(previous_workspace).expanduser().resolve() != self.workspace_path:
-            self.agent_store.set_workspace(session_id, self.workspace_path)
+        try:
+            workspace = validate_workspace_path(previous_workspace or default_workspace_root())
+        except (ValueError, OSError):
+            return self._toast("The saved workspace is unavailable. Restore it before resuming.")
+        if not previous_workspace and self.agent_store.pending_tool(session_id):
+            return self._toast("A pending action cannot be moved to another workspace.")
+        if not previous_workspace:
+            self.agent_store.set_workspace(session_id, workspace)
+        self.agent_session_id = session_id
+        self.workspace_path = workspace
         self.conversation_messages = [(m.role, m.content) for m in self.agent_store.messages(session_id) if m.role in {"user", "assistant"}]
         self.pending_agent_approval = self.agent_store.pending_tool(session_id)
         self.local_verification = None
