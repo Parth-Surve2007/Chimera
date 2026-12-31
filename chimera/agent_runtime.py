@@ -2217,6 +2217,7 @@ class AgentRuntime:
                 self.task_store.transition(task_id, "paused")
                 self._record(session_id, "turn.paused", {
                     "task_id": task_id, "reason": type(exc).__name__, "status_code": exc.status_code,
+                    "ollama": exc.report,
                 })
                 self._finish_skill_usage(session_id, "partial")
                 # Do not let the generic idle-session finalizer mark this task complete.
@@ -3997,13 +3998,15 @@ class AgentRuntime:
             with transaction(self.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
                            (_now(), session_id))
+            from .providers.ollama_failures import OllamaRequestError
             self.task_store.transition(task.task_id, "paused")
             self._record(session_id, "turn.paused", {
                 "task_id": task.task_id, "reason": type(exc).__name__,
                 "after_invocation_id": pending["invocation_id"],
+                **({"ollama": exc.report, "status_code": exc.status_code}
+                   if isinstance(exc, OllamaRequestError) else {}),
             })
             self._finish_skill_usage(session_id, "partial")
-            from .providers.ollama_failures import OllamaRequestError
             detail = str(exc) if isinstance(exc, OllamaRequestError) else type(exc).__name__
             message = self.store.add_message(
                 session_id, "assistant",

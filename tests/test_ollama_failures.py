@@ -91,6 +91,10 @@ class OllamaFailures(unittest.TestCase):
         result = runtime.send(sid, "Summarize the task")
         self.assertEqual(result["status"], "paused", result)
         self.assertIn("HTTP 500", result["message"].content)
+        pause = next(e.payload for e in runtime.store.events(sid) if e.event_type == "turn.paused")
+        self.assertEqual(pause["status_code"], 500)
+        self.assertEqual(pause["ollama"]["kind"], "runner")
+        self.assertGreater(pause["ollama"]["request_bytes"], 0)
         self.assertEqual(runtime.task_store.get(result["task_id"]).status, "paused")
         resumed = runtime.send(sid, "resume task " + result["task_id"])
         self.assertEqual(resumed["status"], "completed", resumed)
@@ -107,6 +111,10 @@ class OllamaFailures(unittest.TestCase):
         result = runtime.approve_pending(sid, True)
         self.assertEqual(result["status"], "paused", result)
         self.assertIn("runner stopped", result["message"].content)
+        pause = next(e.payload for e in runtime.store.events(sid) if e.event_type == "turn.paused")
+        self.assertEqual(pause["status_code"], 500)
+        self.assertEqual(pause["ollama"]["kind"], "runner")
+        self.assertGreater(pause["ollama"]["request_bytes"], 0)
         self.assertIsNone(runtime.store.pending_tool(sid))
         self.assertEqual((self.root / "a.txt").read_text(), "one")
         resumed = runtime.send(sid, "resume task " + result["task_id"])
@@ -120,3 +128,55 @@ class OllamaFailures(unittest.TestCase):
             self.http.return_value = response(**message)
             with self.assertRaises(ProviderMalformedResponseError):
                 self.provider.decide(self.messages, self.catalog)
+
+    def test_wrapped_timeout_and_interrupted_body_pause_with_counters(self):
+        from http.client import IncompleteRead
+        from urllib.error import URLError
+        for error, kind in [(URLError(TimeoutError()), "timeout"),
+                            (URLError(ConnectionResetError()), "interrupted"),
+                            (IncompleteRead(b"PRIVATE"), "interrupted")]:
+            self.http.side_effect = error
+            with self.assertRaises(OllamaRequestError) as caught:
+                self.provider.decide(self.messages, self.catalog)
+            report = caught.exception.report
+            self.assertEqual(report["kind"], kind)
+            self.assertEqual(report["attempts"], 1)
+            self.assertEqual(report["request_bytes"], len(self.http.call_args.args[0].data))
+            self.assertGreater(report["tool_bytes"], 0)
+            self.assertNotIn("PRIVATE", str(caught.exception))
+
+    def test_embedded_error_wins_over_assistant_content(self):
+        body = {"error": "invalid tool schema PRIVATE", "message": {"content": "Ready"}}
+        self.http.return_value = io.BytesIO(json.dumps(body).encode())
+        with self.assertRaises(OllamaRequestError) as caught:
+            self.provider.decide(self.messages, self.catalog)
+        self.assertEqual(caught.exception.status_code, 200)
+        self.assertEqual(caught.exception.report["kind"], "schema")
+        self.assertNotIn("PRIVATE", str(caught.exception))
+        self.assertEqual(self.http.call_count, 1)
+
+    def test_probe_isolates_tools_without_executing_or_printing_content(self):
+        from chimera.ollama_diagnostics import probe
+        call = {"function": {"name": "workspace.list_files", "arguments": {}}}
+        self.http.side_effect = [response(content="PRIVATE"), response(content="Ready"),
+                                 failure("out of memory"), response(tool_calls=[call])]
+        with patch("chimera.tools.WorkspaceTools.run") as execute:
+            rows = list(probe(self.provider))
+            execute.assert_not_called()
+        self.assertEqual([row["stage"] for row in rows], ["short", "long", "long_with_tools"])
+        self.assertGreater(rows[1]["request_bytes"], rows[0]["request_bytes"])
+        self.assertEqual(rows[1]["tool_bytes"], 0)
+        self.assertGreater(rows[2]["tool_bytes"], 0)
+        self.assertEqual(rows[2]["proposed_tools"], 1)
+        self.assertEqual(rows[2]["attempts"], 2)
+        self.assertEqual(self.payloads()[1]["messages"], self.payloads()[2]["messages"])
+        self.assertNotIn("PRIVATE", json.dumps(rows))
+
+    def test_probe_stops_on_first_failure(self):
+        from chimera.ollama_diagnostics import probe
+        self.http.side_effect = [response(content="OK"), failure("runner crashed PRIVATE")]
+        rows = list(probe(self.provider))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["kind"], "runner")
+        self.assertEqual(rows[-1]["http"], 500)
+        self.assertNotIn("PRIVATE", json.dumps(rows))

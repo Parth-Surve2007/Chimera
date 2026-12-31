@@ -118,6 +118,27 @@ Chimera already has a growing set of working foundations and specialist integrat
 
 Chimera's default agent path is **open-weight and local**. Hosted API profiles remain optional and must be explicitly configured and selected.
 
+#### Diagnose a local Ollama failure
+
+From the repository root with the Python environment active, substitute your installed model tag and the context setting used by the failing session.
+
+```powershell
+python -m chimera.ollama_diagnostics --model gemma4:31b --context 4096
+```
+
+Chimera may start the installed Ollama server. It sends synthetic inputs through its local adapter and never executes proposed tools or downloads a model. The probe stops at the first failed stage with exit code 1. A received response only confirms that inference returned a usable message. It does not grade the answer.
+
+| First failure | What to check |
+| --- | --- |
+| `short` | Check server availability, the installed model tag and the reported error kind. |
+| `long` | The longer text failed without tools. Check context, memory and elapsed time. |
+| `long_with_tools` | The same text worked without schemas. Check the extra request size and tool support. |
+| All received | Compare the failing task's history, images and tool count with the synthetic requests. |
+
+The JSON lines contain counters and classified errors. Request bytes include all serialized fields. Tool bytes measure the serialized tool list alone. Neither is a token count. Two attempts indicate that Ollama first returned HTTP 500 with an allocation error and Chimera retried once with a smaller batch. An unknown 500 alone cannot establish memory pressure.
+
+For a paused chat, match the UTC time in the notice with the Windows server log at `%LOCALAPPDATA%\Ollama\server.log`. The local `turn.paused` event also stores the diagnostic counters. Share the diagnostic rows instead of raw server logs, which may contain private information.
+
 ### Persistent agent runtime
 
 - Conversations, messages and events stored locally in SQLite.
