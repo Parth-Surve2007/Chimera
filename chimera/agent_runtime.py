@@ -2202,6 +2202,21 @@ class AgentRuntime:
             self._finish_skill_usage(session_id, "cancelled")
             return {"status": "cancelled", "error": str(exc)}
         except Exception as exc:
+            from .providers.ollama_failures import OllamaRequestError
+            if isinstance(exc, OllamaRequestError):
+                with sqlite3.connect(self.store.db_path) as db:
+                    db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                               (_now(), session_id))
+                self.task_store.transition(task_id, "paused")
+                self._record(session_id, "turn.paused", {
+                    "task_id": task_id, "reason": type(exc).__name__, "status_code": exc.status_code,
+                })
+                self._finish_skill_usage(session_id, "partial")
+                # Do not let the generic idle-session finalizer mark this task complete.
+                self._tasks.pop(session_id, None)
+                notice = self.store.add_message(session_id, "assistant",
+                    f"{exc} Task paused. To continue, use 'resume task {task_id}'.")
+                return {"status": "paused", "message": notice, "task_id": task_id, "error": str(exc)}
             with sqlite3.connect(self.store.db_path) as db:
                 db.execute(
                     "UPDATE agent_sessions SET state='failed',updated_at=? WHERE session_id=?",
@@ -3979,13 +3994,15 @@ class AgentRuntime:
                 "after_invocation_id": pending["invocation_id"],
             })
             self._finish_skill_usage(session_id, "partial")
+            from .providers.ollama_failures import OllamaRequestError
+            detail = str(exc) if isinstance(exc, OllamaRequestError) else type(exc).__name__
             message = self.store.add_message(
                 session_id, "assistant",
-                f"Continuation paused ({type(exc).__name__}). The previous approval was "
+                f"Continuation paused. {detail} The previous approval was "
                 f"consumed. Check the recorded result, then use 'resume task {task.task_id}'.",
             )
             return {"status": "paused", "message": message, "task_id": task.task_id,
-                    "error": type(exc).__name__}
+                    "error": detail}
         finally:
             self._active_providers.pop(session_id, None)
             self._cancel_events.pop(session_id, None)

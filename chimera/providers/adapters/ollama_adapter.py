@@ -25,6 +25,7 @@ from ..schemas import (
 from ..usage import UniversalUsageAccountant
 from ..tool_schemas import openai_tool
 from ..ollama_manager import OllamaModelManager
+from ..ollama_failures import OllamaRequestError, diagnostic, failure_kind
 from ..observation_context import compact_history, model_observation
 
 
@@ -49,6 +50,22 @@ Rules:
 - For multi-step tasks, keep the steps coherent, use the task checklist when useful, and adapt to errors or changed observations. Do not repeat a failed identical invocation.
 - If the available tools cannot perform the requested operation, explain the specific limitation honestly instead of pretending it was done.
 """
+
+
+def _scoped_prompt(tools, messages):
+    """Retain general policy and only include instructions for reachable tools."""
+    names = {tool["function"]["name"] for tool in tools}
+    scopes = {
+        "- For general local scripting": "computer.run_command" in names,
+        "- For long-running development": any(n.startswith("computer.") and "command" in n for n in names),
+        "- For source-code": "workspace.edit_file" in names,
+        "- For visual desktop": (any(n.startswith("computer.") for n in names)
+                                 or any(m.get("images") for m in messages)),
+        "- For Blender": any(n.startswith("application.blender.") for n in names),
+        "- For desktop application": any(n.startswith(("computer.", "application.")) for n in names),
+    }
+    return "".join(line for line in CHIMERA_AGENT_SYSTEM_PROMPT.splitlines(keepends=True)
+                   if not any(line.startswith(prefix) and not enabled for prefix, enabled in scopes.items()))
 
 
 class OllamaAdapter(ModelProvider):
@@ -279,6 +296,7 @@ class OllamaAdapter(ModelProvider):
                 tools.append(converted)
 
         formatted_messages = self._format_messages(request.messages)
+        system_prompt = _scoped_prompt(tools, formatted_messages)
         system_index = next(
             (index for index, item in enumerate(formatted_messages) if item.get("role") == "system"),
             None,
@@ -286,11 +304,11 @@ class OllamaAdapter(ModelProvider):
         if system_index is None:
             formatted_messages.insert(0, {
                 "role": "system",
-                "content": CHIMERA_AGENT_SYSTEM_PROMPT,
+                "content": system_prompt,
             })
         else:
             formatted_messages[system_index]["content"] = (
-                CHIMERA_AGENT_SYSTEM_PROMPT + "\\n\\n"
+                system_prompt + "\n\n"
                 + str(formatted_messages[system_index].get("content") or "")
             )
 
@@ -317,13 +335,6 @@ class OllamaAdapter(ModelProvider):
         if tools:
             payload["tools"] = tools
 
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        http_request = urllib.request.Request(
-            self.base_url + "/api/chat",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         # Start only the already-installed local runtime. This never pulls or
         # updates model weights; downloading remains an explicit Model Hub action.
         try:
@@ -333,24 +344,46 @@ class OllamaAdapter(ModelProvider):
 
         started = time.perf_counter()
         try:
-            with urllib.request.urlopen(
-                http_request,
-                timeout=self.config.timeout_seconds,
-            ) as response:
-                data = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                raise ProviderConnectionError(
-                    "Ollama could not find the selected model. Download it from Model Hub first.",
-                    self.config.provider_id,
-                    request.model,
-                    exc.code,
-                ) from None
-            raise ProviderConnectionError(
-                f"Local Ollama request failed with HTTP {exc.code}.",
-                self.config.provider_id,
-                request.model,
-                exc.code,
+            for attempt in range(2):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("inference cancelled")
+                http_request = urllib.request.Request(
+                    self.base_url + "/api/chat",
+                    data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(http_request, timeout=self.config.timeout_seconds) as response:
+                        data = json.loads(response.read().decode("utf-8"))
+                    break
+                except urllib.error.HTTPError as exc:
+                    try:
+                        kind = failure_kind(exc)
+                    finally:
+                        exc.close()
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("inference cancelled") from None
+                    if exc.code == 404:
+                        raise ProviderConnectionError(
+                            "Ollama could not find the selected model. Download it from Model Hub first.",
+                            self.config.provider_id, request.model, exc.code,
+                        ) from None
+                    # Retry only inference, before any tool can be dispatched.
+                    # Keep the model, context, instructions, tool schemas and history intact.
+                    if attempt == 0 and exc.code == 500 and kind == "allocation":
+                        payload["options"]["num_batch"] = 64
+                        continue
+                    raise OllamaRequestError(
+                        diagnostic(exc.code, kind, payload), self.config.provider_id,
+                        request.model, exc.code,
+                    ) from None
+        except (InterruptedError, ProviderConnectionError):
+            raise
+        except TimeoutError:
+            raise OllamaRequestError(
+                "Local Ollama inference timed out. Check ollama ps and the server log.",
+                self.config.provider_id, request.model,
             ) from None
         except (OSError, urllib.error.URLError) as exc:
             raise ProviderConnectionError(
