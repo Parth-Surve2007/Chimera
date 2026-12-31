@@ -54,6 +54,7 @@ datas.extend(flet_icon_datas)
 datas.extend(reportlab_datas)
 datas.extend(pypdf_datas)
 datas.extend(pillow_datas)
+datas.extend(collect_data_files("pptx"))
 datas.extend(cua_datas)
 
 hiddenimports = [
@@ -68,6 +69,7 @@ hiddenimports = [
     "sqlite3",
     "xlsxwriter",
     "openpyxl",
+    "pptx",
     "chimera.workbooks",
     "json",
     "pathlib",

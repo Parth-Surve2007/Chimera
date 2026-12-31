@@ -102,6 +102,19 @@ OPERATIONS = {
         },
         "permission": "workspace.read",
     },
+    "create_presentation": {
+        "description": (
+            "Create a new editable PowerPoint .pptx under the workspace after Build Mode approval. "
+            'Pass recipe_json as a string, e.g. {"title":"Gate","subtitle":"Lab review","slides":'
+            '[{"title":"Findings","points":["Sensor responds"]},{"title":"Counts","bars":[["A",2],["B",4]]}]}. '
+            "Cover is automatic. Subtitle optional. Use 1-15 slides, titles up to 60 characters, "
+            "1-4 points of up to 100 characters or 2-5 nonnegative bars. To illustrate points, "
+            "add image with path and sha256 from workspace.inspect_file (PNG/JPEG up to 3 MB, "
+            "embedded unchanged including metadata), then use at most 3 points of 65 characters."
+        ),
+        "arguments": {"path": "string", "recipe_json": "string"},
+        "permission": "execution.write",
+    },
     "create_workbook": {
         "description": (
             "Create a new Excel .xlsx under the workspace with a JSON string recipe. "
@@ -513,14 +526,15 @@ class WorkspaceTools:
                 return OperationResult(operation_id, "completed", {
                     "path": target.relative_to(self.workspace).as_posix(), **page,
                 })
-            if operation_id == "create_workbook":
-                from .workbooks import validate_workbook, workbook_bytes, inspect_workbook
+            if operation_id in {"create_workbook", "create_presentation"}:
+                presentation = operation_id == "create_presentation"
+                suffix = ".pptx" if presentation else ".xlsx"
                 raw_path = arguments.get("path")
                 if not isinstance(raw_path, str) or ntpath.splitdrive(raw_path)[0]:
-                    raise ValueError("Expected a workspace-relative .xlsx path")
+                    raise ValueError(f"Expected a workspace-relative {suffix} path")
                 relative = raw_path.replace("\\", "/")
                 if any(part in {"", ".", ".."} or ":" in part for part in relative.split("/")):
-                    raise ValueError("Workbook path must be workspace-relative without traversal")
+                    raise ValueError("Output path must be workspace-relative without traversal")
                 segments = relative.split("/")
                 target = self.workspace
                 if target == Path(target.anchor) and segments[0].casefold() == "desktop":
@@ -530,15 +544,24 @@ class WorkspaceTools:
                     target /= part
                     if target.is_symlink() or (target.exists() and
                             getattr(target.lstat(), "st_file_attributes", 0) & 0x400):
-                        raise ValueError("Workbook output refuses links and junctions")
-                if target != self._path(relative) or target.suffix.casefold() != ".xlsx" or target.exists():
-                    raise ValueError("Choose a new .xlsx filename")
-                sheets = validate_workbook(arguments.get("recipe_json"))
+                        raise ValueError("Output refuses links and junctions")
+                if target != self._path(relative) or target.suffix.casefold() != suffix or target.exists():
+                    raise ValueError(f"Choose a new {suffix} filename")
+                if presentation:
+                    from .presentations import validate_deck, build_deck, inspect_deck
+                    recipe, pictures = validate_deck(self.workspace, arguments.get("recipe_json"))
+                else:
+                    from .workbooks import validate_workbook, workbook_bytes, inspect_workbook
+                    sheets = validate_workbook(arguments.get("recipe_json"))
                 if not approved:
                     return OperationResult(operation_id, "awaiting_approval", {},
-                                           "explicit Build Mode workbook approval is required")
-                data = workbook_bytes(sheets)
-                evidence = inspect_workbook(data, sheets)
+                                           "explicit Build Mode approval is required")
+                if presentation:
+                    data = build_deck(recipe, pictures)
+                    evidence = inspect_deck(data, recipe)
+                else:
+                    data = workbook_bytes(sheets)
+                    evidence = inspect_workbook(data, sheets)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with target.open("xb") as stream:
                     stream.write(data)

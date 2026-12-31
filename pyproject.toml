@@ -17,6 +17,7 @@ dependencies = [
     "Pillow>=10",
     "XlsxWriter>=3.2,<4",
     "openpyxl>=3.1,<4",
+    "python-pptx>=1.0.2,<2",
     "playwright>=1.50,<2",
 ]
 

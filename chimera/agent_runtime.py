@@ -1082,6 +1082,7 @@ class AgentRuntime:
             "edit_file": {"path": str, "expected_sha256": str, "old_text": str, "new_text": str},
             "read_document": {"path": str, "page": int, "offset": int, "limit": int, "expected_sha256": str},
             "read_workbook": {"path": str, "sheet": str, "start_row": int, "start_column": int, "limit": int},
+            "create_presentation": {"path": str, "recipe_json": str},
             "create_workbook": {"path": str, "recipe_json": str},
             "create_document": {"path": str, "title": str, "content": str},
             "create_pdf": {"path": str, "title": str, "content": str},
@@ -2895,7 +2896,7 @@ class AgentRuntime:
                     continue
                 decision["arguments"]["executable"] = launch_preflight["application"]
 
-            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook"}:
+            if tool_id in {"workspace.create_file", "workspace.edit_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook", "workspace.create_presentation"}:
                 operation_name = tool_id.removeprefix("workspace.")
                 preflight = tools.run(operation_name, decision["arguments"], approved=False)
                 if preflight.status != "awaiting_approval":
@@ -3325,8 +3326,9 @@ class AgentRuntime:
         # Multiple named outputs or format pairs need another decision even
         # when the second request omits the verb ("a.docx and b.pdf").
         outputs = re.findall(r"\b[\w-]+\.[a-z0-9]{1,10}\b", text)
-        formats = set(re.findall(r"\b(?:docx|word|pdf|csv|xlsx|excel|markdown)\b", text))
-        aliases = {"word": "docx", "excel": "xlsx"}
+        formats = set(re.findall(r"\b(?:docx|word|pdf|csv|xlsx|excel|pptx|powerpoint|slides|presentation|markdown)\b", text))
+        aliases = {"word": "docx", "excel": "xlsx", "powerpoint": "pptx",
+                   "slides": "pptx", "presentation": "pptx"}
         if len(outputs) > 1 or len({aliases.get(fmt, fmt) for fmt in formats}) > 1:
             return False
         if re.search(r"\b(?:both|multiple|two|three|separate|\d+)\s+(?:files|reports|documents|copies)\b", text):
@@ -3842,7 +3844,7 @@ class AgentRuntime:
             return {"status": "completed", "message": assistant, "tools": [pending["tool"]]}
 
         if (
-            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook"}
+            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook", "workspace.create_presentation"}
             and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_file_creation_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
@@ -3893,6 +3895,7 @@ class AgentRuntime:
 
             file_kind = {
                 "workspace.create_workbook": "Excel workbook",
+                "workspace.create_presentation": "PowerPoint presentation",
                 "workspace.create_document": "Word document",
                 "workspace.create_pdf": "PDF document",
             }.get(pending["tool"], "text file")
