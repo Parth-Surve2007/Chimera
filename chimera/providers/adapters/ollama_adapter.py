@@ -321,7 +321,10 @@ class OllamaAdapter(ModelProvider):
             or 4096
         )
         context_limit = max(2048, min(int(context_limit), 262144))
-        formatted_messages = compact_history(formatted_messages, tools, context_limit)
+        budget = {}
+        formatted_messages = compact_history(
+            formatted_messages, tools, context_limit, max_tokens=request.max_tokens, report=budget,
+        )
         payload: dict[str, Any] = {
             "model": request.model or self.model_id,
             "messages": formatted_messages,
@@ -351,6 +354,7 @@ class OllamaAdapter(ModelProvider):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("inference cancelled") from None
             report = request_report(payload, len(encoded), started, kind, attempt)
+            report.update(budget)
             return OllamaRequestError(diagnostic(code, report), self.config.provider_id,
                                       request.model, code, report=report)
 
@@ -477,6 +481,7 @@ class OllamaAdapter(ModelProvider):
         )
         if diagnostics is not None:
             diagnostics.update(request_report(payload, len(encoded), started, "success", attempt))
+            diagnostics.update(budget)
         return GenerationResponse(
             content=content,
             tool_calls=tuple(parsed_calls),

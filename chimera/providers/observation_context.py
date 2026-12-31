@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
 
@@ -111,18 +112,25 @@ def _size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def compact_history(messages, tools, context_limit):
-    """Condense older observations only in the inference copy under pressure.
+def compact_history(messages, tools, context_limit, *, max_tokens=None, report=None):
+    """Reduce only the model-facing copy, using a soft estimate of the input window.
 
-    This is a soft byte target. Never discard instructions, the newest tool
-    result, a live image or a tool's failure state to meet an estimate.
+    Image cost varies by model and resolution. Reserve a planning allowance
+    per image without counting base64 bytes as text or dropping visual input.
     """
-    reserve = min(1024, max(256, context_limit // 6))
-    target = max(0, int((context_limit - reserve) * 3.5) - _size(tools))
+    reserve = (max_tokens if type(max_tokens) is int and max_tokens > 0
+               else min(1024, max(256, context_limit // 6)))
+    images = sum(len(m.get("images") or ()) for m in messages)
+    image_reserve = 512 * images
+    framing = 6 * len(messages) + 8 * len(tools)
+    schema_bytes = _size(tools) if tools else 0
+    fixed = reserve + image_reserve + framing
+    target = max(0, int((context_limit - fixed) * 3.5) - schema_bytes)
     result = list(messages)
-    remaining = sum(_size({k: v for k, v in m.items() if k != "images"}) for m in messages)
-    if remaining <= target:
-        return result
+    # Count the serialized list, including separators, without copying images.
+    sizes = [_size({k: v for k, v in m.items() if k != "images"}) for m in messages]
+    initial = remaining = sum(sizes) + 2 + max(0, len(messages) - 1)
+    pairs = replies = 0
     latest = max((i for i, m in enumerate(messages) if m.get("role") == "tool"), default=-1)
     for index, message in enumerate(messages):
         if remaining <= target or index >= latest:
@@ -134,7 +142,7 @@ def compact_history(messages, tools, context_limit):
         # data as untrusted and never infer execution status from its body.
         try:
             body = json.loads(message["content"])
-        except (TypeError, KeyError, ValueError):
+        except (TypeError, KeyError, ValueError, RecursionError):
             continue
         if not isinstance(body, dict) or body.get("execution_status") != "completed":
             continue
@@ -145,10 +153,13 @@ def compact_history(messages, tools, context_limit):
             continue
         prior = messages[index - 1] if index else {}
         calls = prior.get("tool_calls") or []
-        if (prior.get("role") != "assistant" or len(calls) != 1 or prior.get("content")
+        if (prior.get("role") != "assistant" or not isinstance(calls, list) or len(calls) != 1
+                or not isinstance(calls[0], dict) or prior.get("content")
                 or prior.get("images")):
             continue
         function = calls[0].get("function") or {}
+        if not isinstance(function, dict) or not name:
+            continue
         args = function.get("arguments")
         if function.get("name") != name or not isinstance(args, dict):
             continue
@@ -163,9 +174,45 @@ def compact_history(messages, tools, context_limit):
                    "instruction": "Do not replay. Reinspect current state if needed."}
         replacement = dict(message, content=json.dumps(summary, separators=(",", ":")))
         previous = dict(prior, tool_calls=[dict(calls[0], function=dict(function, arguments=identifiers))])
-        saved = _size(prior) + _size(message) - _size(previous) - _size(replacement)
+        saved = sizes[index - 1] + sizes[index] - _size(previous) - _size(replacement)
         if saved > 0:
             result[index - 1] = previous
             result[index] = replacement
             remaining -= saved
+            pairs += 1
+
+    # Retain the most recent plain reply (e.g. the question the user just
+    # answered), all current-turn content, and every instruction and tool pair.
+    if remaining > target:
+        last_user = max((i for i, m in enumerate(messages)
+                         if m.get("role") == "user" and not m.get("images")), default=-1)
+        older = [i for i, m in enumerate(messages) if i < last_user
+                 and m.get("role") == "assistant" and not m.get("tool_calls")
+                 and not m.get("images") and isinstance(m.get("content"), str)]
+        for index in older[:-1]:
+            if remaining <= target:
+                break
+            text = messages[index]["content"]
+            if len(text) <= 768:
+                continue
+            excerpt = (text[:384] + "\n[Earlier reply shortened for context. "
+                       "Ask for omitted details before relying on them.]\n" + text[-256:])
+            replacement = dict(messages[index], content=excerpt)
+            saved = sizes[index] - _size(replacement)
+            if saved > 0:
+                result[index] = replacement
+                remaining -= saved
+                replies += 1
+
+    if report is not None:
+        estimate = math.ceil((remaining + schema_bytes) / 3.5) + framing + image_reserve
+        report.update(
+            estimated_input_tokens=estimate,
+            reserved_output_tokens=reserve,
+            image_allowance_tokens=image_reserve,
+            estimated_excess_tokens=max(0, estimate + reserve - context_limit),
+            history_bytes_saved=initial - remaining,
+            compacted_pairs=pairs,
+            shortened_replies=replies,
+        )
     return result
