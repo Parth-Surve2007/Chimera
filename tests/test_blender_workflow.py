@@ -11,6 +11,7 @@ from chimera.agent_runtime import AgentRuntime, AgentSessionStore
 SCENE = "application.blender.create_scene"
 XLSX = "workspace.create_workbook"
 PDF = "workspace.create_pdf"
+PPTX = "workspace.create_presentation"
 
 
 def gate_recipe():
@@ -58,8 +59,10 @@ class GatePlan:
                  depends_on=["scene"]),
             dict(key="report", description="Report measured scene evidence", allowed_tools=[PDF],
                  depends_on=["scene", "inventory"]),
+            dict(key="slides", description="Present the verified render and counts", allowed_tools=[PPTX],
+                 depends_on=["scene", "inventory", "report"]),
         ])
-        for key, tool in (("scene", SCENE), ("inventory", XLSX), ("report", PDF)):
+        for key, tool in (("scene", SCENE), ("inventory", XLSX), ("report", PDF), ("slides", PPTX)):
             yield call("agent.plan_step_update", step_key=key, status="in_progress")
             if key == "scene":
                 yield call(tool, **self.scene_args)
@@ -70,8 +73,19 @@ class GatePlan:
                     "totals": ["Count"],
                 }]}
                 yield call(tool, path="parts.xlsx", recipe_json=json.dumps(inventory))
-            else:
+            elif key == "report":
                 yield call(tool, path="report.pdf", title="Gate assembly", content=self.summary)
+            else:
+                from collections import Counter
+                counts = Counter(obj["type"] for obj in gate_recipe()["objects"])
+                deck = {"title": "Gate assembly", "slides": [
+                    {"title": "Render and inventory", "points": [
+                        f"{self.mesh_count} meshes reopened in Blender",
+                        f"{self.row_count} entries in the Excel inventory"],
+                     "image": {"path": "gate.png", "sha256": self.preview_sha256}},
+                    {"title": "Geometry by type", "bars": [[k, v] for k, v in counts.items()]},
+                ]}
+                yield call(tool, path="review.pptx", recipe_json=json.dumps(deck))
             yield call("agent.plan_read")
             evidence = self.latest["result"]["execution_evidence"][-1]
             assert evidence["tool"] == tool and evidence["verification"]["status"] == "verified"
@@ -80,14 +94,16 @@ class GatePlan:
                 self.summary = (f"Blender {proof['blender_version']} reopened {proof['mesh_count']} meshes. "
                                 f"Preview fingerprint starts with {proof['preview_sha256'][:16]}.")
                 self.mesh_count = proof["mesh_count"]
+                self.preview_sha256 = proof["preview_sha256"]
             elif key == "inventory":
                 proof = evidence["verification"]["evidence"]
-                assert self.mesh_count == proof["data_rows"]
+                self.row_count = proof["data_rows"]
+                assert self.mesh_count == self.row_count
                 self.summary += (f" The inventory lists {proof['data_rows']} components. "
                                  f"Workbook fingerprint starts with {proof['sha256'][:16]}.")
             yield call("agent.plan_step_update", step_key=key, status="completed",
                        evidence_step_ids=[evidence["step_id"]], note="Inspected saved output")
-        yield {"type": "message", "content": "Scene and report verified."}
+        yield {"type": "message", "content": "Scene, inventory, report and slides verified."}
 
     def decide(self, messages, catalog, session=None):
         self.latest = next((json.loads(m.content) for m in reversed(messages) if m.role == "tool"), None)
@@ -104,7 +120,7 @@ class BlenderWorkflowTest(unittest.TestCase):
             root = Path(directory).resolve()
             runtime = AgentRuntime(AgentSessionStore(root / "run.db"), GatePlan(root))
             session = runtime.create_session(root, mode="build")
-            pending = runtime.send(session, "Create a parking gate in Blender, an Excel inventory and a PDF report.")
+            pending = runtime.send(session, "Create a parking gate in Blender, an Excel inventory, a PDF report and PowerPoint slides.")
             self.assertEqual(pending.get("tool"), SCENE, pending)
             self.assertFalse((root / "gate.blend").exists())
             pending = runtime.approve_pending(session, True)
@@ -113,15 +129,26 @@ class BlenderWorkflowTest(unittest.TestCase):
             pending = runtime.approve_pending(session, True)
             self.assertEqual(pending.get("tool"), PDF, pending)
             self.assertFalse((root / "report.pdf").exists())
+            pending = runtime.approve_pending(session, True)
+            self.assertEqual(pending.get("tool"), PPTX, pending)
+            self.assertFalse((root / "review.pptx").exists())
             result = runtime.approve_pending(session, True)
             self.assertEqual(result["status"], "completed", result)
             task = runtime.task_store.latest_for_session(session)
             self.assertEqual(task.status, "completed")
             plan = runtime.task_store.read_plan(task.task_id)["plan"]
-            self.assertEqual([s["status"] for s in plan["steps"]], ["completed"] * 3)
+            self.assertEqual([s["status"] for s in plan["steps"]], ["completed"] * 4)
             text = PdfReader(root / "report.pdf").pages[0].extract_text()
             self.assertIn("16 meshes", text)
             workbook = root / "parts.xlsx"
             self.assertEqual(load_workbook(workbook, data_only=True)["Assembly"]["C18"].value, 16)
             self.assertIn(hashlib.sha256(workbook.read_bytes()).hexdigest()[:16], text)
             self.assertIn(hashlib.sha256((root / "gate.png").read_bytes()).hexdigest()[:16], text)
+            from pptx import Presentation
+            from pptx.enum.shapes import MSO_SHAPE_TYPE
+            deck = Presentation(root / "review.pptx")
+            self.assertEqual(len(deck.slides), 3)
+            images = [s.image.blob for s in deck.slides[1].shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+            self.assertEqual(images, [(root / "gate.png").read_bytes()])
+            self.assertIn("16 entries in the Excel inventory",
+                          [s.text for s in deck.slides[1].shapes if s.has_text_frame])

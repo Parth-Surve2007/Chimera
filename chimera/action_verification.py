@@ -253,6 +253,12 @@ class ActionVerifier:
                     key: fresh[key] for key in ("sha256", "bytes", "start_row", "start_column", "returned_rows")
                 })
 
+            if operation == "create_presentation":
+                from .presentations import read_back
+                target = self._operation_target(root, arguments, data)
+                evidence = read_back(root, target, arguments, data)
+                return VerificationResult("verified", verifier_id, evidence)
+
             if operation == "create_workbook":
                 from .workbooks import read_back
                 target = self._operation_target(root, arguments, data)
