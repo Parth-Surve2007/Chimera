@@ -409,13 +409,21 @@ class OllamaAdapter(ModelProvider):
                 request.model,
             )
 
-        raw_calls = message.get("tool_calls") or []
+        raw_calls = message.get("tool_calls")
+        if raw_calls is None:
+            raw_calls = []
+        if not isinstance(raw_calls, list):
+            raise ProviderMalformedResponseError("Ollama returned an invalid tool call list.",
+                                                 self.config.provider_id, request.model)
         # Chimera deliberately executes one registered action at a time. When
         # a model proposes a batch, execute the first safe proposal and ask the
         # model to re-plan after seeing its actual result.
         parsed_calls = []
         for raw_call in raw_calls[:1]:
             function = raw_call.get("function", {}) if isinstance(raw_call, dict) else {}
+            if not isinstance(function, dict):
+                raise ProviderMalformedResponseError("Ollama returned an invalid tool function.",
+                                                     self.config.provider_id, request.model)
             name = function.get("name")
             arguments = function.get("arguments", {})
             if isinstance(arguments, str):
@@ -423,7 +431,7 @@ class OllamaAdapter(ModelProvider):
                     arguments = json.loads(arguments)
                 except json.JSONDecodeError:
                     arguments = None
-            if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+            if not isinstance(name, str) or not name.strip() or not isinstance(arguments, dict):
                 raise ProviderMalformedResponseError(
                     "Ollama returned a malformed tool call.",
                     self.config.provider_id,
@@ -435,10 +443,12 @@ class OllamaAdapter(ModelProvider):
                 arguments=arguments,
             ))
 
-        content = message.get("content") or ""
-        if not isinstance(content, str):
+        content = message.get("content")
+        if content is None:
+            content = ""
+        if not isinstance(content, str) or (not parsed_calls and not content.strip()):
             raise ProviderMalformedResponseError(
-                "Ollama returned a non-text assistant message.",
+                "Ollama returned an empty or non-text assistant message.",
                 self.config.provider_id,
                 request.model,
             )

@@ -1,4 +1,4 @@
-import sqlite3
+from .database import transaction
 import uuid, time, os
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
@@ -18,7 +18,7 @@ class AuditStore:
     MAX_RECOVERY_REASON = 1000
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS audits (task_id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS audit_events (event_id INTEGER PRIMARY KEY AUTOINCREMENT, candidate_id TEXT, event TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL)"); db.commit()
             db.execute("CREATE TABLE IF NOT EXISTS workflow_runs (run_id TEXT PRIMARY KEY, request_summary TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL, candidate_id TEXT, manifest_digest TEXT, error TEXT)"); db.commit()
@@ -56,24 +56,24 @@ class AuditStore:
             finally: handle.close()
     def record(self, item: AuditRecord):
         import json
-        with sqlite3.connect(self.db_path) as db: db.execute("INSERT OR REPLACE INTO audits VALUES (?, ?)", (item.task_id, json.dumps(asdict(item)))); db.commit()
+        with transaction(self.db_path) as db: db.execute("INSERT OR REPLACE INTO audits VALUES (?, ?)", (item.task_id, json.dumps(asdict(item)))); db.commit()
     def event(self, candidate_id: str, event: str, outcome: str, detail: str = ""):
-        with sqlite3.connect(self.db_path) as db: db.execute("INSERT INTO audit_events(candidate_id,event,outcome,detail,created_at) VALUES (?,?,?,?,?)", (candidate_id, event, outcome, detail[:1000], now_iso())); db.commit()
+        with transaction(self.db_path) as db: db.execute("INSERT INTO audit_events(candidate_id,event,outcome,detail,created_at) VALUES (?,?,?,?,?)", (candidate_id, event, outcome, detail[:1000], now_iso())); db.commit()
     def events(self, candidate_id: str):
-        with sqlite3.connect(self.db_path) as db: return db.execute("SELECT event,outcome,detail,created_at FROM audit_events WHERE candidate_id=? ORDER BY event_id", (candidate_id,)).fetchall()
+        with transaction(self.db_path) as db: return db.execute("SELECT event,outcome,detail,created_at FROM audit_events WHERE candidate_id=? ORDER BY event_id", (candidate_id,)).fetchall()
     def workflow_start(self, run_id: str, request: str):
-        with sqlite3.connect(self.db_path) as db: db.execute("INSERT INTO workflow_runs(run_id,request_summary,started_at,status) VALUES (?,?,?,?)", (run_id, request[:240], now_iso(), "running")); db.commit()
+        with transaction(self.db_path) as db: db.execute("INSERT INTO workflow_runs(run_id,request_summary,started_at,status) VALUES (?,?,?,?)", (run_id, request[:240], now_iso(), "running")); db.commit()
     def workflow_event(self, run_id: str, stage: str, outcome: str, detail: str = "", candidate_id: str | None = None, manifest_digest: str | None = None):
-        with sqlite3.connect(self.db_path) as db: db.execute("INSERT INTO workflow_events(run_id,stage,outcome,detail,candidate_id,manifest_digest,created_at) VALUES (?,?,?,?,?,?,?)", (run_id, stage, outcome, detail, candidate_id, manifest_digest, now_iso())); db.commit()
+        with transaction(self.db_path) as db: db.execute("INSERT INTO workflow_events(run_id,stage,outcome,detail,candidate_id,manifest_digest,created_at) VALUES (?,?,?,?,?,?,?)", (run_id, stage, outcome, detail, candidate_id, manifest_digest, now_iso())); db.commit()
     def workflow_finish(self, run_id: str, status: str, error: str = "", candidate_id: str | None = None, manifest_digest: str | None = None):
-        with sqlite3.connect(self.db_path) as db: db.execute("UPDATE workflow_runs SET finished_at=?,status=?,error=?,candidate_id=?,manifest_digest=? WHERE run_id=?", (now_iso(), status, error[:1000], candidate_id, manifest_digest, run_id)); db.commit()
+        with transaction(self.db_path) as db: db.execute("UPDATE workflow_runs SET finished_at=?,status=?,error=?,candidate_id=?,manifest_digest=? WHERE run_id=?", (now_iso(), status, error[:1000], candidate_id, manifest_digest, run_id)); db.commit()
     def workflow_runs(self, limit: int = 50):
-        with sqlite3.connect(self.db_path) as db: return db.execute("SELECT run_id,request_summary,started_at,finished_at,status,candidate_id,manifest_digest,error FROM workflow_runs ORDER BY started_at DESC LIMIT ?", (max(1, min(limit, 200)),)).fetchall()
+        with transaction(self.db_path) as db: return db.execute("SELECT run_id,request_summary,started_at,finished_at,status,candidate_id,manifest_digest,error FROM workflow_runs ORDER BY started_at DESC LIMIT ?", (max(1, min(limit, 200)),)).fetchall()
     def workflow_events_for(self, run_id: str):
-        with sqlite3.connect(self.db_path) as db: return db.execute("SELECT stage,outcome,detail,candidate_id,manifest_digest,created_at FROM workflow_events WHERE run_id=? ORDER BY event_id", (run_id,)).fetchall()
+        with transaction(self.db_path) as db: return db.execute("SELECT stage,outcome,detail,candidate_id,manifest_digest,created_at FROM workflow_events WHERE run_id=? ORDER BY event_id", (run_id,)).fetchall()
     def manifest_anchor(self, run_id: str):
         import json
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute("SELECT detail,candidate_id,manifest_digest FROM workflow_events WHERE run_id=? AND stage='manifest_anchor' ORDER BY event_id", (run_id,)).fetchall()
         if not rows: return None
         if len(rows) != 1: raise ManifestAnchorError("ambiguous durable manifest anchor")
@@ -85,11 +85,11 @@ class AuditStore:
     def clarification_create(self, session_id, run_id, original_request, questions):
         import json
         if len(original_request) > 20000: raise ValueError("original request exceeds persistence limit")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("INSERT INTO clarification_sessions(session_id,origin_run_id,current_run_id,original_request,questions,answers,state,revision,created_at,updated_at,owner_token,lease_expires_at,fencing_token) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (session_id, run_id, run_id, original_request, json.dumps(questions, separators=(",", ":")), "{}", "pending", 0, now_iso(), now_iso(), None, None, 0)); db.commit()
     def clarification_get(self, session_id):
         import json
-        with sqlite3.connect(self.db_path) as db: row = db.execute("SELECT session_id,origin_run_id,current_run_id,original_request,questions,answers,state,revision,created_at,updated_at,owner_token,lease_expires_at,fencing_token,recovery_reason FROM clarification_sessions WHERE session_id=?", (session_id,)).fetchone()
+        with transaction(self.db_path) as db: row = db.execute("SELECT session_id,origin_run_id,current_run_id,original_request,questions,answers,state,revision,created_at,updated_at,owner_token,lease_expires_at,fencing_token,recovery_reason FROM clarification_sessions WHERE session_id=?", (session_id,)).fetchone()
         if not row: return None
         try: questions, answers = json.loads(row[4]), json.loads(row[5])
         except (TypeError, json.JSONDecodeError) as exc: raise ValueError("clarification session data is malformed") from exc
@@ -97,7 +97,7 @@ class AuditStore:
     def clarification_claim(self, session_id, continuation_run_id, answers, owner_token=None, lease_seconds=120):
         import json
         if len(json.dumps(answers, separators=(",", ":"))) > 10000: raise ValueError("clarification answers exceed persistence limit")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE"); row = db.execute("SELECT state FROM clarification_sessions WHERE session_id=?", (session_id,)).fetchone()
             if not row: raise KeyError("clarification session not found")
             if row[0] != "pending": raise ValueError("clarification session is no longer pending")
@@ -112,7 +112,7 @@ class AuditStore:
             raise ValueError("session-bound renewal requires continuation, fencing token, and revision")
         return self.clarification_renew_fenced(session_id, None, owner_token, None, lease_seconds=lease_seconds)
     def clarification_renew_fenced(self, session_id, continuation_run_id, owner_token, fencing_token, revision=None, lease_seconds=120):
-        with sqlite3.connect(self.db_path, timeout=0.2) as db:
+        with transaction(self.db_path, timeout=0.2) as db:
             query = "UPDATE clarification_sessions SET lease_expires_at=?,updated_at=? WHERE session_id=? AND state='resuming' AND owner_token=? AND lease_expires_at>?"
             args = [time.time()+lease_seconds, now_iso(), session_id, owner_token, time.time()]
             if continuation_run_id is not None: query += " AND current_run_id=?"; args.append(continuation_run_id)
@@ -122,7 +122,7 @@ class AuditStore:
             db.commit()
         if cur.rowcount != 1: raise ValueError("continuation ownership is stale or expired")
     def assert_ownership(self, session_id, continuation_run_id, owner_token, fencing_token, revision=None):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute("SELECT state,owner_token,lease_expires_at,fencing_token,current_run_id,revision FROM clarification_sessions WHERE session_id=?", (session_id,)).fetchone()
         if not row or row[0] != "resuming" or row[1] != owner_token or row[4] != continuation_run_id or row[3] != fencing_token or (revision is not None and row[5] != revision) or (row[2] is not None and row[2] <= time.time()):
             raise ValueError("continuation ownership is stale or expired")
@@ -131,7 +131,7 @@ class AuditStore:
         """Transfer only an expired generation; does not assert that replay is safe."""
         token = uuid.uuid4().hex
         with self.promotion_lock():
-            with sqlite3.connect(self.db_path) as db:
+            with transaction(self.db_path) as db:
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("SELECT 1 FROM workflow_runs WHERE run_id=?", (continuation_run_id,)).fetchone():
                     db.rollback(); raise ValueError("continuation has persisted work and requires reconciliation")
@@ -143,7 +143,7 @@ class AuditStore:
                 db.commit()
         current = self.clarification_get(session_id); return {"owner_token": token, "fencing_token": current["fencing_token"], "revision": current["revision"]}
     def clarification_finish(self, session_id, state, continuation_run_id=None, owner_token=None, fencing_token=None, revision=None):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             if any(value is None for value in (continuation_run_id, owner_token, fencing_token, revision)):
                 raise ValueError("session-bound completion requires the current ownership generation")
             cur = db.execute("UPDATE clarification_sessions SET state=?,owner_token=NULL,lease_expires_at=NULL,updated_at=? WHERE session_id=? AND current_run_id=? AND owner_token=? AND fencing_token=? AND revision=? AND state='resuming' AND lease_expires_at>?", (state, now_iso(), session_id, continuation_run_id, owner_token, fencing_token, revision, time.time()))
@@ -154,7 +154,7 @@ class AuditStore:
         import json
         if not isinstance(reason, str) or not reason.strip(): raise ValueError("recovery reason must be a non-empty string")
         if len(reason) > self.MAX_RECOVERY_REASON: raise ValueError("recovery reason exceeds persistence limit")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT state FROM clarification_sessions WHERE session_id=?", (session_id,)).fetchone()
             if not row: raise KeyError("clarification session not found")
@@ -167,7 +167,7 @@ class AuditStore:
             db.commit()
         return self.clarification_get(session_id)
     def clarification_recovery_activate(self, session_id, continuation_run_id, owner_token, fencing_token, revision):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT recovery_reason FROM clarification_sessions WHERE session_id=? AND current_run_id=? AND owner_token=? AND fencing_token=? AND revision=? AND state='recovery_required' AND lease_expires_at>?", (session_id, continuation_run_id, owner_token, fencing_token, revision, time.time())).fetchone()
             if not row: raise ValueError("recovery ownership is stale, invalid, or expired")
@@ -178,28 +178,28 @@ class AuditStore:
             db.commit()
         if cur.rowcount != 1: raise ValueError("recovery ownership is stale or expired")
     def clarification_pending(self):
-        with sqlite3.connect(self.db_path) as db: ids = [row[0] for row in db.execute("SELECT session_id FROM clarification_sessions WHERE state IN ('pending','resuming','recovery_required') ORDER BY created_at")]
+        with transaction(self.db_path) as db: ids = [row[0] for row in db.execute("SELECT session_id FROM clarification_sessions WHERE state IN ('pending','resuming','recovery_required') ORDER BY created_at")]
         return [self.clarification_get(session_id) for session_id in ids]
     def recovery_history(self, session_id):
         session = self.clarification_get(session_id)
         if not session: raise KeyError("clarification session not found")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute("SELECT run_id,stage,outcome,detail,created_at FROM workflow_events WHERE run_id=? AND stage IN ('recovery_required_recorded','recovery_activated') ORDER BY event_id", (session["current_run_id"],)).fetchall()
         return rows
     def workflow_run_status(self, run_id):
-        with sqlite3.connect(self.db_path) as db: row = db.execute("SELECT status FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()
+        with transaction(self.db_path) as db: row = db.execute("SELECT status FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()
         return row[0] if row else None
     def promotion_intent(self, promotion_id, attempt_id, candidate_id, version, session_id, run_id, owner_token, fencing_token, revision, workspace, destination, manifest, digest):
         import json
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("INSERT INTO promotion_records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (promotion_id, attempt_id, candidate_id, version, session_id, run_id, owner_token, fencing_token, revision, str(workspace), str(destination), json.dumps(manifest, sort_keys=True), digest, "intent_recorded", now_iso(), now_iso())); db.commit()
     def promotion_get(self, promotion_id):
         import json
-        with sqlite3.connect(self.db_path) as db: row = db.execute("SELECT promotion_id,attempt_id,candidate_id,version,session_id,run_id,owner_token,fencing_token,revision,workspace,destination,manifest,manifest_digest,state,created_at,updated_at FROM promotion_records WHERE promotion_id=?", (promotion_id,)).fetchone()
+        with transaction(self.db_path) as db: row = db.execute("SELECT promotion_id,attempt_id,candidate_id,version,session_id,run_id,owner_token,fencing_token,revision,workspace,destination,manifest,manifest_digest,state,created_at,updated_at FROM promotion_records WHERE promotion_id=?", (promotion_id,)).fetchone()
         if not row: return None
         item = dict(zip(("promotion_id","attempt_id","candidate_id","version","session_id","run_id","owner_token","fencing_token","revision","workspace","destination","manifest","manifest_digest","state","created_at","updated_at"), row)); item["manifest"] = json.loads(item["manifest"]); return item
     def promotion_transition(self, promotion_id, expected, state, *, attempt_id=None, session_id=None, run_id=None, owner_token=None, fencing_token=None, revision=None, candidate_id=None, version=None, digest=None, recovery=False):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT attempt_id,session_id,run_id,owner_token,fencing_token,revision,candidate_id,version,manifest_digest,state FROM promotion_records WHERE promotion_id=?", (promotion_id,)).fetchone()
             if not row: raise KeyError("promotion record not found")
@@ -246,7 +246,7 @@ class AuditStore:
             return {"state": "recovery_required", "verified": False, "promotion_id": promotion_id}
     def finalize_workflow(self, run_id, expected_status, terminal_status, stage, detail, candidate_id=None, digest=None, session_id=None, owner_token=None, fencing_token=None, revision=None):
         """Atomically persist terminal run/event and, when supplied, session state."""
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()
             if not row or row[0] != expected_status: raise ValueError("workflow run is not owned or is already terminal")

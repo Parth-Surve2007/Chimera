@@ -504,6 +504,7 @@ class ActionVerifier:
         new_text = arguments.get("new_text")
         if not isinstance(before, str) or not isinstance(old_text, str) or not old_text or not isinstance(new_text, str):
             return self._unknown(verifier_id, "The edit precondition or patch text was unavailable.")
+        before = before.casefold()
         if data.get("sha256_before") != before or data.get("sha256") != digest:
             return self._failed(verifier_id, "The post-edit file hash does not match the recorded precondition/result hashes.", {"path": str(target), "sha256_before": data.get("sha256_before"), "observed_sha256": digest, "reported_sha256": data.get("sha256")})
         if digest == before:
@@ -514,7 +515,15 @@ class ActionVerifier:
             return self._failed(verifier_id, "The edited file is no longer valid UTF-8.", {"path": str(target), "sha256": digest})
         if new_text and new_text not in observed_text:
             return self._failed(verifier_id, "The requested replacement text is absent from the edited file.", {"path": str(target), "sha256": digest})
-        if old_text not in new_text and old_text in observed_text:
+        if "replacement_offset" in data:
+            offset = data["replacement_offset"]
+            if (type(offset) is not int or not 0 <= offset <= len(observed_text)
+                    or not observed_text.startswith(new_text, offset)):
+                return self._failed(verifier_id, "The replacement is not at the reported offset.")
+            original = observed_text[:offset] + old_text + observed_text[offset + len(new_text):]
+            if hashlib.sha256(original.encode("utf-8")).hexdigest() != before:
+                return self._failed(verifier_id, "Reversing the patch did not recover the inspected file.")
+        elif old_text not in new_text and old_text in observed_text:
             return self._failed(verifier_id, "The old anchor text remains in the edited file.", {"path": str(target), "sha256": digest})
         if data.get("matches_replaced") != 1:
             return self._failed(verifier_id, "The action did not report exactly one replaced anchor.", {"path": str(target), "matches_replaced": data.get("matches_replaced")})

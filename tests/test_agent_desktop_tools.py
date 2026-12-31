@@ -141,8 +141,9 @@ def test_ui_removes_verify_controls_and_optional_langflow_setup():
     assert "INSTALL LANGFLOW" not in ui and "LangflowService" not in ui
     assert 'font_family=getattr(self, "logo_font_family", "Segoe UI")' in ui
     assert 'tooltip="Return to the Chimera chat"' in ui
-    assert "async def _approve_agent_tool_yes" in ui
-    assert 'self._button("APPROVE THIS ACTION", self._approve_agent_tool_yes)' in ui
+    assert "await self._approve_agent_tool(True, card)" in ui
+    assert "await self._approve_agent_tool(False, card)" in ui
+    assert 'self._button("APPROVE THIS ACTION", approve_card)' in ui
     assert "self.page.run_task(self._watch_agent)" not in ui
     assert "auto_scroll=True" in ui
     assert "self._context_rail()," not in ui

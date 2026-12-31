@@ -6,6 +6,7 @@ objectives that combine different capability domains.
 """
 from __future__ import annotations
 
+from .database import transaction
 import json
 import sqlite3
 import uuid
@@ -132,7 +133,7 @@ class WorkflowPlanStore:
         self._init_db()
 
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS workflow_plans (
@@ -206,7 +207,7 @@ class WorkflowPlanStore:
         snapshot = plan.to_dict()
         plan_data = json.dumps(snapshot, separators=(",", ":"))
         now = _now()
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT plan_data, status FROM workflow_plans WHERE plan_id=?",
@@ -352,7 +353,7 @@ class WorkflowPlanStore:
             raise ValueError("plan_id must be a non-empty string")
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("workflow event limit must be between 1 and 500")
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(
                 """
                 SELECT sequence, event_id, step_id, event_type, from_state,
@@ -417,7 +418,7 @@ class WorkflowPlanStore:
             if any(type(value) is not int or value < 0 for value in counts.values()):
                 raise ValueError("parallel event outcome counts must be non-negative integers")
             payload["outcomes"] = dict(counts)
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute(
                 "SELECT 1 FROM workflow_plans WHERE plan_id=?", (plan_id,)
@@ -428,7 +429,7 @@ class WorkflowPlanStore:
             )
 
     def get_plan(self, plan_id: str) -> WorkflowPlan | None:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             row = db.execute(
                 "SELECT plan_data FROM workflow_plans WHERE plan_id=?",
                 (plan_id,),
@@ -503,7 +504,7 @@ class WorkflowPlanStore:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY updated_at DESC, created_at DESC LIMIT ?"
         parameters.append(limit)
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(query, parameters).fetchall()
         plans = []
         for (plan_id,) in rows:
@@ -553,7 +554,7 @@ class WorkflowPlanStore:
         })
 
     def _record_event(self, plan_id: str, step_id: str, event_type: str, payload: dict[str, Any]) -> None:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             db.execute(
                 """
                 INSERT INTO workflow_step_events
@@ -564,7 +565,7 @@ class WorkflowPlanStore:
             )
 
     def get_step_events(self, plan_id: str, step_id: str) -> list[dict[str, Any]]:
-        with sqlite3.connect(self.db_path) as db:
+        with transaction(self.db_path) as db:
             rows = db.execute(
                 """
                 SELECT event_id, event_type, payload, created_at

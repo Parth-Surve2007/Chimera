@@ -7,6 +7,7 @@ marks a goal completed.
 """
 from __future__ import annotations
 
+from .database import transaction
 import hashlib
 import json
 import math
@@ -153,11 +154,8 @@ class GoalStore:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.db_path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys = ON")
-        return db
+    def _connect(self):
+        return transaction(self.db_path, timeout=10, rows=True, foreign_keys=True)
 
     @staticmethod
     def _decode(row: sqlite3.Row | None) -> Goal | None:

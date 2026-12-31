@@ -5,9 +5,9 @@ never calls connector handlers or workspace tools directly.
 """
 from __future__ import annotations
 
+from .database import transaction
 import json
 import re
-import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -277,7 +277,7 @@ class AgenticWorkflowOrchestrator:
                 self.task_store.transition(plan.task_id, "paused")
                 session_state = "idle"
 
-            with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+            with transaction(self.agent_runtime.store.db_path) as db:
                 pending = db.execute(
                     "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
                     (task.session_id,),
@@ -337,7 +337,7 @@ class AgenticWorkflowOrchestrator:
         self.workspace = workspace
         self.task_store.transition(plan.task_id, "running")
         self.agent_runtime._tasks[task.session_id] = plan.task_id
-        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+        with transaction(self.agent_runtime.store.db_path) as db:
             db.execute(
                 "UPDATE agent_sessions SET state='reasoning',updated_at=? WHERE session_id=?",
                 (_now(), task.session_id),
@@ -623,7 +623,7 @@ class AgenticWorkflowOrchestrator:
             self.task_store.transition(plan.task_id, "blocked")
             resume_available = False
 
-        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+        with transaction(self.agent_runtime.store.db_path) as db:
             pending = db.execute(
                 "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
                 (task.session_id,),
@@ -768,7 +768,7 @@ class AgenticWorkflowOrchestrator:
             task_status = "blocked"
             resume_available = False
         self.task_store.transition(plan.task_id, task_status)
-        with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+        with transaction(self.agent_runtime.store.db_path) as db:
             pending = db.execute(
                 "SELECT 1 FROM agent_pending_tools WHERE session_id=?",
                 (task.session_id,),
@@ -877,7 +877,7 @@ class AgenticWorkflowOrchestrator:
         self.task_store.transition(task_id, task_state)
         if status != "awaiting_approval":
             session_state = "idle" if status in {"completed", "blocked", "failed", "cancelled", "recovery_required", "interrupted"} else status
-            with sqlite3.connect(self.agent_runtime.store.db_path) as db:
+            with transaction(self.agent_runtime.store.db_path) as db:
                 db.execute("UPDATE agent_sessions SET state=?,updated_at=? WHERE session_id=?", (session_state, _now(), session_id))
             self.agent_runtime._tasks.pop(session_id, None)
 
