@@ -2579,6 +2579,8 @@ class MainWindow:
             result = await asyncio.to_thread(self.agent_runtime.send, self.agent_session_id, content)
             if result.get("status") == "awaiting_approval":
                 self.pending_agent_approval = self.agent_store.pending_tool(self.agent_session_id)
+            elif result.get("status") == "paused" and result.get("message"):
+                self.last_turn_notice = result["message"].content
             elif result.get("status") == "task_selection_required":
                 candidates = result.get("tasks", [])
                 details = "\n".join(
