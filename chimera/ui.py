@@ -1002,6 +1002,14 @@ class MainWindow:
                 apply = ft.TextButton("Save suggested context", visible=False, style=ft.ButtonStyle(color=FOCUS))
                 memory_rows.append((profile, label, apply))
                 memory_controls = [label, apply]
+                if profile.enabled:
+                    result = ft.Text("Uses synthetic prompts only. No tool actions run.", color=MUTED, size=10)
+                    async def check(e, selected=profile, output=result):
+                        await self._benchmark_ollama(selected, output, view)
+                    memory_controls.extend([
+                        ft.TextButton("Run local benchmark", on_click=check, style=ft.ButtonStyle(color=FOCUS)),
+                        result,
+                    ])
             cards.append(ft.Container(
                 ft.Column([
                     ft.Row([
@@ -1051,6 +1059,28 @@ class MainWindow:
         ])
 
         self.page.run_task(refresh_memory)
+
+    async def _benchmark_ollama(self, profile, output, view):
+        if self.active_page != "model" or self._memory_view is not view:
+            return
+        if getattr(self, "_benchmark_busy", False):
+            return self._toast("A local model benchmark is already running.")
+        if (profile.hosted or not profile.enabled or profile.provider_id.casefold() != "ollama"
+                or profile not in self.profile_store.list()):
+            return self._toast("Refresh Model Hub before running this benchmark.")
+        self._benchmark_busy = True
+        try:
+            from .ollama_diagnostics import benchmark_summary
+            output.value = "Checking local inference, tool selection and continuation…"
+            self.page.update()
+            result = await asyncio.to_thread(benchmark_summary, profile.model_id, profile.context_limit or 4096)
+        except Exception:
+            result = "Benchmark interrupted. Check the local runtime and retry."
+        finally:
+            self._benchmark_busy = False
+        if self.active_page == "model" and self._memory_view is view:
+            output.value = result
+            self.page.update()
 
     def _apply_local_context(self, profile, context):
         from dataclasses import replace
