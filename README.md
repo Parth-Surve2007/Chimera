@@ -139,6 +139,21 @@ For agent decisions, Ollama receives a shortlist based on the latest objective a
 
 When a tool is missing, the model can call `agent.find_tools` once per decision with an action, application or exact identifier. Chimera refreshes session eligibility and sends matching schemas for one more inference. Lookup performs no application action and creates no execution step. The `capability.lookup` event lists matching IDs without storing search text. Actions still pass through normal plan, permission and approval checks. Search ranking is lexical, so unusual wording can miss a tool. An exact identifier gives the most precise match.
 
+#### Check declared features and benchmark agent behavior
+
+Use **Run local benchmark** on an enabled Ollama profile in Model Hub, or run either command from the repository root.
+
+```powershell
+python -m chimera.ollama_diagnostics --model gemma4:31b --capabilities
+python -m chimera.ollama_diagnostics --model gemma4:31b --context 4096 --benchmark
+```
+
+The first command reads selected capability names and the architecture's context limit from the running local server. It skips inference. Missing declarations are unknown. A declared maximum may exceed the context the machine can support.
+
+The benchmark uses four synthetic prompts and may start the installed Ollama server. It checks an exact short reply, retrieval from a 160-row input, a single correct tool proposal with the requested path, and an answer grounded in a simulated tool result. It never reads the example file or executes a proposal. An incorrect proposal skips continuation. A transport error stops further inference. Reports contain grades, timing and request counters without generated text.
+
+Exit code 1 indicates an unsuccessful check or unavailable metadata in capabilities-only mode. In benchmark mode the metadata is informational. These strict checks measure protocol behavior on the supplied examples. They cannot establish general task accuracy or desktop-control readiness.
+
 #### Diagnose a local Ollama failure
 
 From the repository root with the Python environment active, substitute your installed model tag and the context setting used by the failing session.

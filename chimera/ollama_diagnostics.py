@@ -8,9 +8,8 @@ from tempfile import TemporaryDirectory
 
 from .providers.adapters.ollama_adapter import OllamaAdapter
 from .providers.base import ProviderConfig
-from .providers.errors import ProviderConnectionError, ProviderMalformedResponseError
-from .providers.ollama_failures import OllamaRequestError
-from .providers.schemas import ApiDialect, GenerationRequest, NormalizedMessage
+from .ollama_benchmark import attempt_inference, benchmark, declarations
+from .providers.schemas import ApiDialect, NormalizedMessage
 from .providers.usage import UniversalUsageAccountant
 from .tools import tool_catalog
 
@@ -25,47 +24,65 @@ def probe(adapter):
     for stage, text, catalog in (("short", "Hi. Reply only OK.", ()),
                                  ("long", long_text, ()),
                                  ("long_with_tools", long_text, tools)):
-        request = GenerationRequest(model=adapter.model_id, tools=catalog,
-                                    messages=(NormalizedMessage(role="user", content=text),))
-        report = {}
-        try:
-            result = adapter.generate(request, diagnostics=report)
-        except OllamaRequestError as exc:
-            yield {"stage": stage, "status": "failed", "http": exc.status_code, **exc.report}
+        response, row = attempt_inference(adapter, stage, (NormalizedMessage(role="user", content=text),), catalog)
+        yield row
+        if response is None:
             return
-        except ProviderConnectionError as exc:
-            yield {"stage": stage, "status": "failed", "http": exc.status_code,
-                   "kind": "model_missing" if exc.status_code == 404 else "connection"}
-            return
-        except ProviderMalformedResponseError:
-            yield {"stage": stage, "status": "failed", "kind": "malformed_response"}
-            return
-        yield {"stage": stage, "status": "received", "proposed_tools": len(result.tool_calls), **report}
+
+
+def run_local_checks(model, context, *, grade=False):
+    config = ProviderConfig("ollama", "Local", ApiDialect.OLLAMA, hosted=False,
+                            context_limit=context)
+    config.default_model = model
+    with TemporaryDirectory() as folder:
+        usage = UniversalUsageAccountant(Path(folder) / "usage.json")
+        checks = benchmark if grade else probe
+        yield from checks(OllamaAdapter(config, accountant=usage))
+
+
+def benchmark_summary(model, context):
+    lines = []
+    for row in run_local_checks(model, context, grade=True):
+        if row["stage"] == "metadata":
+            features = ", ".join(row.get("declared", [])) or "unknown"
+            maximum = row.get("max_context")
+            lines.append(f"Declared features: {features} · Model context: {maximum or 'unknown'}")
+            if maximum and context > maximum:
+                lines.append("Selected context exceeds the declared model limit.")
+            continue
+        stage = row["stage"].replace("_", " ").capitalize()
+        reason = f" ({row['kind']})" if row["status"] != "passed" else ""
+        duration = f" · {row['elapsed_ms']} ms" if "elapsed_ms" in row else ""
+        lines.append(f"{stage}: {row['status']}{reason}{duration}")
+    return "\n".join(lines)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="Installed Ollama model tag")
     parser.add_argument("--context", type=int, default=4096)
-    parser.add_argument("--hardware-only", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--capabilities", action="store_true", help="Read local model declarations without inference")
+    modes.add_argument("--benchmark", action="store_true", help="Grade synthetic inference and tool proposals")
+    modes.add_argument("--hardware-only", action="store_true",
                         help="Report local memory and sizing advice without starting Ollama or inference")
     args = parser.parse_args(argv)
     if not args.model.strip() or not 2048 <= args.context <= 262144:
         parser.error("Supply a model tag and context between 2048 and 262144.")
+    if args.capabilities:
+        result = declarations(args.model.strip())
+        print(json.dumps(result))
+        return 0 if result["status"] == "reported" else 1
     if args.hardware_only:
         from .ollama_hardware import assess, snapshot
         print(json.dumps(assess(snapshot(), args.model.strip(), args.context)))
         return 0
-    config = ProviderConfig("ollama", "Local", ApiDialect.OLLAMA, hosted=False,
-                            context_limit=args.context)
-    config.default_model = args.model.strip()
-    with TemporaryDirectory() as folder:
-        usage = UniversalUsageAccountant(Path(folder) / "usage.json")
-        for row in probe(OllamaAdapter(config, accountant=usage)):
-            print(json.dumps(row), flush=True)
-            if row["status"] == "failed":
-                return 1
-    return 0
+    failed = False
+    for row in run_local_checks(args.model.strip(), args.context, grade=args.benchmark):
+        print(json.dumps(row), flush=True)
+        if row["status"] == "failed":
+            failed = True
+    return int(failed)
 
 
 if __name__ == "__main__":

@@ -484,6 +484,7 @@ class OllamaAdapter(ModelProvider):
         if diagnostics is not None:
             diagnostics.update(request_report(payload, len(encoded), started, "success", attempt))
             diagnostics.update(budget)
+            diagnostics["proposed_tools"] = len(raw_calls)
         return GenerationResponse(
             content=content,
             tool_calls=tuple(parsed_calls),
@@ -519,14 +520,15 @@ class OllamaAdapter(ModelProvider):
             },),
             context_limit=getattr(self.config, "context_limit", None) or 4096,
         )
-        response = self.generate(request)
+        report = {}
+        response = self.generate(request, diagnostics=report)
         if not response.tool_calls:
             raise RuntimeError(
                 "The selected model answered without requesting computer.list_applications. "
                 "Its tool-calling behavior is not verified."
             )
         call = response.tool_calls[0]
-        if call.name != "computer.list_applications" or call.arguments:
+        if report["proposed_tools"] != 1 or call.name != "computer.list_applications" or call.arguments:
             raise RuntimeError(
                 "The selected model returned an unexpected tool call during protocol verification."
             )
