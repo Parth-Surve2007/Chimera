@@ -17,11 +17,80 @@ _WRITERS = {
 }
 
 
+def _copy_choices(text, messages, functions):
+    """An exact text copy needs a verified source before a write is eligible."""
+    match = re.fullmatch(
+        r"(?:please\s+)?(?:read\s+([\w-]+\.(?:txt|md))\s+and\s+copy\s+(?:its\s+)?"
+        r"(?:exact\s+)?contents|copy\s+([\w-]+\.(?:txt|md)))\s+to\s+"
+        r"(?:(?:a\s+)?new\s+file\s+)?([\w-]+\.(?:txt|md))[.!]?", text, re.I)
+    if not match:
+        return None
+    source, target = match[1] or match[2], match[3]
+    if source.casefold() == target.casefold() or max(len(source), len(target)) > 128:
+        return None
+    reader, writer = "workspace.read_text", "workspace.create_file"
+    for tool, fields in ((reader, {"path"}), (writer, {"path", "content"})):
+        if tool not in functions:
+            return None
+        params = functions[tool]["parameters"]
+        if (set(params["required"]) != fields
+                or params["properties"] != dict.fromkeys(fields, {"type": "string"})):
+            return None
+    actions = [(reader, source), (writer, target)]
+    turn = []
+    for item in reversed(messages):
+        if item["role"] == "user":
+            break
+        if item["role"] == "tool":
+            turn.append(item)
+    if len(turn) > len(actions):
+        raise ProviderCapabilityError("Unexpected actions during the copy.")
+    content = None
+    for item, (tool, path) in zip(reversed(turn), actions):
+        result = _verified_result(item)
+        if item.get("tool_name") != tool or result.get("path") != path:
+            raise ProviderCapabilityError("The expected copy step could not be verified.")
+        if tool == reader:
+            content = result.get("content")
+            if not isinstance(content, str) or len(content.encode("utf-8")) > 1024 or result.get("truncated"):
+                raise ProviderCapabilityError("An exact small-model copy requires up to 1 KiB of verified text.")
+    if len(turn) == 2:
+        return _schema([])
+    tool, path = actions[len(turn)]
+    properties = {"path": {"type": "string", "enum": [path]}}
+    if tool == writer:
+        properties["content"] = {"type": "string", "enum": [content]}
+    return _schema([_option(functions[tool], properties)])
+
+
+def _verified_result(item):
+    try:
+        evidence = json.loads(item["content"])
+        if (evidence["execution_status"] == "completed" and evidence["verification"]["status"] == "verified"
+                and isinstance(evidence["result"], dict)):
+            return evidence["result"]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _option(function, properties):
+    params = dict(function["parameters"], properties=properties)
+    return {
+        "type": "object",
+        "properties": {"tool": {"const": function["name"]}, "arguments": params},
+        "required": ["tool", "arguments"], "additionalProperties": False,
+    }
+
+
 def file_choices(model, messages, tools):
     if not re.fullmatch(r"(?:library/)?qwen2\.5:0\.5b(?:-instruct)?(?:-q[0-9a-z_]+)?", model or "", re.I):
         return None
     user = next((m for m in reversed(messages) if m["role"] == "user"), {})
     text = (user.get("content") or "").strip()
+    functions = {t["function"]["name"]: t["function"] for t in tools}
+    if re.match(r"(?i)^(?:please\s+)?(?:read|copy)\s+", text):
+        return _copy_choices(text, messages, functions)
     # Avoid inferring a basename from a path, URL, quoted title or loose prose.
     if re.search(r"""[/\\:"'\n]|\b(?:from|using|open|read|then|run|inspect|edit|copy|attach|send)\b""", text, re.I):
         return None
@@ -46,7 +115,6 @@ def file_choices(model, messages, tools):
         literal = None
     if len({name.casefold() for name in names}) != len(names):
         return None
-    functions = {t["function"]["name"]: t["function"] for t in tools}
     paths = {}
     for name in names:
         tool = _WRITERS[name.rsplit(".", 1)[1].lower()]
@@ -64,14 +132,8 @@ def file_choices(model, messages, tools):
         allowed = paths.get(item.get("tool_name"))
         if not allowed:
             return None
-        try:
-            evidence = json.loads(item["content"])
-            path = evidence["result"]["path"]
-            if (evidence["execution_status"] != "completed"
-                    or evidence["verification"]["status"] != "verified"
-                    or path not in allowed):
-                return None
-        except (KeyError, TypeError, ValueError, RecursionError):
+        path = _verified_result(item).get("path")
+        if path not in allowed:
             return None
         allowed.remove(path)
 
@@ -87,11 +149,11 @@ def file_choices(model, messages, tools):
         properties = dict(params["properties"], path={"type": "string", "enum": allowed})
         if literal:
             properties["content"] = {"type": "string", "enum": [literal[1]]}
-        choices.append({
-            "type": "object",
-            "properties": {"tool": {"const": tool}, "arguments": dict(params, properties=properties)},
-            "required": ["tool", "arguments"], "additionalProperties": False,
-        })
+        choices.append(_option(functions[tool], properties))
+    return _schema(choices)
+
+
+def _schema(choices):
     reply = "blocked" if choices else "message"
     choices.append({"type": "object", "properties": {reply: {"type": "string"}},
                     "required": [reply], "additionalProperties": False})

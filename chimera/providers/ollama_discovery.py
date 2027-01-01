@@ -43,6 +43,10 @@ def _rank(item, terms, explicit):
         score += 9
     if name in {"workspace.list_files", "workspace.read_text"} and terms & {"summarize", "analyse", "analyze", "review"}:
         score += 8
+    if name in {"workspace.read_text", "workspace.create_file"} and terms & {"copy", "duplicate"}:
+        score += 12
+    if name == "workspace.create_file" and terms & {"txt", "md"}:
+        score += 8
     return (name.casefold() in explicit, score)
 
 

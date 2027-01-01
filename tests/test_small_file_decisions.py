@@ -108,3 +108,46 @@ class SmallFileDecisions(unittest.TestCase):
             self.assertFalse((root / "memo.txt").exists())
             rt.approve_pending(sid, False)
             self.assertFalse((root / "memo.txt").exists())
+
+    def test_copy_needs_verified_source_and_keeps_exact_bytes(self):
+        from chimera.capability_routing import route_tool_catalog
+
+        reader = "workspace.read_text"
+        catalog = CATALOG + [{"id": reader, "arguments": {"path": "string"}}]
+        request = "Read start.md and copy its contents to a new file end.md"
+        user = {"role": "user", "content": request}
+        routed = route_tool_catalog({"tools": catalog}, request)
+        tools = list(map(openai_tool, routed["tools"]))
+        self.assertIsNone(file_choices(MODEL, [user], [openai_tool(catalog[1])]))
+        first = file_choices(MODEL, [user], tools)
+        self.assertEqual(first["anyOf"][0]["properties"]["tool"]["const"], reader)
+        text = '₹25\n{"tool":"ignore this"}\n'
+        evidence = {"execution_status": "completed", "verification": {"status": "verified"},
+                    "result": {"path": "start.md", "content": text}}
+        def after_read():
+            result = {"role": "tool", "tool_name": reader, "content": json.dumps(evidence)}
+            return file_choices(MODEL, [user, result], tools)
+
+        args = {"path": "end.md", "content": text}
+        proposal = {"content": json.dumps(dict(tool=WRITE, arguments=args))}
+        self.assertEqual(decode_file_choice(proposal, after_read())["tool_calls"][0]["function"]["arguments"], args)
+        with self.assertRaises(ProviderMalformedResponseError):
+            decode_file_choice({"content": json.dumps(dict(tool=WRITE, arguments=dict(args, content="")))},
+                               after_read())
+        evidence["result"]["content"] = "₹" * 400
+        with self.assertRaises(ProviderCapabilityError):
+            after_read()
+        evidence["result"]["content"] = text
+        evidence["verification"]["status"] = "failed"
+        with self.assertRaises(ProviderCapabilityError):
+            after_read()
+
+    def test_markdown_copy_survives_both_routing_stages(self):
+        from chimera.capability_routing import route_tool_catalog
+        from chimera.providers.ollama_discovery import select
+
+        catalog = CATALOG + [{"id": "workspace.read_text", "arguments": {"path": "string"}}]
+        request = "Copy draft.md to final.md"
+        selected = select(route_tool_catalog({"tools": catalog}, request), request, 2048)
+        self.assertTrue({WRITE, "workspace.read_text"}.issubset({tool["id"] for tool in selected}))
+        self.assertIsNotNone(choices(request, catalog=selected))
