@@ -143,11 +143,11 @@ def test_ui_removes_verify_controls_and_optional_langflow_setup():
     assert 'tooltip="Return to the Chimera chat"' in ui
     assert "await self._approve_agent_tool(True, card)" in ui
     assert "await self._approve_agent_tool(False, card)" in ui
-    assert 'self._button("APPROVE THIS ACTION", approve_card)' in ui
+    assert 'self._button("Approve action", approve_card)' in ui
     assert "self.page.run_task(self._watch_agent)" not in ui
     assert "auto_scroll=True" in ui
     assert "self._context_rail()," not in ui
-    assert "list_sessions(limit=6)" in ui
+    assert "self.agent_store.recent_conversations()" in ui
     assert "APPLY LOW-MEMORY PRESET" in ui
     assert "def _apply_low_memory_preset" in ui
 
