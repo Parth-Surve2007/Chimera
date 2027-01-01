@@ -3937,55 +3937,60 @@ class AgentRuntime:
             self._tasks.pop(session_id, None)
             return {"status": "completed", "message": assistant, "tools": [pending["tool"]]}
 
+        creation_tools = {
+            "workspace.create_file", "workspace.create_document", "workspace.create_pdf",
+            "workspace.create_workbook", "workspace.create_presentation",
+        }
+
+        def fail_write(error):
+            with transaction(self.store.db_path) as db:
+                db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                           (_now(), session_id))
+            self._record(session_id, "turn.failed", {
+                "turn_id": pending["turn_id"], "tool": pending["tool"], "error": error,
+            })
+            if task:
+                self.task_store.transition(task.task_id, "failed")
+            self._finish_skill_usage(session_id, "failed")
+            self._tasks.pop(session_id, None)
+            return {"status": "failed", "error": error, "tool": pending["tool"]}
+
+        # A write may have changed the filesystem even when independent
+        # inspection fails. Preserve that evidence and consume the approval
+        # once. Never feed an unconfirmed artifact into the next action.
+        if (result.status == "completed"
+                and (pending["tool"] in creation_tools or pending["tool"] == "workspace.edit_file")
+                and (verification is None or verification.status != "verified")):
+            return fail_write(
+                "The write operation returned success, but the resulting file could not be "
+                "independently verified. Inspect the file before retrying. No further actions ran."
+            )
+
         if (
-            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook", "workspace.create_presentation"}
+            pending["tool"] in creation_tools
             and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_file_creation_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
             )
         ):
             if result.status != "completed":
-                error = result.error or "file operation failed"
-                with transaction(self.store.db_path) as db:
-                    db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
-                self._record(session_id, "turn.failed", {
-                    "turn_id": pending["turn_id"], "reason": error, "tool": pending["tool"],
-                })
-                if task:
-                    self.task_store.transition(task.task_id, "failed")
-                self._finish_skill_usage(session_id, "failed")
-                self._tasks.pop(session_id, None)
-                return {"status": "failed", "error": error, "tool": pending["tool"]}
+                return fail_write(result.error or "file operation failed")
 
             relative = result.data.get("path")
-            verified = bool(verification is not None and verification.status == "verified")
+            verified = False
             if workspace is not None and isinstance(relative, str) and relative.strip():
                 try:
                     target = (workspace / relative).resolve()
                     if target != workspace and workspace in target.parents and target.is_file():
                         data = target.read_bytes()
-                        verified = verified and (
+                        verified = (
                             len(data) == result.data.get("bytes")
                             and hashlib.sha256(data).hexdigest() == result.data.get("sha256")
                         )
-                    else:
-                        verified = False
-                except OSError:
+                except (OSError, RuntimeError):
                     verified = False
-            else:
-                verified = False
             if not verified:
-                error = "the write operation returned success, but the resulting file could not be independently verified"
-                with transaction(self.store.db_path) as db:
-                    db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
-                self._record(session_id, "turn.failed", {
-                    "turn_id": pending["turn_id"], "tool": pending["tool"], "error": error,
-                })
-                if task:
-                    self.task_store.transition(task.task_id, "failed")
-                self._finish_skill_usage(session_id, "failed")
-                self._tasks.pop(session_id, None)
-                return {"status": "failed", "error": error, "tool": pending["tool"]}
+                return fail_write("The write operation returned success, but the resulting file could not be independently verified.")
 
             file_kind = {
                 "workspace.create_workbook": "Excel workbook",
