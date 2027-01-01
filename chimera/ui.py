@@ -21,7 +21,7 @@ except ImportError: ft = None
 
 # Strict monochrome palette: black surfaces, graphite borders, and neutral-grey
 # accents. The background gradient uses only near-black values.
-HIGHLIGHT = "#B9C8FF"
+HIGHLIGHT = "#E8E8E8"
 BG, SURFACE, ELEVATED, BORDER = "#000000", "#0A0A0A", "#151515", "#303030"
 TEXT, SECONDARY, MUTED, DISABLED, FOCUS = "#F2F2F2", "#B8B8B8", "#858585", "#555555", "#E0E0E0"
 ACCENT = "#C5C5C5"
@@ -1963,7 +1963,7 @@ class MainWindow:
                 ft.Icon(icon, color=HIGHLIGHT if active else SECONDARY, size=18),
                 ft.Text(label, color=TEXT if active else SECONDARY, size=13),
             ], spacing=12),
-            bgcolor="#202432" if active else None, border_radius=8, ink=True,
+            bgcolor="#252525" if active else None, border_radius=8, ink=True,
             padding=ft.Padding.symmetric(horizontal=12, vertical=10),
             on_click=lambda e: self._navigate(handler),
         )
@@ -2029,7 +2029,7 @@ class MainWindow:
                 recent.append(ft.Container(
                     ft.Text(title, color=TEXT if sid == self.agent_session_id else SECONDARY,
                             size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                    bgcolor="#202432" if sid == self.agent_session_id and self.active_page == "chat" else None,
+                    bgcolor="#252525" if sid == self.agent_session_id and self.active_page == "chat" else None,
                     border_radius=8, padding=ft.Padding.symmetric(horizontal=12, vertical=9), ink=True,
                     on_click=lambda e, session_id=sid: self._resume_agent_session(session_id),
                 ))
@@ -2382,7 +2382,7 @@ class MainWindow:
                     ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN, color=SECONDARY, size=16),
                 ], spacing=8, tight=True),
                     on_click=self._show_model_hub, tooltip="Open Model Hub",
-                    bgcolor="#191A20",
+                    bgcolor="#191919",
                     padding=ft.Padding.symmetric(vertical=9, horizontal=12), border_radius=18, ink=True),
                     expand=True, alignment=ft.Alignment(1, 0)),
             ], spacing=9),
@@ -2412,7 +2412,7 @@ class MainWindow:
                     ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN, color=SECONDARY, size=16)], spacing=6),
             tooltip="Switch to read-only Plan mode" if build else "Switch to Build mode. Writes require approval.",
             on_click=self._toggle_agent_mode, disabled=self.task_busy, ink=True,
-            bgcolor="#292F41" if build else "#262626",
+            bgcolor="#383838" if build else "#262626",
             padding=ft.Padding.symmetric(horizontal=9, vertical=9), border_radius=8,
         )
         self.workflow_button = ft.IconButton(icon=ft.Icons.ACCOUNT_TREE_OUTLINED, icon_color=SECONDARY, icon_size=19,
@@ -2464,7 +2464,7 @@ class MainWindow:
 
     def _composer_focus(self, e):
         if self.current_view == "chat" and e.control is self.task_field:
-            self.composer.border = ft.Border.all(1, "#7584B1" if e.name == "focus" else "#373737")
+            self.composer.border = ft.Border.all(1, "#888888" if e.name == "focus" else "#373737")
             self.page.update()
 
     def _toggle_agent_mode(self, e=None):
