@@ -65,3 +65,39 @@ def test_first_message_and_return_from_busy_state(window):
     assert "Open my project" in visible_labels(window.recent_chats)
     assert not window._tool_card('{"status":"completed"}').expanded
     assert window._tool_card('{"status":"blocked"}').expanded
+
+
+def test_installed_model_selection_keeps_draft_and_default(window):
+    from chimera.ollama_hardware import Snapshot
+
+    window.task_field.value = "Make a parts inventory"
+    machine = Snapshot(None, None, {
+        "small:latest": {}, "hosted:cloud": {}, "remote": {"remote_host": "example"},
+        "large:70b-cloud": {},
+    }, {})
+    rows = window._installed_model_rows(machine, [])
+    assert len(rows) == 2
+    assert window.profile_store.list() == []
+    rows[1].content.controls[-1].on_click(None)
+    profile, = window.profile_store.list()
+    assert profile.model_id == "small:latest" and profile.context_limit == 4096
+    assert profile.agent_capable and not profile.hosted
+    assert window.profile_store.default() is None
+    assert window._installed_model_rows(machine, [profile]) == []
+    assert window.current_view == "chat" and window.task_field.value == "Make a parts inventory"
+    assert window.chat_model_state_text.value == "Local · small:latest"
+
+
+def test_installed_model_does_not_replace_profiles_or_interrupt_work(window):
+    from chimera.model_hub import ModelProfile
+
+    window.task_busy = True
+    window._use_installed_model("small", 4096)
+    assert not window.profile_store.list()
+    window.task_busy = False
+    old = ModelProfile("ollama:small", "other", "existing", True)
+    window.profile_store.save(old)
+    saved = window.profile_store.path.read_bytes()
+    window._use_installed_model("small", 4096)
+    assert window.profile_store.path.read_bytes() == saved
+    assert window._selected_agent_profile() is None
