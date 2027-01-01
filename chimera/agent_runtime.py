@@ -406,6 +406,7 @@ class AgentRuntime:
         self.computer = ComputerSessionManager()
         self.command_sessions = CommandSessionManager()
         self._computer_sessions = {}
+        self._ollama_options = set()
 
     def _artifact_output_dir(self, workspace: Path, session_id: str) -> Path:
         """Place Chimera's private support artifacts under app data when in scope.
@@ -611,11 +612,18 @@ class AgentRuntime:
         credentials = getattr(self.provider, "credentials", None)
         accountant = getattr(self.provider, "accountant", None)
 
-        return get_provider_registry().resolve_from_profile(
+        provider = get_provider_registry().resolve_from_profile(
             profile,
             credentials=credentials,
             accountant=accountant,
         )
+
+        # Approvals reconstruct the provider. Retain successful local inference
+        # adjustments for the runtime lifetime across those boundaries.
+        from .providers.adapters.ollama_adapter import OllamaAdapter
+        if isinstance(provider, OllamaAdapter):
+            provider.share_working_options(self._ollama_options)
+        return provider
 
     def _authorized_application_for_launch(self, owner_session_id: str, requested_application: str):
         """Find an already-authorized live process matching one requested app target.

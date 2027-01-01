@@ -66,6 +66,9 @@ def classify_reason(raw):
         return "context"
     if any(key in reason for key in ("invalid tool schema", "invalid json schema", "invalid tool format")):
         return "schema"
+    if ("does not support thinking" in reason or "thinking is not supported" in reason
+            or "does not support think mode" in reason):
+        return "thinking"
     if "does not support" in reason or "not support tools" in reason:
         return "capability"
     if any(key in reason for key in ("runner process", "runner has terminated", "runner crashed",
@@ -82,6 +85,7 @@ def diagnostic(code, report):
         "capacity": "Ollama reports insufficient system memory for the model. Free RAM or select a smaller installed model.",
         "allocation": "Ollama reported a memory allocation failure. Close other GPU or memory-heavy apps and check ollama ps.",
         "context": "The input exceeds the available context. Split the task or start a fresh conversation.",
+        "thinking": "The selected model rejected optional thinking mode.",
         "capability": "Ollama reports an unsupported feature. Check model support for tools, thinking and image input.",
         "runner": "The Ollama runner stopped unexpectedly. Check the server log before restarting Ollama.",
         "unknown": "Ollama did not supply a recognized cause. Check the server log for the failure time.",
@@ -89,7 +93,10 @@ def diagnostic(code, report):
     prefix = f"Local Ollama request failed with HTTP {code}. " if code else ""
     if code == 200:
         prefix = "Ollama returned an error in an HTTP 200 response. "
-    retry = " Retried inference once with batch size 64 after allocation failure." if report["attempts"] == 2 else ""
+    retry = {
+        "allocation": " Retried inference once with batch size 64 after allocation failure.",
+        "thinking": " Retried inference once without optional thinking mode.",
+    }.get(report.get("retry_reason"), "")
     stats = ", ".join(f"{key}={value}" for key, value in report.items())
     return (f"{prefix}{hints[report['kind']]}{retry} ({stats}) "
             r"Windows log: %LOCALAPPDATA%\Ollama\server.log")
