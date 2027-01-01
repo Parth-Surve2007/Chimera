@@ -69,11 +69,12 @@ def benchmark(adapter):
     # The adapter may start the installed runtime on the first inference.
     first = (NormalizedMessage(role="user", content="Reply with exactly OK and nothing else."),)
     result, row = attempt_inference(adapter, "short", first)
-    if result is None:
-        yield row
-        return
-    yield _grade(row, not result.tool_calls and result.content.strip() == "OK", "wrong_answer")
+    yield row if result is None else _grade(
+        row, not result.tool_calls and result.content.strip() == "OK", "wrong_answer")
+    # A runner failure does not imply the server cannot report model features.
     yield declarations(adapter.model_id)
+    if result is None:
+        return
 
     rows = "\n".join(f"Row {i}: inventory count {i % 7}." for i in range(160))
     long = (NormalizedMessage(role="user", content=rows + "\nReply only with the count for row 135."),)

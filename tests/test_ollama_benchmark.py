@@ -98,8 +98,10 @@ class BenchmarkTests(unittest.TestCase):
     def test_transport_failure_stops_benchmark(self):
         self.http.side_effect = TimeoutError()
         rows = list(run_local_checks("fixture", 4096, grade=True))
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["kind"], "timeout")
+        self.assertEqual(rows[1]["status"], "reported")
+        self.http.assert_called_once()
 
 
 class HubTests(unittest.IsolatedAsyncioTestCase):
