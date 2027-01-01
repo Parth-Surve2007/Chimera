@@ -406,6 +406,7 @@ class AgentRuntime:
         self.computer = ComputerSessionManager()
         self.command_sessions = CommandSessionManager()
         self._computer_sessions = {}
+        self._ollama_options = set()
 
     def _artifact_output_dir(self, workspace: Path, session_id: str) -> Path:
         """Place Chimera's private support artifacts under app data when in scope.
@@ -611,11 +612,18 @@ class AgentRuntime:
         credentials = getattr(self.provider, "credentials", None)
         accountant = getattr(self.provider, "accountant", None)
 
-        return get_provider_registry().resolve_from_profile(
+        provider = get_provider_registry().resolve_from_profile(
             profile,
             credentials=credentials,
             accountant=accountant,
         )
+
+        # Approvals reconstruct the provider. Retain successful local inference
+        # adjustments for the runtime lifetime across those boundaries.
+        from .providers.adapters.ollama_adapter import OllamaAdapter
+        if isinstance(provider, OllamaAdapter):
+            provider.share_working_options(self._ollama_options)
+        return provider
 
     def _authorized_application_for_launch(self, owner_session_id: str, requested_application: str):
         """Find an already-authorized live process matching one requested app target.
@@ -3381,27 +3389,35 @@ class AgentRuntime:
         raise RuntimeError("maximum agent-turn limit reached")
 
     @staticmethod
-    def _is_terminal_launch_request(request: str) -> bool:
-        """Recognize a standalone app-launch request without consuming follow-up work."""
+    def _is_terminal_launch_request(request: str, *, targets=None) -> bool:
+        """Only finish a launch when the request names a single application."""
         import re
 
-        text = str(request or "").strip().casefold()
-        if not re.match(r"^(?:please\s+)?(?:open|launch|start|run)\b", text):
+        text = str(request or "").strip().casefold().rstrip(".!? ")
+        match = re.fullmatch(r"(?:please\s+)?(?:open|launch|start|run)\s+(.+)", text, re.S)
+        if not match:
             return False
-        clauses = re.split(r"[.!?;,]|\b(?:and then|and|then|after that)\b", text)
-        follow_up_actions = re.compile(
-            r"\b(?:create|write|edit|save|type|enter|fill|draft|make|generate|insert|"
-            r"draw|paint|sketch|illustrate|annotate|mark|circle|highlight|crop|rotate|"
-            r"format|export|print|upload|download|read|inspect|search|find|look|view|"
-            r"check|analyze|analyse|summarize|summarise|copy|paste|calculate|compute|"
-            r"convert|measure|compare|select|open|navigate|click|press|scroll)\b"
-        )
-        for clause in clauses[1:]:
-            if re.search(r"\b(?:do not|don't|never|not|without)\b", clause):
-                continue
-            if follow_up_actions.search(clause):
-                return False
-        return True
+        # Treat an explicit trailing restriction as a constraint. Additional
+        # positive clauses, including unfamiliar verbs, need another decision.
+        remainder = match.group(1)
+        if re.search(r"\b(?:and|then|also|after|before|next|but|instead)\b|[&\n]", remainder):
+            return False
+        name = re.sub(
+            r"[.,;]\s*(?:do not|don't|never)\s+[^.,;!?\n]+$", "", remainder
+        ).strip()
+        if not name or re.search(r"[,;!?]|\.\s|\b(?:to|with|for)\b", name):
+            return False
+        if targets is None:
+            return True
+
+        def normalized(value):
+            return str(value or "").strip().strip("\"'").casefold().replace("\\", "/").removesuffix(".exe")
+
+        # The model may have launched a helper app first. Do not turn that
+        # into a completion for a different application or a longer objective.
+        requested = normalized(name)
+        return any(requested and requested in (value, value.rsplit("/", 1)[-1])
+                   for value in map(normalized, targets))
 
     @staticmethod
     def _is_terminal_file_creation_request(request: str) -> bool:
@@ -3905,8 +3921,11 @@ class AgentRuntime:
             pending["tool"] == "computer.launch"
             and result.status == "completed"
             and (task is None or self.task_store.can_complete(task.task_id))
+            and result.data.get("windows")
             and self._is_terminal_launch_request(
-                next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
+                next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), ""),
+                targets=(result.data.get("display_name"), result.data.get("executable"),
+                         pending["arguments"].get("executable")),
             )
         ):
             executable_text = str(result.data.get("executable") or pending["arguments"].get("executable") or "Application")
@@ -3937,55 +3956,60 @@ class AgentRuntime:
             self._tasks.pop(session_id, None)
             return {"status": "completed", "message": assistant, "tools": [pending["tool"]]}
 
+        creation_tools = {
+            "workspace.create_file", "workspace.create_document", "workspace.create_pdf",
+            "workspace.create_workbook", "workspace.create_presentation",
+        }
+
+        def fail_write(error):
+            with transaction(self.store.db_path) as db:
+                db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?",
+                           (_now(), session_id))
+            self._record(session_id, "turn.failed", {
+                "turn_id": pending["turn_id"], "tool": pending["tool"], "error": error,
+            })
+            if task:
+                self.task_store.transition(task.task_id, "failed")
+            self._finish_skill_usage(session_id, "failed")
+            self._tasks.pop(session_id, None)
+            return {"status": "failed", "error": error, "tool": pending["tool"]}
+
+        # A write may have changed the filesystem even when independent
+        # inspection fails. Preserve that evidence and consume the approval
+        # once. Never feed an unconfirmed artifact into the next action.
+        if (result.status == "completed"
+                and (pending["tool"] in creation_tools or pending["tool"] == "workspace.edit_file")
+                and (verification is None or verification.status != "verified")):
+            return fail_write(
+                "The write operation returned success, but the resulting file could not be "
+                "independently verified. Inspect the file before retrying. No further actions ran."
+            )
+
         if (
-            pending["tool"] in {"workspace.create_file", "workspace.create_document", "workspace.create_pdf", "workspace.create_workbook", "workspace.create_presentation"}
+            pending["tool"] in creation_tools
             and (task is None or self.task_store.can_complete(task.task_id))
             and self._is_terminal_file_creation_request(
                 next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
             )
         ):
             if result.status != "completed":
-                error = result.error or "file operation failed"
-                with transaction(self.store.db_path) as db:
-                    db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
-                self._record(session_id, "turn.failed", {
-                    "turn_id": pending["turn_id"], "reason": error, "tool": pending["tool"],
-                })
-                if task:
-                    self.task_store.transition(task.task_id, "failed")
-                self._finish_skill_usage(session_id, "failed")
-                self._tasks.pop(session_id, None)
-                return {"status": "failed", "error": error, "tool": pending["tool"]}
+                return fail_write(result.error or "file operation failed")
 
             relative = result.data.get("path")
-            verified = bool(verification is not None and verification.status == "verified")
+            verified = False
             if workspace is not None and isinstance(relative, str) and relative.strip():
                 try:
                     target = (workspace / relative).resolve()
                     if target != workspace and workspace in target.parents and target.is_file():
                         data = target.read_bytes()
-                        verified = verified and (
+                        verified = (
                             len(data) == result.data.get("bytes")
                             and hashlib.sha256(data).hexdigest() == result.data.get("sha256")
                         )
-                    else:
-                        verified = False
-                except OSError:
+                except (OSError, RuntimeError):
                     verified = False
-            else:
-                verified = False
             if not verified:
-                error = "the write operation returned success, but the resulting file could not be independently verified"
-                with transaction(self.store.db_path) as db:
-                    db.execute("UPDATE agent_sessions SET state='idle',updated_at=? WHERE session_id=?", (_now(), session_id))
-                self._record(session_id, "turn.failed", {
-                    "turn_id": pending["turn_id"], "tool": pending["tool"], "error": error,
-                })
-                if task:
-                    self.task_store.transition(task.task_id, "failed")
-                self._finish_skill_usage(session_id, "failed")
-                self._tasks.pop(session_id, None)
-                return {"status": "failed", "error": error, "tool": pending["tool"]}
+                return fail_write("The write operation returned success, but the resulting file could not be independently verified.")
 
             file_kind = {
                 "workspace.create_workbook": "Excel workbook",

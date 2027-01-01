@@ -92,6 +92,12 @@ class OllamaAdapter(ModelProvider):
         self.provenance = provenance
         self.base_url = (config.base_url or DEFAULT_OLLAMA_URL).rstrip("/")
         self._validate_local_url(self.base_url)
+        # Only successful settings are shared across decisions. No prompts,
+        # generated text or tool arguments enter this cache.
+        self._working_options = set()
+
+    def share_working_options(self, options):
+        self._working_options = options
 
     @staticmethod
     def _validate_local_url(value: str) -> None:
@@ -343,6 +349,30 @@ class OllamaAdapter(ModelProvider):
         if tools:
             payload["tools"] = tools
 
+        key = (self.base_url, payload["model"], context_limit)
+
+        def adjust(reason):
+            if reason == "allocation":
+                payload["options"]["num_batch"] = 64
+            elif reason == "thinking":
+                payload.pop("think", None)
+                system = formatted_messages[system_index if system_index is not None else 0]
+                system["content"] = system["content"].removeprefix("<|think|>\n")
+
+        for reason in ("allocation", "thinking"):
+            if (key, reason) in self._working_options:
+                adjust(reason)
+
+        retry_reason = None
+
+        def can_retry(kind, code):
+            if attempt:
+                return False
+            if kind == "allocation":
+                return code in (500, 200) and "num_batch" not in payload["options"]
+            return (kind == "thinking" and code in (400, 500, 200)
+                    and "think" in payload)
+
         # Start only the already-installed local runtime. This never pulls or
         # updates model weights; downloading remains an explicit Model Hub action.
         try:
@@ -356,6 +386,8 @@ class OllamaAdapter(ModelProvider):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("inference cancelled") from None
             report = request_report(payload, len(encoded), started, kind, attempt)
+            if retry_reason:
+                report["retry_reason"] = retry_reason
             report.update(budget)
             return OllamaRequestError(diagnostic(code, report), self.config.provider_id,
                                       request.model, code, report=report)
@@ -372,7 +404,12 @@ class OllamaAdapter(ModelProvider):
                 with urllib.request.urlopen(http_request, timeout=self.config.timeout_seconds) as response:
                     data = json.loads(response.read().decode("utf-8"))
                 if isinstance(data, dict) and data.get("error"):
-                    raise failure(classify_reason(data["error"]), 200)
+                    kind = classify_reason(data["error"])
+                    if "message" not in data and can_retry(kind, 200):
+                        retry_reason = kind
+                        adjust(kind)
+                        continue
+                    raise failure(kind, 200)
                 break
             except urllib.error.HTTPError as exc:
                 try:
@@ -387,8 +424,9 @@ class OllamaAdapter(ModelProvider):
                         self.config.provider_id, request.model, exc.code,
                     ) from None
                 # Retry only inference, before any tool can be dispatched.
-                if attempt == 0 and exc.code == 500 and kind == "allocation":
-                    payload["options"]["num_batch"] = 64
+                if can_retry(kind, exc.code):
+                    retry_reason = kind
+                    adjust(kind)
                     continue
                 raise failure(kind, exc.code) from None
             except InterruptedError:
@@ -465,6 +503,8 @@ class OllamaAdapter(ModelProvider):
                 self.config.provider_id,
                 request.model,
             )
+        if retry_reason:
+            self._working_options.add((key, retry_reason))
         if on_delta and content:
             on_delta(content)
 
@@ -483,6 +523,8 @@ class OllamaAdapter(ModelProvider):
         )
         if diagnostics is not None:
             diagnostics.update(request_report(payload, len(encoded), started, "success", attempt))
+            if retry_reason:
+                diagnostics["retry_reason"] = retry_reason
             diagnostics.update(budget)
         return GenerationResponse(
             content=content,
