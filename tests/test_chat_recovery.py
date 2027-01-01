@@ -69,3 +69,29 @@ def test_resume_checks_pending_approval_mode_and_session(window):
         window._new_agent_session()
         asyncio.run(button.on_click(None))
         send.assert_not_called()
+
+
+def test_pause_details_are_available_without_filling_the_chat(window):
+    command = "resume task " + "a" * 32
+    notice = f"Continuation paused. Runner stopped. (time_utc=now) Check the result, then use '{command}'."
+    card = window._chat_bubble("assistant", notice)
+    assert not card.expanded and "Runner stopped" in card.title.value
+    assert "time_utc" not in card.title.value
+    assert card.controls[0].content.value == notice
+    assert window._chat_bubble("assistant", "Ordinary reply").content.value == "Ordinary reply"
+    bubble = window._chat_bubble("user", command).controls[-1].controls[0].content
+    assert bubble.value == "Resume task" and bubble.tooltip == command
+
+
+def test_pending_approval_preserves_draft_and_blocks_new_work(window):
+    window.pending_agent_approval = {"invocation_id": "pending", "tool": "workspace.create_file"}
+    window.task_field.value = "My next task"
+    window._show_overview()
+    assert not window.send_button.visible and window.stop_button.visible
+    assert window.workflow_button.disabled and window.mode_button.disabled
+    asyncio.run(window._run_multi_capability_workflow())
+    asyncio.run(window._send_conversation())
+    assert window.task_field.value == "My next task"
+    window.pending_agent_approval = None
+    window._sync_chat_controls()
+    assert window.send_button.visible and not window.workflow_button.disabled
