@@ -118,6 +118,12 @@ Chimera already has a growing set of working foundations and specialist integrat
 
 Chimera's default agent path is **open-weight and local**. Hosted API profiles remain optional and must be explicitly configured and selected.
 
+#### Local tool discovery
+
+For agent decisions, Ollama receives a shortlist based on the latest objective and the active plan. Chimera measures serialized tool definitions against a soft target of one third of the configured context. Named tools and eligible tools required by an active plan step can exceed that target. Explicit requests to list every capability retain the full eligible catalog.
+
+When a tool is missing, the model can call `agent.find_tools` once per decision with an action, application or exact identifier. Chimera refreshes session eligibility and sends matching schemas for one more inference. Lookup performs no application action and creates no execution step. The `capability.lookup` event lists matching IDs without storing search text. Actions still pass through normal plan, permission and approval checks. Search ranking is lexical, so unusual wording can miss a tool. An exact identifier gives the most precise match.
+
 #### Diagnose a local Ollama failure
 
 From the repository root with the Python environment active, substitute your installed model tag and the context setting used by the failing session.
