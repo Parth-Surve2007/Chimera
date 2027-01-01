@@ -135,7 +135,7 @@ def launch(registry):
 
 class MainWindow:
     def __init__(self, page, registry):
-        self.page, self.registry, self.review = page, registry, ReviewService(registry.data_dir); self.drawer_open = False; self.selected = None
+        self.page, self.registry, self.review = page, registry, ReviewService(registry.data_dir); self.selected = None
         initial_config = config_from_env()
         self.model_picker = ft.FilePicker(on_result=self._model_picked)
         self.runtime_picker = ft.FilePicker(on_result=self._runtime_picked)
@@ -154,7 +154,7 @@ class MainWindow:
         page.fonts = {"ChimeraDots": str(font)} if font.exists() else {}
         self.logo_font_family = "ChimeraDots" if font.exists() else "Segoe UI"
         self.task_busy = False; self.model_verifying = False; self.local_verification = None; self.model_boot_status = "checking"; self.last_turn_notice = None; self.pending_request = None; self.pending_session_id = None; self.pending_questions = (); self.pending_state = None; self.pending_reason = ""
-        self.task_field = ft.TextField(multiline=True, min_lines=3, max_lines=8, hint_text="Give Chimera the outcome. Keep talking as it works...", hint_style=ft.TextStyle(color=MUTED), bgcolor="#0A0A0A", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, border_radius=11, expand=True, text_size=14)
+        self.task_field = None
         self.agent_store = AgentSessionStore(registry.data_dir / "chimera.db")
         self.goal_store = GoalStore(registry.data_dir / "chimera.db")
         self.profile_store = ModelProfileStore(registry.data_dir / "model_profiles.json")
@@ -196,7 +196,7 @@ class MainWindow:
         self.live_event_count = 0
         self.live_status_text = None; self.chat_feed = None; self.current_view = "chat"
         self.send_button = None; self.stop_button = None
-        self.runtime_status_text = None; self.chat_model_state_text = None
+        self.chat_model_state_text = None
         self.agent_unsubscribe = self.agent_runtime.subscribe(self.agent_session_id, self._on_agent_event)
         try:
             pending = AuditStore(registry.data_dir / "chimera.db").clarification_pending()
@@ -206,8 +206,9 @@ class MainWindow:
                 reason_text = current_reason if current_reason else "No current recovery reason is persisted (legacy or unavailable)."
                 self.pending_reason = f"State: {self.pending_state}. Continuation: {pending[0]['current_run_id']}. Recovery reason: {reason_text}. Reconciliation is read-only; no retry is performed automatically." if self.pending_state != "pending" else ""
         except Exception: pass
-        self.body = ft.Container(expand=True, padding=ft.Padding.all(0)); self.drawer = self._drawer(); self._show_overview()
-        self.shell = ft.Column([self._topbar(), ft.Stack([self.body, self.drawer], expand=True), self._statusbar()], expand=True, spacing=0)
+        self.body = ft.Container(expand=True, padding=ft.Padding.all(0))
+        self.shell = self.body
+        self._show_overview()
         if not self._show_intro(): page.add(self.shell)
         # No model is loaded or downloaded on startup. Model Hub performs
         # the explicit local model download and selection flow.
@@ -222,53 +223,9 @@ class MainWindow:
         if self._intro in self.page.controls:
             self.page.controls.clear(); self.page.add(self.shell); self.page.update()
 
-    def _topbar(self):
-        local_state = self._runtime_state().replace("RUNTIME: ", "")
-        state_color = FOCUS if local_state in {"READY", "CONFIGURED"} else "#909090"
-        logo = ft.Container(
-            ft.Row([
-                ft.Text("◈", color=ACCENT, size=20),
-                ft.Text("CHIMERA", color=TEXT, size=18, weight=ft.FontWeight.BOLD, font_family=getattr(self, "logo_font_family", "Segoe UI")),
-                ft.Text("LOCAL AGENT WORKSPACE", color=MUTED, size=9),
-            ], spacing=10),
-            tooltip="Return to the Chimera chat",
-            padding=ft.Padding.symmetric(vertical=8, horizontal=4),
-            on_click=lambda e: self._navigate(self._show_overview),
-        )
-        self.runtime_status_text = ft.Text(f"LOCAL RUNTIME  /  {local_state}", color=SECONDARY, size=10)
-        status = ft.Container(
-            ft.Row([
-                ft.Container(width=6, height=6, bgcolor=state_color, border_radius=6),
-                self.runtime_status_text,
-            ], spacing=8),
-            bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=20,
-            padding=ft.Padding.symmetric(horizontal=13, vertical=8),
-        )
-        return ft.Container(
-            ft.Row([
-                logo,
-                ft.Row([
-                    status,
-                    ft.IconButton(
-                        icon=ft.Icons.SETTINGS_OUTLINED, icon_color=SECONDARY,
-                        tooltip="Model and application settings", on_click=self._show_settings,
-                    ),
-                ], spacing=10),
-            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-            height=62, padding=ft.Padding.symmetric(horizontal=24),
-            gradient=_background_gradient(), border=ft.Border.only(bottom=ft.BorderSide(1, BORDER)),
-        )
+    def _navigate(self, handler):
+        handler()
 
-    def _drawer(self):
-        buttons = []
-        buttons.append(ft.TextButton("NEW CONVERSATION", on_click=lambda e: self._new_agent_session(), style=ft.ButtonStyle(color=FOCUS, padding=ft.Padding.symmetric(horizontal=18, vertical=14))))
-        for item in self.agent_store.list_sessions()[:8]:
-            buttons.append(ft.TextButton(f"↳ {item['title'][:24]}", on_click=lambda e, sid=item["session_id"]: self._resume_agent_session(sid), style=ft.ButtonStyle(color=SECONDARY, padding=ft.Padding.symmetric(horizontal=18, vertical=8))))
-        for label, handler in [("OVERVIEW", self._show_overview), ("MODEL HUB", self._show_model_hub), ("APPLICATIONS", self._show_computer_apps), ("WORKFLOW STUDIO", self._show_workflow_studio), ("CAPABILITIES", self._show_capabilities), ("GOALS", self._show_goals), ("RUNS", self._show_runs), ("SETTINGS", self._show_settings)]:
-            buttons.append(ft.TextButton(label, on_click=lambda e, h=handler: self._navigate(h), style=ft.ButtonStyle(color=TEXT, padding=ft.Padding.symmetric(horizontal=18, vertical=14))))
-        return ft.Container(ft.Column([ft.Text("NAVIGATION", color=MUTED, size=10), *buttons], spacing=3), width=210, right=18, top=10, bgcolor=SURFACE, border=ft.Border.all(1, BORDER), padding=ft.Padding.all(14), visible=False, shadow=ft.BoxShadow(blur_radius=18, color="#000000"))
-    def _toggle_drawer(self, e=None): self.drawer.visible = not self.drawer.visible; self.page.update()
-    def _navigate(self, handler): self.drawer.visible = False; handler(); self.page.update()
     def _selected_agent_profile(self):
         try:
             selection = self.agent_store.session_model(self.agent_session_id)
@@ -288,40 +245,6 @@ class MainWindow:
         except Exception:
             return None
 
-    def _runtime_state(self):
-        profile = self._selected_agent_profile()
-        if profile is None:
-            return "RUNTIME: NO AGENT MODEL"
-        if profile.hosted:
-            return "RUNTIME: HOSTED PROFILE SELECTED"
-        if getattr(profile, "dialect", None) == "ollama":
-            manager = OllamaModelManager()
-            if not manager.server_ready():
-                return "RUNTIME: OLLAMA OFFLINE"
-            try:
-                installed = manager.installed_models()
-            except Exception:
-                return "RUNTIME: OLLAMA UNAVAILABLE"
-            ready = any(
-                name == profile.model_id or name.startswith(profile.model_id + ":")
-                for name in installed
-            )
-            return "RUNTIME: GEMMA 4 31B READY" if ready else "RUNTIME: MODEL DOWNLOAD REQUIRED"
-        if getattr(profile, "dialect", None) == "llama_cpp":
-            status = check_status(self.local_provider.config)
-            return "RUNTIME: LEGACY LOCAL READY" if status.state == "ready" else "RUNTIME: LEGACY LOCAL OFFLINE"
-        return "RUNTIME: LOCAL PROFILE SELECTED"
-    def _statusbar(self):
-        try:
-            custom_caps = len(self.registry.list())
-            review = len(self.review.list())
-        except Exception:
-            custom_caps, review = "?", "?"
-        return ft.Container(ft.Text(
-            f"MODEL: {self._runtime_state().split(': ')[-1]}   ·   BUILT-INS: {len(BUILTIN_CAPABILITIES)}   ·   CUSTOM: {custom_caps}   ·   REVIEW: {review}",
-            color=MUTED, size=10,
-        ), height=34, padding=ft.Padding.symmetric(horizontal=24, vertical=8), border=ft.Border.only(top=ft.BorderSide(1, BORDER)))
-
     def _set(self, controls):
         self.current_view = "other"
         content = ft.Column(
@@ -330,7 +253,7 @@ class MainWindow:
         )
         centered = ft.Row(
             [ft.Container(
-                content=content, width=1000,
+                content=content, width=1000, expand=True, expand_loose=True,
                 padding=ft.Padding.symmetric(horizontal=24, vertical=22),
             )],
             alignment=ft.MainAxisAlignment.CENTER,
@@ -344,10 +267,9 @@ class MainWindow:
         ], expand=True, spacing=0)
         self.page.update()
 
-    def _page_heading(self, title, subtitle, eyebrow="CHIMERA  /  WORKSPACE"):
+    def _page_heading(self, title, subtitle):
         return ft.Container(
             ft.Column([
-                ft.Text(eyebrow, color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
                 ft.Text(title, color=TEXT, size=27, weight=ft.FontWeight.BOLD),
                 ft.Text(subtitle, color=SECONDARY, size=12),
             ], spacing=6),
@@ -448,9 +370,9 @@ class MainWindow:
         self.active_page = "capabilities"
         self._set([
             self._page_heading("Capabilities", "What Chimera can do out of the box, plus optional specialist applications."),
-            self._page_heading("Built-in toolkit", f"{len(BUILTIN_CAPABILITIES)} first-party capability groups are registered with the app.", eyebrow="READY WITHOUT EXTRA INSTALLS"),
+            self._page_heading("Built-in toolkit", f"{len(BUILTIN_CAPABILITIES)} first-party capability groups are registered with the app."),
             *self._builtin_capability_cards(),
-            self._page_heading("Capability review queue", "Custom proposals stay separate from built-in tools. Nothing is silently promoted or marked accepted.", eyebrow="CUSTOM CAPABILITIES"),
+            self._page_heading("Capability review queue", "Custom proposals stay separate from built-in tools. Nothing is silently promoted or marked accepted."),
             *self._clarification_controls(),
             self._candidate_list(),
         ])
@@ -502,9 +424,9 @@ class MainWindow:
                     ft.Text("No raw arguments or document contents are copied into a skill.", color=MUTED, size=10),
                 ], wrap=True, spacing=14),
             ]),
-            self._page_heading("Proposals waiting for you", "Run the non-executing regression checks, inspect the results and permission scope, then promote only procedures you recognize.", eyebrow="OPERATOR REVIEW"),
+            self._page_heading("Proposals waiting for you", "Run the non-executing regression checks, inspect the results and permission scope, then promote only procedures you recognize."),
             *proposal_cards,
-            self._page_heading("Approved procedural memory", "Loaded only when relevant. Repeated failures are flagged here for human review.", eyebrow="AVAILABLE TO CHIMERA"),
+            self._page_heading("Approved procedural memory", "Loaded only when relevant. Repeated failures are flagged here for human review."),
             *approved_cards,
         ])
 
@@ -901,7 +823,7 @@ class MainWindow:
                     ft.Text("Use “Run workflow” in the chat composer to begin.", color=SECONDARY, size=11),
                 ], wrap=True, spacing=12),
             ]),
-            self._page_heading("Persisted execution plans", "Plans survive restarts. Uncertain side effects are marked for inspection; only steps proven not to have started can be resumed.", eyebrow="EXECUTION RECOVERY"),
+            self._page_heading("Persisted execution plans", "Plans survive restarts. Uncertain side effects are marked for inspection; only steps proven not to have started can be resumed."),
             *([ft.Text(f"Startup recovery could not complete: {self.workflow_recovery_error}", color=ACCENT, size=11)] if self.workflow_recovery_error else []),
             *([ft.Text(plan_error, color=ACCENT, size=11)] if plan_error else []),
             *(plan_cards or [ft.Container(
@@ -909,7 +831,7 @@ class MainWindow:
                 bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=10,
                 padding=ft.Padding.all(16), width=940,
             )]),
-            self._page_heading("Recent workflow runs", "Persisted activity only. No placeholder or fabricated runs are shown.", eyebrow="WORKFLOW HISTORY"),
+            self._page_heading("Recent workflow runs", "Persisted activity only. No placeholder or fabricated runs are shown."),
             *([ft.Text(error, color=ACCENT)] if error else []),
             *(cards or [ft.Container(
                 ft.Text("No capability-review workflow runs recorded yet.", color=MUTED, size=12),
@@ -964,14 +886,13 @@ class MainWindow:
 
         gemma_panel = ft.Container(
             ft.Column([
-                ft.Text("OPEN-WEIGHT AGENT MODEL", color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
-                ft.Text("Gemma 4 31B Thinking · local inference · native tool calling · no hosted fallback", color=TEXT, size=15, weight=ft.FontWeight.BOLD),
-                ft.Text("Download starts only when selected. The default context is 4096 tokens. Memory estimates depend on the runtime, model format and other apps.", color=SECONDARY, size=11),
+                ft.Text("Gemma 4 31B Thinking", color=TEXT, size=17, weight=ft.FontWeight.BOLD),
+                ft.Text("Runs locally with tool calling. Default context is 4,096 tokens. Memory estimates vary with other apps.", color=SECONDARY, size=13),
                 gemma_state,
                 gemma_memory,
                 ft.TextButton("Refresh memory estimates", on_click=refresh_memory, style=ft.ButtonStyle(color=FOCUS)),
                 self._button(
-                    "DOWNLOAD GEMMA 4 31B  /  SET AS DEFAULT",
+                    "Download Gemma 4 31B and set as default",
                     self._download_gemma_model,
                 ),
             ], spacing=8),
@@ -1020,34 +941,32 @@ class MainWindow:
             ))
 
         form = ft.Container(
-            ft.Column([
-                ft.Text("Add a model profile", color=TEXT, size=17, weight=ft.FontWeight.BOLD),
-                ft.Text("Open-weight local models are preferred. Hosted profiles remain separate and are never selected as a fallback.", color=SECONDARY, size=11),
-                ft.Row([self.hub_id, self.hub_provider], spacing=12),
-                ft.Row([self.hub_model, self.hub_url], spacing=12),
-                ft.Row([self.hub_secret, self.hub_dialect], spacing=12),
-                self.hub_local_context,
-                self.hub_tools,
-                ft.Row([
-                    self._button("SAVE LOCAL PROFILE", lambda e: self._save_model_profile(False)),
-                    self._button("SAVE API PROFILE", lambda e: self._save_model_profile(True)),
-                    ft.TextButton("Test selected API", on_click=self._test_model_profile, style=ft.ButtonStyle(color=FOCUS)),
-                ], wrap=True, spacing=9),
-            ], spacing=11),
-            bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=12,
-            padding=ft.Padding.all(18), width=940,
+            ft.ExpansionTile(
+                title=ft.Text("Add a model profile", color=TEXT, size=16),
+                maintain_state=True,
+                controls=[ft.Column([
+                    ft.Text("Hosted models run only when you select them. Credentials are kept separate from profiles.", color=SECONDARY, size=13),
+                    ft.Row([self.hub_id, self.hub_provider], spacing=12),
+                    ft.Row([self.hub_model, self.hub_url], spacing=12),
+                    ft.Row([self.hub_secret, self.hub_dialect], spacing=12),
+                    self.hub_local_context,
+                    self.hub_tools,
+                    ft.Row([
+                        self._button("Save local profile", lambda e: self._save_model_profile(False)),
+                        self._button("Save API profile", lambda e: self._save_model_profile(True)),
+                        ft.TextButton("Test selected API", on_click=self._test_model_profile, style=ft.ButtonStyle(color=FOCUS)),
+                    ], wrap=True, spacing=9),
+                ], spacing=12)],
+                controls_padding=ft.Padding.all(16),
+            ),
+            bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=12, width=940,
         )
 
         self._set([
-            self._page_heading("Model hub", "Choose the reasoning model that powers Chimera’s planning and tool decisions."),
+            self._page_heading("Models", "Choose a model for this chat or set a default for new chats."),
+            *cards,
             gemma_panel,
             form,
-            self._page_heading("Configured profiles", "Profiles are stored locally. Credentials are separate from profile metadata.", eyebrow="MODEL REGISTRY"),
-            *(cards or [ft.Container(
-                ft.Text("No model profiles configured yet. Add a local GGUF or an explicitly selected API profile above.", color=MUTED, size=12),
-                bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=10,
-                padding=ft.Padding.all(18), width=940,
-            )]),
         ])
 
         self.page.run_task(refresh_memory)
@@ -1307,7 +1226,7 @@ class MainWindow:
                 bgcolor=ELEVATED, border=ft.Border.all(1, BORDER), border_radius=10, padding=ft.Padding.all(14), width=940,
             ),
             ft.Row([self.apps_search], spacing=10),
-            self._page_heading("Specialist connectors", "These connectors are shipped with Chimera. Some need a separate native companion application.", eyebrow="APPLICATION ECOSYSTEM"),
+            self._page_heading("Specialist connectors", "These connectors are shipped with Chimera. Some need a separate native companion application."),
             *self._connector_status_cards(),
             ft.Row([
                 self._button("INSTALL OPTIONAL APPS & CONTROL DEPENDENCIES", self._launch_setup_helper),
@@ -1356,7 +1275,7 @@ class MainWindow:
             self._toast(f"Application authorization failed: {exc}")
 
     def _show_settings(self, e=None):
-        self.active_page = "model"
+        self.active_page = "settings"
         config = self.local_provider.config
         status = check_status(config)
         server = self.local_provider.server.status() if self.local_provider.server else {"state": "not selected"}
@@ -1394,7 +1313,7 @@ class MainWindow:
             bgcolor=PANEL_SURFACE, border=ft.Border.all(1, "#2A2A2A"), border_radius=12, padding=ft.Padding.all(15),
         )
         self._set([
-            self._page_heading("Model settings", "Configure your GGUF file, persistent llama-server, and local inference budget.", eyebrow="CHIMERA  /  MODEL BAY"),
+            self._page_heading("Model settings", "Configure your GGUF file, persistent llama-server, and local inference budget."),
             runtime,
             ft.Container(ft.Column([
                 ft.Text("MODEL FILE", color=FOCUS, size=10, weight=ft.FontWeight.BOLD),
@@ -1988,55 +1907,29 @@ class MainWindow:
         except Exception as exc:
             self._toast(f"Goal update failed: {exc}")
 
-    def _nav_item(self, glyph, label, handler, active=False):
+    def _nav_item(self, icon, label, handler, active=False):
         return ft.Container(
             ft.Row([
-                ft.Text(glyph, color=ACCENT if active else MUTED, size=15, width=22),
-                ft.Text(label, color=TEXT if active else SECONDARY, size=11, weight=ft.FontWeight.BOLD if active else ft.FontWeight.NORMAL),
-            ], spacing=9),
-            bgcolor=ELEVATED if active else None,
-            border=ft.Border.all(1, BORDER) if active else None,
-            border_radius=8,
-            padding=ft.Padding.symmetric(horizontal=12, vertical=11),
+                ft.Icon(icon, color=TEXT if active else SECONDARY, size=18),
+                ft.Text(label, color=TEXT if active else SECONDARY, size=13),
+            ], spacing=12),
+            bgcolor="#242424" if active else None, border_radius=8, ink=True,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=10),
             on_click=lambda e: self._navigate(handler),
         )
-
-    def _session_title(self, session_id):
-        try:
-            for message in self.agent_store.messages(session_id):
-                if message.role == "user":
-                    return " ".join(message.content.split())[:34] or "New conversation"
-        except Exception:
-            pass
-        return "New conversation"
-
-    def _insert_prompt(self, prompt):
-        self.task_field.value = prompt
-        self.task_field.focus()
-        self.page.update()
 
     def _active_model_label(self):
         profile = self._selected_agent_profile()
         if profile is None:
-            return "No agent model selected"
-        return profile.display_name or profile.model_id
+            return "Choose model"
+        name = profile.display_name or profile.model_id
+        return f"{'Hosted' if profile.hosted else 'Local'} · {name}"
 
     def _refresh_runtime_indicators(self):
-        local_state = self._runtime_state().replace("RUNTIME: ", "")
-        model_state, _, model_color = self._model_runtime_summary()
-        if getattr(self, "runtime_status_text", None) is not None:
-            self.runtime_status_text.value = f"LOCAL RUNTIME  /  {local_state}"
-            try:
-                self.runtime_status_text.update()
-            except Exception:
-                pass
-        if getattr(self, "chat_model_state_text", None) is not None:
-            self.chat_model_state_text.value = model_state
-            self.chat_model_state_text.color = model_color
-            try:
-                self.chat_model_state_text.update()
-            except Exception:
-                pass
+        label = getattr(self, "chat_model_state_text", None)
+        if label is not None and self.current_view == "chat":
+            label.value = self._active_model_label()
+            self.page.update()
 
     def _model_runtime_summary(self):
         profile = self._selected_agent_profile()
@@ -2054,7 +1947,7 @@ class MainWindow:
                 return "OLLAMA ERROR", str(exc)[:180], ACCENT
             if not any(name == profile.model_id or name.startswith(profile.model_id + ":") for name in installed):
                 return "MODEL DOWNLOAD REQUIRED", "Use DOWNLOAD GEMMA 4 31B in Model Hub. No cloud request will be made.", ACCENT
-            return "GEMMA 4 31B READY", "Open-weight model · local Ollama runtime · 4K default context, 256K max", FOCUS
+            return "OLLAMA READY", f"{profile.model_id} · {profile.context_limit or 4096} context", FOCUS
         provider = self.local_provider
         config = provider.config
         if not config.model_path:
@@ -2079,95 +1972,87 @@ class MainWindow:
                 return "SERVER ERROR", str(exc), ACCENT
         return "CLI / ONE-SHOT", "Explicit CLI mode · GGUF is loaded for each request", SECONDARY
 
-    def _chat_sidebar(self):
-        active_page = getattr(self, "active_page", "chat")
-        sessions = self.agent_store.list_sessions(limit=6)
+    def _recent_items(self):
         recent = []
-        for item in sessions:
-            sid = item["session_id"]
-            label = self._session_title(sid)
-            is_current = sid == self.agent_session_id
-            recent.append(
-                ft.Container(
-                    ft.Row([
-                        ft.Text("▸", color=FOCUS if is_current else MUTED, size=11),
-                        ft.Text(label, color=TEXT if is_current else SECONDARY, size=10, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                    ], spacing=8),
-                    bgcolor=ELEVATED if is_current else None,
-                    border=ft.Border.all(1, "#353535") if is_current else None,
-                    border_radius=7,
-                    padding=ft.Padding.symmetric(horizontal=9, vertical=9),
+        if hasattr(self.agent_store, "recent_conversations"):
+            for sid, title in self.agent_store.recent_conversations():
+                recent.append(ft.Container(
+                    ft.Text(title, color=TEXT if sid == self.agent_session_id else SECONDARY,
+                            size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    bgcolor="#242424" if sid == self.agent_session_id and self.active_page == "chat" else None,
+                    border_radius=8, padding=ft.Padding.symmetric(horizontal=12, vertical=9), ink=True,
                     on_click=lambda e, session_id=sid: self._resume_agent_session(session_id),
-                )
-            )
+                ))
+        return recent
+
+    def _chat_sidebar(self):
+        active = getattr(self, "active_page", "chat")
+        recent = self._recent_items()
+        extra = ("capabilities", "learning", "goals")
+        expanded = getattr(self, "_show_more", active in extra)
+        more = ft.Column([
+            self._nav_item(ft.Icons.EXTENSION_OUTLINED, "Capabilities", self._show_capabilities, active == "capabilities"),
+            self._nav_item(ft.Icons.SCHOOL_OUTLINED, "Learning", self._show_learning, active == "learning"),
+            self._nav_item(ft.Icons.FLAG_OUTLINED, "Goals", self._show_goals, active == "goals"),
+        ], spacing=2, visible=expanded)
+        toggle = ft.Text("Less" if expanded else "More", color=SECONDARY, size=13)
+
+        def expand_navigation(e):
+            self._show_more = more.visible = not more.visible
+            toggle.value = "Less" if more.visible else "More"
+            self.page.update()
+
+        brand = ft.Container(
+            ft.Row([
+                ft.Row([ft.Container(width=4, height=h, border_radius=3, bgcolor=TEXT)
+                        for h in (13, 23, 17)], spacing=3, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Text("Chimera", color=TEXT, size=19, weight=ft.FontWeight.W_600,
+                        font_family=getattr(self, "logo_font_family", "Segoe UI")),
+            ], spacing=11),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=11),
+            tooltip="Return to the Chimera chat", on_click=lambda e: self._show_overview(),
+        )
+        self.recent_chats = ft.Column(recent, spacing=1, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        self.recent_heading = ft.Container(
+            ft.Text("Recent", size=12, color=MUTED), visible=bool(recent),
+            padding=ft.Padding.only(top=22, bottom=6, left=12),
+        )
         return ft.Container(
             ft.Column([
+                brand,
                 ft.Container(
-                    ft.Row([
-                        ft.Container(ft.Text("✳", color=FOCUS, size=19, weight=ft.FontWeight.BOLD), bgcolor="#171717", border_radius=8, padding=ft.Padding.all(8)),
-                        ft.Column([
-                            ft.Text("CHIMERA", color=TEXT, size=18, weight=ft.FontWeight.BOLD, font_family=getattr(self, "logo_font_family", "Segoe UI")),
-                            ft.Text("LOCAL WORKBENCH", color=MUTED, size=8),
-                        ], spacing=2),
-                    ], spacing=10),
-                    tooltip="Return to chat",
-                    on_click=lambda e: self._navigate(self._show_overview),
+                    ft.Row([ft.Icon(ft.Icons.ADD_ROUNDED, size=19, color=TEXT),
+                            ft.Text("New chat", size=13, color=TEXT)], spacing=11),
+                    on_click=lambda e: self._new_agent_session(), ink=True, bgcolor="#242424",
+                    border_radius=9, padding=ft.Padding.symmetric(horizontal=12, vertical=11),
                 ),
-                ft.Container(self._button("＋   NEW TASK", lambda e: self._new_agent_session()), width=208),
-                ft.Text("WORKSPACE", color=MUTED, size=8, weight=ft.FontWeight.BOLD),
-                self._nav_item("◉", "Chat workbench", self._show_overview, active_page == "chat"),
-                self._nav_item("⌘", "Model bay", self._show_model_hub, active_page == "model"),
-                self._nav_item("▧", "Applications", self._show_computer_apps, active_page == "applications"),
-                self._nav_item("⌁", "Workflow studio", self._show_workflow_studio, active_page == "workflow"),
-                self._nav_item("⬡", "Capabilities", self._show_capabilities, active_page == "capabilities"),
-                self._nav_item("✧", "Learning", self._show_learning, active_page == "learning"),
-                self._nav_item("◎", "Goal ledger", self._show_goals, active_page == "goals"),
-                self._nav_item("◷", "Run history", self._show_runs, active_page == "runs"),
-                ft.Divider(height=1, color=BORDER),
-                ft.Row([
-                    ft.Text("RECENT THREADS", color=MUTED, size=8, weight=ft.FontWeight.BOLD),
-                    ft.TextButton("＋", on_click=lambda e: self._new_agent_session(), style=ft.ButtonStyle(color=ACCENT)),
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Column(recent or [ft.Text("No threads yet. Start with one clear outcome.", color=MUTED, size=9)], spacing=3, scroll=ft.ScrollMode.AUTO, expand=True),
-
-            ], spacing=9, expand=True),
-            width=238, bgcolor="#050505", padding=ft.Padding.all(14),
-            border=ft.Border.only(right=ft.BorderSide(1, BORDER)),
+                ft.Column([
+                    self._nav_item(ft.Icons.MEMORY, "Models", self._show_model_hub, active == "model"),
+                    self._nav_item(ft.Icons.GRID_VIEW_OUTLINED, "Applications", self._show_computer_apps, active == "applications"),
+                    self._nav_item(ft.Icons.ACCOUNT_TREE_OUTLINED, "Workflows", self._show_workflow_studio, active == "workflow"),
+                    self._nav_item(ft.Icons.HISTORY, "Run history", self._show_runs, active == "runs"),
+                    ft.Container(ft.Row([ft.Icon(ft.Icons.MORE_HORIZ, size=18, color=SECONDARY), toggle], spacing=12),
+                                 padding=ft.Padding.symmetric(horizontal=12, vertical=10), on_click=expand_navigation,
+                                 border_radius=8, ink=True),
+                    more, self.recent_heading, self.recent_chats,
+                ], expand=True, spacing=2, scroll=ft.ScrollMode.AUTO,
+                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                self._nav_item(ft.Icons.SETTINGS_OUTLINED, "Settings", self._show_settings, active == "settings"),
+            ], spacing=14, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            width=238, bgcolor="#101010", padding=ft.Padding.all(14),
+            border=ft.Border.only(right=ft.BorderSide(1, "#202020")),
         )
 
     def _chat_bubble(self, role, content, created_at=None):
+        text = ft.Text(content, color=TEXT, size=15, selectable=True)
         if role == "user":
-            bubble = ft.Container(
-                ft.Column([
-                    ft.Row([
-                        ft.Text("YOU", color=FOCUS, size=8, weight=ft.FontWeight.BOLD),
-                        ft.Container(expand=True),
-                        ft.Text("REQUEST", color=MUTED, size=8),
-                    ]),
-                    ft.Text(content, color=TEXT, size=13),
-                ], spacing=8),
-                bgcolor="#0C0C0C", border=ft.Border.all(1, "#353535"),
-                border_radius=ft.BorderRadius.only(top_left=14, top_right=14, bottom_left=14, bottom_right=3),
-                padding=ft.Padding.all(16), width=690,
-            )
-            return ft.Row([bubble], alignment=ft.MainAxisAlignment.END)
-
-        bubble = ft.Container(
-            ft.Column([
-                ft.Row([
-                    ft.Container(ft.Text("✳", color=FOCUS, size=13), bgcolor="#171717", border_radius=6, padding=ft.Padding.all(5)),
-                    ft.Text("CHIMERA", color=TEXT, size=9, weight=ft.FontWeight.BOLD),
-                    ft.Text("LOCAL REASONER", color=MUTED, size=8),
-                    ft.Container(expand=True),
-                    ft.Text("RESPONSE", color=ACCENT, size=8, weight=ft.FontWeight.BOLD),
-                ], spacing=7),
-                ft.Text(content, color=SECONDARY, size=13),
-            ], spacing=10),
-            bgcolor=SURFACE, border=ft.Border.only(left=ft.BorderSide(2, FOCUS)),
-            border_radius=ft.BorderRadius.only(top_left=3, top_right=12, bottom_left=12, bottom_right=12),
-            padding=ft.Padding.all(17), width=760,
-        )
-        return ft.Row([bubble], alignment=ft.MainAxisAlignment.START)
+            return ft.Row([
+                ft.Container(expand=1),
+                ft.Column([ft.Container(text, bgcolor="#242424", border_radius=16,
+                                        padding=ft.Padding.symmetric(horizontal=17, vertical=13))],
+                          expand=4, horizontal_alignment=ft.CrossAxisAlignment.END),
+            ], spacing=0)
+        return ft.Container(text, padding=ft.Padding.symmetric(vertical=4))
 
     def _tool_card(self, content):
         try:
@@ -2183,24 +2068,21 @@ class MainWindow:
                     name = str(app.get("executable") or "Application").replace("\\", "/").rsplit("/", 1)[-1]
                     titles = [str(window.get("title") or "").strip() for window in app.get("windows", [])[:2] if isinstance(window, dict)]
                     summary.append(f"{name}  ·  {', '.join(value for value in titles if value) or 'visible window'}")
-                detail = "\\n".join(summary) or "No user-facing applications found."
+                detail = "\n".join(summary) or "No user-facing applications found."
             else:
                 detail = json.dumps(result, ensure_ascii=False, indent=2, default=str)[:900] if result is not None else (payload.get("error") or "")
         except Exception:
             tool, status, detail = "Tool event", "RECORDED", content[:1000]
-        color = "#E0E0E0" if status == "COMPLETED" else "#909090" if status in {"AWAITING_APPROVAL", "RECORDED"} else "#C5C5C5"
-        return ft.Container(
-            ft.Column([
-                ft.Row([
-                    ft.Text("⌁", color=ACCENT, size=14),
-                    ft.Text(str(tool), color=TEXT, size=10, weight=ft.FontWeight.BOLD),
-                    ft.Container(expand=True),
-                    ft.Text(status, color=color, size=8, weight=ft.FontWeight.BOLD),
-                ]),
-                ft.Text(detail or "No additional output.", color=MUTED, size=10),
-            ], spacing=7),
-            bgcolor="#050505", border=ft.Border.all(1, BORDER),
-            border_radius=8, padding=ft.Padding.all(12), width=700,
+        failed = status in {"FAILED", "BLOCKED", "DENIED"}
+        return ft.ExpansionTile(
+            title=ft.Text(str(tool), size=13, color=SECONDARY),
+            leading=ft.Icon(ft.Icons.ERROR_OUTLINE if failed else ft.Icons.TERMINAL, size=17, color=MUTED),
+            subtitle=ft.Text(status.replace("_", " ").capitalize(), size=12, color=SECONDARY),
+            expanded=failed, dense=True, tile_padding=ft.Padding.symmetric(horizontal=8),
+            controls=[ft.Container(
+                ft.Text(detail or "No additional output.", selectable=True, color=SECONDARY, size=13),
+                padding=ft.Padding.all(12), alignment=ft.Alignment(-1, 0),
+            )],
         )
 
     def _task_progress_card(self):
@@ -2308,7 +2190,6 @@ class MainWindow:
     def _conversation_content(self):
         self.live_status_text = None
         content = []
-        workspace_path = getattr(self, "workspace_path", None) or default_workspace_root()
         try:
             messages = self.agent_store.messages(self.agent_session_id)
         except Exception:
@@ -2329,49 +2210,16 @@ class MainWindow:
         if progress_card is not None:
             content.append(progress_card)
 
-        if not content:
-            suggestions = [
-                ("Inspect a project", "Inspect the current project workspace and summarize its structure."),
-                ("Explain my codebase", "Explain the architecture of the current project. Start by inspecting the workspace."),
-                ("Build something", "Help me plan and build a small, testable utility in the current workspace."),
-            ]
-            chips = [
-                ft.OutlinedButton(label, on_click=lambda e, prompt=prompt: self._insert_prompt(prompt), style=ft.ButtonStyle(color=SECONDARY, side=ft.BorderSide(1, BORDER), padding=ft.Padding.symmetric(horizontal=13, vertical=10)))
-                for label, prompt in suggestions
-            ]
-            content.append(
-                ft.Container(
-                    ft.Column([
-                        ft.Text("◈", color=ACCENT, size=40),
-                        ft.Text("What are we working on?", color=TEXT, size=27, weight=ft.FontWeight.BOLD),
-                        ft.Text("A local-first agent for thinking, building and using your tools.", color=SECONDARY, size=13),
-                        ft.Text(f"Chimera can inspect files on {workspace_path}. New files require Build Mode and your approval.", color=MUTED, size=11, text_align=ft.TextAlign.CENTER),
-                        ft.Row(chips, wrap=True, spacing=8),
-                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=16),
-                    alignment=ft.Alignment(0, 0), expand=True,
-                    padding=ft.Padding.symmetric(horizontal=20, vertical=45),
-                )
-            )
-
         if self.task_busy:
             self.live_status_text = ft.Text(
                 self._live_status_label(), color=SECONDARY, size=11
             )
-            content.append(
-                ft.Container(
-                    ft.Row([
-                        ft.ProgressRing(width=15, height=15, stroke_width=2, color=ACCENT),
-                        ft.Column([
-                            ft.Text("CHIMERA IS WORKING", color=ACCENT, size=8, weight=ft.FontWeight.BOLD),
-                            self.live_status_text,
-                        ], spacing=4),
-                    ], spacing=12),
-                    bgcolor=ELEVATED, border=ft.Border.all(1, BORDER),
-                    border_radius=9, padding=ft.Padding.all(13), width=700,
-                )
-            )
+            content.append(ft.Row([
+                ft.ProgressRing(width=14, height=14, stroke_width=2, color=ACCENT),
+                self.live_status_text,
+            ], spacing=10))
 
-        if self.last_turn_notice:
+        if self.last_turn_notice and ("assistant", self.last_turn_notice) not in stored_pairs:
             content.append(
                 ft.Container(
                     ft.Text(self.last_turn_notice, color="#A6A6A6", size=11),
@@ -2393,16 +2241,15 @@ class MainWindow:
             content.append(
                 ft.Container(
                     ft.Column([
-                        ft.Row([ft.Text("OPERATOR APPROVAL REQUIRED", color=ACCENT, size=9, weight=ft.FontWeight.BOLD), ft.Container(expand=True), ft.Text("PAUSED", color=MUTED, size=8)]),
+                        ft.Text("Approval required", color=TEXT, size=15, weight=ft.FontWeight.W_600),
                         ft.Text(str(pending.get("tool", "Protected operation")), color=TEXT, size=12, weight=ft.FontWeight.BOLD),
-                        ft.Text(json.dumps(pending.get("arguments", {}), ensure_ascii=False, indent=2), color=SECONDARY, size=10),
-                        ft.Text("Review the exact operation before allowing it to run.", color=MUTED, size=10),
+                        ft.Text(json.dumps(pending.get("arguments", {}), ensure_ascii=False, indent=2), color=SECONDARY, size=13, selectable=True),
                         ft.Row([
-                            self._button("APPROVE THIS ACTION", approve_card),
+                            self._button("Approve action", approve_card),
                             ft.TextButton("Reject", on_click=reject_card, style=ft.ButtonStyle(color=SECONDARY)),
                         ], spacing=10),
                     ], spacing=9),
-                    bgcolor="#0B0B0B", border=ft.Border.all(1, ACCENT),
+                    bgcolor=ELEVATED, border=ft.Border.all(1, "#454545"),
                     border_radius=10, padding=ft.Padding.all(15), width=720,
                 )
             )
@@ -2442,27 +2289,26 @@ class MainWindow:
         # Keep the same scrollable control mounted. Flet's auto-scroll pins only
         # while the operator is at the end; scrolling up suspends that pin.
         self.chat_feed.controls = self._conversation_content()
-        self.chat_feed.update()
+        if not self.task_busy and getattr(self, "recent_chats", None) is not None:
+            self.recent_chats.controls = self._recent_items()
+            self.recent_heading.visible = bool(self.recent_chats.controls)
+        if getattr(self, "chat_stage", None) is not None:
+            self.feed_area.visible = bool(self.chat_feed.controls)
+            self.welcome.visible = not self.feed_area.visible
+            self.page.update()
+        else:
+            self.chat_feed.update()
 
     def _sync_chat_controls(self):
-        if self.task_field is not None:
-            self.task_field.disabled = self.task_busy
-            try:
-                self.task_field.update()
-            except Exception:
-                pass
+        # The following feed refresh publishes these changes together.
+        for name in ("task_field", "mode_button", "workflow_button"):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.disabled = self.task_busy
         if self.send_button is not None:
             self.send_button.visible = not self.task_busy
-            try:
-                self.send_button.update()
-            except Exception:
-                pass
         if self.stop_button is not None:
             self.stop_button.visible = self.task_busy or self._can_cancel_approval()
-            try:
-                self.stop_button.update()
-            except Exception:
-                pass
 
     def _show_overview(self, e=None):
         self.active_page = "chat"
@@ -2471,113 +2317,92 @@ class MainWindow:
             self.workspace_path = validate_workspace_path(default_workspace_root())
         session = self.agent_store.session(self.agent_session_id) or {}
         session_mode = session.get("mode", "plan")
-        session_title = self._session_title(self.agent_session_id)
-        model_label = self._active_model_label()
-        model_state, model_detail, model_color = self._model_runtime_summary()
-        workspace_label = str(self.workspace_path)
         self.chat_model_state_text = ft.Text(
-            model_state, color=model_color, size=8, weight=ft.FontWeight.BOLD
-        )
-
-        if not hasattr(self, "task_field") or self.task_field is None:
-            self.task_field = ft.TextField(
-                multiline=True, min_lines=3, max_lines=8,
-                hint_text="Describe the outcome. Chimera will work through it with you...",
-                hint_style=ft.TextStyle(color=MUTED), bgcolor="#0A0A0A", color=TEXT,
-                border_color=BORDER, focused_border_color=FOCUS, border_radius=11,
-                expand=True, text_size=14,
-            )
-        self.task_field.disabled = self.task_busy
-
-        mode_badge = ft.Container(
-            ft.Text(f"{session_mode.upper()} MODE", color=FOCUS if session_mode == "build" else SECONDARY, size=8, weight=ft.FontWeight.BOLD),
-            bgcolor="#151515" if session_mode == "build" else ELEVATED,
-            border=ft.Border.all(1, "#3A3A3A" if session_mode == "build" else BORDER),
-            border_radius=20, padding=ft.Padding.symmetric(horizontal=11, vertical=7),
+            self._active_model_label(), color=TEXT, size=13, max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS, expand_loose=True, expand=True,
         )
         header = ft.Container(
             ft.Row([
-                ft.Column([
-                    ft.Row([
-                        ft.Text("LOCAL COMPUTER", color=MUTED, size=8, weight=ft.FontWeight.BOLD),
-                        ft.Text(" / ", color=ACCENT, size=8),
-                        ft.Text(self.workspace_path.drive or self.workspace_path.anchor, color=SECONDARY, size=8, weight=ft.FontWeight.BOLD),
-                    ], spacing=4),
-                    ft.Text(session_title, color=TEXT, size=19, weight=ft.FontWeight.BOLD, max_lines=1),
-                    ft.Text(workspace_label, color=MUTED, size=9, max_lines=1),
-                ], spacing=5, expand=True),
-                ft.Container(
-                    ft.Column([
-                        ft.Row([
-                            ft.Container(width=7, height=7, bgcolor=model_color, border_radius=8),
-                            self.chat_model_state_text,
-                        ], spacing=6),
-                        ft.Text(model_label, color=TEXT, size=9, max_lines=1),
-                    ], spacing=4),
-                    bgcolor=SURFACE, border=ft.Border.all(1, BORDER), border_radius=9,
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=8),
-                ),
-                ft.Column([
-                    ft.Row([
-                        mode_badge,
-                        ft.TextButton(
-                            "SWITCH TO BUILD" if session_mode == "plan" else "SWITCH TO PLAN",
-                            on_click=self._toggle_agent_mode, disabled=self.task_busy,
-                            style=ft.ButtonStyle(color=ACCENT, padding=ft.Padding.symmetric(horizontal=8, vertical=6)),
-                        ),
-                    ], spacing=4),
-                    ft.Text("READ-ONLY" if session_mode == "plan" else "APPROVAL-GATED", color=MUTED, size=8, text_align=ft.TextAlign.RIGHT),
-                ], spacing=2, horizontal_alignment=ft.CrossAxisAlignment.END),
-            ], spacing=14, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-            height=92, padding=ft.Padding.symmetric(horizontal=24, vertical=13),
-            border=ft.Border.only(bottom=ft.BorderSide(1, BORDER)), bgcolor=BG,
+                ft.Icon(ft.Icons.FOLDER_OPEN_OUTLINED, color=MUTED, size=18),
+                ft.Text(str(self.workspace_path), size=13, color=SECONDARY, expand=True,
+                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, tooltip=str(self.workspace_path)),
+                ft.Container(ft.Row([
+                    self.chat_model_state_text,
+                    ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN, color=SECONDARY, size=18),
+                ], spacing=5, alignment=ft.MainAxisAlignment.END),
+                    on_click=self._show_model_hub, tooltip="Open Model Hub", width=340,
+                    padding=ft.Padding.symmetric(vertical=10, horizontal=8), border_radius=8, ink=True),
+            ], spacing=9),
+            height=64, padding=ft.Padding.symmetric(horizontal=26),
         )
 
-        self.send_button = self._button("SEND  ↑", self._send_conversation)
-        self.stop_button = self._button("STOP  ■", self._cancel_conversation)
-        self.send_button.visible = not self.task_busy
-        self.stop_button.visible = self.task_busy or self._can_cancel_approval()
-
+        if getattr(self, "task_field", None) is None:
+            self.task_field = ft.TextField(
+                multiline=True, min_lines=2, max_lines=7, hint_text="Describe a task or ask a question",
+                hint_style=ft.TextStyle(color="#999999"), color=TEXT, text_size=15,
+                border=ft.NoInputBorder(), bgcolor="#191919", cursor_color=TEXT,
+                content_padding=ft.Padding.symmetric(horizontal=9, vertical=9),
+                shift_enter=True, on_submit=self._send_conversation,
+            )
+        self.task_field.disabled = self.task_busy
+        self.send_button = ft.IconButton(icon=ft.Icons.ARROW_UPWARD_ROUNDED, icon_color=BG,
+            bgcolor=TEXT, icon_size=21, tooltip="Send (Enter)", on_click=self._send_conversation,
+            visible=not self.task_busy)
+        self.stop_button = ft.IconButton(icon=ft.Icons.STOP_ROUNDED, icon_color=BG,
+            bgcolor=TEXT, icon_size=21, tooltip="Stop", on_click=self._cancel_conversation,
+            visible=self.task_busy or self._can_cancel_approval())
+        build = session_mode == "build"
+        self.mode_button = ft.Container(
+            ft.Row([ft.Icon(ft.Icons.MODE_EDIT_OUTLINE if build else ft.Icons.LOCK_OUTLINE,
+                            color=SECONDARY, size=16),
+                    ft.Text("Build" if build else "Plan", size=13, color=TEXT),
+                    ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN, color=SECONDARY, size=16)], spacing=6),
+            tooltip="Switch to read-only Plan mode" if build else "Switch to Build mode. Writes require approval.",
+            on_click=self._toggle_agent_mode, disabled=self.task_busy, ink=True,
+            padding=ft.Padding.symmetric(horizontal=9, vertical=9), border_radius=8,
+        )
+        self.workflow_button = ft.IconButton(icon=ft.Icons.ACCOUNT_TREE_OUTLINED, icon_color=SECONDARY, icon_size=19,
+            tooltip="Run as workflow", on_click=self._run_multi_capability_workflow,
+            disabled=self.task_busy)
         composer = ft.Container(
             ft.Column([
-                ft.Row([
-                    ft.Text("NEW MESSAGE", color=FOCUS, size=8, weight=ft.FontWeight.BOLD),
-                    ft.Text("CONTINUOUS THREAD", color=MUTED, size=8),
-                    ft.Container(expand=True),
-                    ft.Text("LOCAL-FIRST  /  NO SILENT FALLBACK", color=FOCUS, size=8),
-                ], spacing=10),
                 self.task_field,
                 ft.Row([
-                    ft.Text(f"FILE SCOPE  {self.workspace_path}", color=MUTED, size=8),
-                    ft.TextButton("RUN WORKFLOW", on_click=self._run_multi_capability_workflow, disabled=self.task_busy, style=ft.ButtonStyle(color=SECONDARY, padding=ft.Padding.symmetric(horizontal=8, vertical=7))),
+                    self.mode_button,
+                    ft.Text("Approval required for changes" if build else "Read only", size=12, color=MUTED),
                     ft.Container(expand=True),
-                    ft.Text("ENTER A GOAL  ·  KEEP THE THREAD GOING", color=MUTED, size=8),
-                    self.send_button,
-                    self.stop_button,
-                ], spacing=6, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-            ], spacing=10),
-            bgcolor="#090909", border=ft.Border.all(1, "#303030"), border_radius=13,
-            padding=ft.Padding.all(14), margin=ft.Margin.symmetric(horizontal=22, vertical=13),
+                    self.workflow_button,
+                    self.send_button, self.stop_button,
+                ], spacing=6),
+            ], spacing=8, tight=True),
+            bgcolor="#191919", border=ft.Border.all(1, "#373737"), border_radius=18,
+            padding=ft.Padding.all(12),
         )
-
+        messages = self._conversation_content()
         if getattr(self, "chat_feed", None) is None:
-            self.chat_feed = ft.Column(
-                self._conversation_content(), expand=True,
-                scroll=ft.ScrollMode.AUTO, auto_scroll=True, spacing=17,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            )
+            self.chat_feed = ft.Column(messages, expand=True, scroll=ft.ScrollMode.AUTO,
+                                       auto_scroll=True, spacing=18,
+                                       horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         else:
-            self.chat_feed.controls = self._conversation_content()
-        feed = ft.Container(
-            self.chat_feed,
-            expand=True, padding=ft.Padding.symmetric(horizontal=22, vertical=20),
-            gradient=_background_gradient(),
+            self.chat_feed.controls = messages
+        self.feed_area = ft.Container(self.chat_feed, expand=True, visible=bool(messages),
+                                      padding=ft.Padding.symmetric(vertical=18))
+        self.welcome = ft.Container(
+            ft.Text("What are we working on?", size=29, color=TEXT, weight=ft.FontWeight.W_500,
+                    text_align=ft.TextAlign.CENTER),
+            visible=not messages, padding=ft.Padding.only(bottom=24),
         )
-        center = ft.Column([header, feed, composer], expand=True, spacing=0)
+        self.chat_stage = ft.Column([self.feed_area, self.welcome, composer],
+            expand=True, spacing=0, alignment=ft.MainAxisAlignment.CENTER,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        stage = ft.Container(self.chat_stage, width=808,
+                             padding=ft.Padding.only(left=24, right=24, bottom=32))
+        center = ft.Column([header, ft.Container(stage, expand=True, alignment=ft.Alignment(0, 0))],
+                           expand=True, spacing=0)
         self.body.padding = ft.Padding.all(0)
         self.body.content = ft.Row([
             self._chat_sidebar(),
-            ft.Container(center, expand=True, gradient=_background_gradient()),
+            ft.Container(center, expand=True, bgcolor="#090909"),
         ], expand=True, spacing=0)
         self.page.update()
 
@@ -2978,17 +2803,20 @@ class MainWindow:
         except Exception as exc: self._toast(f"Workspace execution failed: {exc}")
         finally: self.task_busy = False
     def _new_agent_session(self):
+        if getattr(self, "task_busy", False):
+            return self._toast("Stop the current task before starting a new chat.")
         self.agent_session_id = self.agent_runtime.create_session(self.workspace_path)
+        self.task_field = None
         self.conversation_messages = []
         self.pending_agent_approval = None
         self.local_verification = None
         self.last_turn_notice = None
         self._bind_agent_session()
-        if getattr(self, "drawer", None):
-            self.drawer.visible = False
         self._show_overview()
 
     def _resume_agent_session(self, session_id):
+        if getattr(self, "task_busy", False):
+            return self._toast("Stop the current task before switching chats.")
         session = self.agent_store.session(session_id)
         if not session:
             return self._toast("That session is no longer available.")
@@ -3003,6 +2831,8 @@ class MainWindow:
             return self._toast("A pending action cannot be moved to another workspace.")
         if not previous_workspace:
             self.agent_store.set_workspace(session_id, workspace)
+        if session_id != getattr(self, "agent_session_id", None):
+            self.task_field = None
         self.agent_session_id = session_id
         self.workspace_path = workspace
         self.conversation_messages = [(m.role, m.content) for m in self.agent_store.messages(session_id) if m.role in {"user", "assistant"}]
@@ -3010,8 +2840,6 @@ class MainWindow:
         self.local_verification = None
         self.last_turn_notice = None
         self._bind_agent_session()
-        if getattr(self, "drawer", None):
-            self.drawer.visible = False
         self._show_overview()
     def _clarification_controls(self):
         if not self.pending_session_id:

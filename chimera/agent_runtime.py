@@ -273,6 +273,21 @@ class AgentSessionStore:
             if cursor.rowcount != 1:
                 raise KeyError("sub-agent conversation not found")
 
+    def recent_conversations(self, limit=12):
+        """Skip empty sessions and fetch only a short title, never the full transcript."""
+        with transaction(self.db_path) as db:
+            rows = db.execute("""
+                SELECT s.session_id, substr(m.content, 1, 100)
+                FROM agent_sessions s JOIN agent_messages m ON m.rowid = (
+                    SELECT rowid FROM agent_messages
+                    WHERE session_id = s.session_id AND role = 'user'
+                    ORDER BY created_at, rowid LIMIT 1
+                )
+                WHERE NOT EXISTS (SELECT 1 FROM agent_subagents WHERE child_session_id = s.session_id)
+                ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?
+            """, (max(1, min(limit, 50)),)).fetchall()
+        return [(sid, " ".join(title.split()) or "Conversation") for sid, title in rows]
+
     def list_sessions(self, workspace: Path | None = None, limit: int = 50) -> list[dict]:
         query = (
             "SELECT session_id,workspace,title,model,mode,state,created_at,updated_at "
