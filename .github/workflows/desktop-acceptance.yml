@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - scripts/windows_desktop_acceptance.py
+      - chimera/computer_runtime.py
       - .github/workflows/desktop-acceptance.yml
 
 permissions:
