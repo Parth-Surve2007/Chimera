@@ -2105,6 +2105,7 @@ class MainWindow:
         return ft.Container(text, padding=ft.Padding.symmetric(vertical=4))
 
     def _tool_card(self, content):
+        verification = {}
         try:
             payload = json.loads(content)
             tool = payload.get("tool") or "Tool operation"
@@ -2121,13 +2122,28 @@ class MainWindow:
                 detail = "\n".join(summary) or "No user-facing applications found."
             else:
                 detail = json.dumps(result, ensure_ascii=False, indent=2, default=str)[:900] if result is not None else (payload.get("error") or "")
+            if isinstance(payload.get("verification"), dict):
+                verification = payload["verification"]
         except Exception:
             tool, status, detail = "Tool event", "RECORDED", content[:1000]
         failed = status in {"FAILED", "BLOCKED", "DENIED"}
+        label = status.replace("_", " ").capitalize()
+        check = verification.get("status")
+        if check == "failed":
+            failed = True
+            label = "Verification failed"
+        elif status == "COMPLETED" and check == "verified":
+            label = "Verified"
+        elif status == "COMPLETED" and verification:
+            label = "Completed · Unverified"
+        if verification:
+            reason = str(verification.get("reason") or "")[:400]
+            evidence = json.dumps(verification.get("evidence", {}), ensure_ascii=False, indent=2)[:900]
+            detail = "\n".join(filter(None, (reason, "Evidence", evidence, str(detail or ""))))
         return ft.ExpansionTile(
             title=ft.Text(str(tool), size=13, color=SECONDARY),
             leading=ft.Icon(ft.Icons.ERROR_OUTLINE if failed else ft.Icons.TERMINAL, size=17, color=MUTED),
-            subtitle=ft.Text(status.replace("_", " ").capitalize(), size=12, color=SECONDARY),
+            subtitle=ft.Text(label, size=12, color=SECONDARY),
             expanded=failed, dense=True, tile_padding=ft.Padding.symmetric(horizontal=8),
             controls=[ft.Container(
                 ft.Text(detail or "No additional output.", selectable=True, color=SECONDARY, size=13),
@@ -2148,6 +2164,28 @@ class MainWindow:
             return None
 
         cards = []
+        if (getattr(task, "status", None) == "paused" and not self.task_busy
+                and not self.pending_agent_approval):
+            session_id = self.agent_session_id
+            task_id = task.task_id
+
+            async def resume(e):
+                await self._resume_paused_task(session_id, task_id)
+
+            mode = (self.agent_store.session(session_id) or {}).get("mode")
+            ready = mode == task.mode
+            title = "Task paused" if ready else f"Switch to {task.mode.title()} mode to resume"
+            cards.append(ft.Container(
+                ft.Row([
+                    ft.Column([
+                        ft.Text(title, color=TEXT, size=14, weight=ft.FontWeight.W_500),
+                        ft.Text(task.objective, color=SECONDARY, size=13, max_lines=2,
+                                overflow=ft.TextOverflow.ELLIPSIS),
+                    ], spacing=5, expand=True),
+                    ft.FilledButton("Resume task", on_click=resume, disabled=not ready,
+                                    style=ft.ButtonStyle(bgcolor=FOCUS, color=BG)),
+                ], spacing=16), bgcolor=ELEVATED, padding=ft.Padding.all(16), border_radius=12,
+            ))
         if plan:
             plan_steps = plan.get("steps", [])
             completed = sum(item.get("status") in {"completed", "skipped"} for item in plan_steps)
@@ -2502,16 +2540,31 @@ class MainWindow:
             self.model_verifying = False
             self._show_overview()
 
-    async def _send_conversation(self, e=None):
+    async def _resume_paused_task(self, session_id, task_id):
+        if self.task_busy or session_id != self.agent_session_id or self.current_view != "chat":
+            return
+        latest = self.agent_runtime.task_store.latest_for_session(session_id)
+        session = self.agent_store.session(session_id)
+        if (not latest or latest.task_id != task_id or latest.status != "paused"
+                or not session or session["mode"] != latest.mode
+                or self.agent_store.pending_tool(session_id)):
+            self._toast("Task state changed. Review the current chat before resuming.")
+            return
+        await self._send_conversation(resume_id=task_id)
+
+    async def _send_conversation(self, e=None, *, resume_id=None):
         if self.task_busy:
             return self._toast("A request is already running.")
-        content = (self.task_field.value or "").strip()
+        if self.pending_agent_approval:
+            return self._toast("Review the pending action before sending another message.")
+        content = f"resume task {resume_id}" if resume_id else (self.task_field.value or "").strip()
         if not content:
             return self._toast("Write a message first.")
         self.task_busy = True
         self.last_turn_notice = None
-        self.conversation_messages.append(("user", content))
-        self.task_field.value = ""
+        if not resume_id:
+            self.conversation_messages.append(("user", content))
+            self.task_field.value = ""
         self._sync_chat_controls()
         self._refresh_chat_feed()
         try:
