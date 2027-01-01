@@ -118,6 +118,21 @@ Chimera already has a growing set of working foundations and specialist integrat
 
 Chimera's default agent path is **open-weight and local**. Hosted API profiles remain optional and must be explicitly configured and selected.
 
+#### Check local hardware before loading a model
+
+Open **Model Hub** for a memory snapshot. **Refresh memory estimates** repeats the check. For local Ollama profiles, **Save suggested context** appears when Chimera has a smaller recommendation. This changes only that profile's context for future requests. You can also enter an explicit context when creating a local profile. The selected model still needs to support the chosen context.
+
+From a source checkout, run the same check without starting inference.
+
+```powershell
+python -m chimera.ollama_diagnostics --hardware-only --model gemma4:31b --context 4096
+```
+
+- The check reads available system RAM, the NVIDIA device with the most free memory via `nvidia-smi` where available, and installed and running models from Ollama's local `/api/tags` and `/api/ps` endpoints. It does not start Ollama, pull weights, change GPU settings or select another model. Unavailable measurements appear as unknown.
+- For a fresh load, Chimera uses installed file size as a weight estimate, plus 1 GiB for runtime overhead and 256 KiB per context token. The built-in Gemma tag uses a 20 GB download estimate if the installed size is unavailable. These are planning assumptions. Actual memory use varies with architecture, quantization, cache format and concurrency.
+- The estimate leaves 1 GiB of available RAM and 512 MiB of measured VRAM aside. It assumes an optimistic split across RAM and one GPU. For an already loaded model, Chimera shows reported GPU use and running context instead of charging the weights against free memory a second time. Check `ollama ps` for actual placement.
+- A low-RAM warning suppresses automatic recommendations. If even the smallest context exceeds the budget, close other applications or choose smaller weights. A memory estimate alone cannot diagnose an HTTP 500.
+
 #### Local tool discovery
 
 For agent decisions, Ollama receives a shortlist based on the latest objective and the active plan. Chimera measures serialized tool definitions against a soft target of one third of the configured context. Named tools and eligible tools required by an active plan step can exceed that target. Explicit requests to list every capability retain the full eligible catalog.

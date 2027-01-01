@@ -47,9 +47,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="Installed Ollama model tag")
     parser.add_argument("--context", type=int, default=4096)
+    parser.add_argument("--hardware-only", action="store_true",
+                        help="Report local memory and sizing advice without starting Ollama or inference")
     args = parser.parse_args(argv)
     if not args.model.strip() or not 2048 <= args.context <= 262144:
         parser.error("Supply a model tag and context between 2048 and 262144.")
+    if args.hardware_only:
+        from .ollama_hardware import assess, snapshot
+        print(json.dumps(assess(snapshot(), args.model.strip(), args.context)))
+        return 0
     config = ProviderConfig("ollama", "Local", ApiDialect.OLLAMA, hosted=False,
                             context_limit=args.context)
     config.default_model = args.model.strip()
