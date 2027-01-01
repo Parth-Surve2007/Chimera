@@ -922,28 +922,54 @@ class MainWindow:
     def _show_model_hub(self, e=None):
         self.active_page = "model"
         profiles = self.profile_store.list()
-        gemma_state = "Ollama is not running"
-        try:
-            manager = OllamaModelManager()
-            if not manager.executable():
-                gemma_state = "Ollama is not installed. Install the Ollama desktop runtime first."
-            elif not manager.server_ready():
-                gemma_state = "Ollama is installed; the local server will start when you download or use Gemma 4 31B Thinking."
+        self._memory_view = object()
+        view = self._memory_view
+        memory_rows = []
+        gemma_state = ft.Text("Checking the local runtime…", color=MUTED, size=10)
+        gemma_memory = ft.Text("Checking memory…", color=SECONDARY, size=11)
+        memory_rows.append((None, gemma_memory, None))
+
+        async def refresh_memory(e=None):
+            from .ollama_hardware import assess, snapshot, summary
+            if self._memory_view is not view or self.active_page != "model":
+                return
+            request = object()
+            self._memory_request = request
+            for _, label, button in memory_rows:
+                label.value = "Checking memory…"
+                if button is not None:
+                    button.visible = False
+            self.page.update()
+            machine = await asyncio.to_thread(snapshot)
+            if (self.active_page != "model" or self._memory_view is not view
+                    or self._memory_request is not request):
+                return
+            if DEFAULT_OLLAMA_MODEL in machine.installed:
+                gemma_state.value = "Gemma 4 31B Thinking is downloaded"
+            elif machine.installed:
+                gemma_state.value = "Gemma 4 31B Thinking was not found in Ollama."
             else:
-                installed = manager.installed_models()
-                gemma_state = (
-                    "Gemma 4 31B Thinking is downloaded"
-                    if any(name == DEFAULT_OLLAMA_MODEL or name.startswith(DEFAULT_OLLAMA_MODEL + ":") for name in installed)
-                    else "Ollama is ready; Gemma 4 31B Thinking needs downloading"
-                )
-        except Exception as exc:
-            gemma_state = f"Local runtime unavailable: {str(exc)[:160]}"
+                gemma_state.value = "No local models reported. Check that Ollama is installed and running."
+            for profile, label, button in memory_rows:
+                model = profile.model_id if profile else DEFAULT_OLLAMA_MODEL
+                context = (profile.context_limit or 4096) if profile else 4096
+                report = assess(machine, model, context)
+                label.value = summary(report)
+                if button is not None:
+                    suggested = report["suggested_context"]
+                    button.visible = bool(suggested and suggested < context)
+                    if button.visible:
+                        button.on_click = lambda e, p=profile, n=suggested: self._apply_local_context(p, n)
+            self.page.update()
+
         gemma_panel = ft.Container(
             ft.Column([
                 ft.Text("OPEN-WEIGHT AGENT MODEL", color=FOCUS, size=9, weight=ft.FontWeight.BOLD),
                 ft.Text("Gemma 4 31B Thinking · local inference · native tool calling · no hosted fallback", color=TEXT, size=15, weight=ft.FontWeight.BOLD),
-                ft.Text("Download is operator-triggered. Starts at 4K context (configurable up to 256K). Gemma 4 31B Q4 needs roughly 17.5 GB to load before extra context memory, so 16 GB systems may struggle or swap heavily. Execution stays behind registered-tool permission gates.", color=SECONDARY, size=11),
-                ft.Text(gemma_state, color=MUTED, size=10),
+                ft.Text("Download starts only when selected. The default context is 4096 tokens. Memory estimates depend on the runtime, model format and other apps.", color=SECONDARY, size=11),
+                gemma_state,
+                gemma_memory,
+                ft.TextButton("Refresh memory estimates", on_click=refresh_memory, style=ft.ButtonStyle(color=FOCUS)),
                 self._button(
                     "DOWNLOAD GEMMA 4 31B  /  SET AS DEFAULT",
                     self._download_gemma_model,
@@ -957,6 +983,7 @@ class MainWindow:
         self.hub_model = ft.TextField(label="Model ID or GGUF path", hint_text="e.g. gemma4:31b or local model path", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
         self.hub_url = ft.TextField(label="API base URL", hint_text="Required only for hosted API profiles", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
         self.hub_secret = ft.TextField(label="API credential", hint_text="Used for this session; not stored in the profile", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, password=True, can_reveal_password=True, expand=True)
+        self.hub_local_context = ft.TextField(label="Local Ollama context (optional)", hint_text="2048–262144 tokens", color=TEXT, border_color=BORDER, width=310)
         self.hub_tools = ft.Checkbox(label="Allow this provider to request registered tool calls", value=True)
         self.hub_dialect = ft.TextField(label="API format (optional)", hint_text="Auto-detect, or enter a supported API dialect", color=TEXT, border_color=BORDER, focused_border_color=FOCUS, expand=True)
 
@@ -969,6 +996,12 @@ class MainWindow:
                 ft.TextButton("Enable / disable", on_click=lambda e, pid=profile.profile_id: self._toggle_model(pid), style=ft.ButtonStyle(color=SECONDARY)),
                 ft.TextButton("Remove", on_click=lambda e, pid=profile.profile_id: self._remove_model(pid), style=ft.ButtonStyle(color=ACCENT)),
             ], wrap=True, spacing=5)
+            memory_controls = []
+            if not profile.hosted and profile.provider_id.casefold() == "ollama":
+                label = ft.Text("Checking memory…", color=SECONDARY, size=11)
+                apply = ft.TextButton("Save suggested context", visible=False, style=ft.ButtonStyle(color=FOCUS))
+                memory_rows.append((profile, label, apply))
+                memory_controls = [label, apply]
             cards.append(ft.Container(
                 ft.Column([
                     ft.Row([
@@ -979,6 +1012,7 @@ class MainWindow:
                     ]),
                     ft.Text(f"Provider: {profile.provider_id}  ·  Format: {getattr(profile, 'dialect', None) or 'automatic'}", color=SECONDARY, size=11),
                     ft.Text(f"Tools: {'enabled' if profile.tool_calling else 'disabled'}  ·  Structured output: {profile.structured_output}  ·  State: {'enabled' if profile.enabled else 'disabled'}", color=MUTED, size=10),
+                    *memory_controls,
                     actions,
                 ], spacing=8),
                 bgcolor=ELEVATED, border=ft.Border.all(1, BORDER), border_radius=10,
@@ -992,6 +1026,7 @@ class MainWindow:
                 ft.Row([self.hub_id, self.hub_provider], spacing=12),
                 ft.Row([self.hub_model, self.hub_url], spacing=12),
                 ft.Row([self.hub_secret, self.hub_dialect], spacing=12),
+                self.hub_local_context,
                 self.hub_tools,
                 ft.Row([
                     self._button("SAVE LOCAL PROFILE", lambda e: self._save_model_profile(False)),
@@ -1014,6 +1049,22 @@ class MainWindow:
                 padding=ft.Padding.all(18), width=940,
             )]),
         ])
+
+        self.page.run_task(refresh_memory)
+
+    def _apply_local_context(self, profile, context):
+        from dataclasses import replace
+        try:
+            current = next((p for p in self.profile_store.list() if p.profile_id == profile.profile_id), None)
+            if current != profile or profile.hosted or profile.provider_id.casefold() != "ollama":
+                return self._toast("Profile changed. Reopen Model Hub to refresh the estimate.")
+            if type(context) is not int or not 2048 <= context < (profile.context_limit or 4096):
+                return self._toast("No smaller supported context is available.")
+            self.profile_store.save(replace(profile, context_limit=context))
+            self._toast(f"Saved {context} tokens for the next request using this profile.")
+            self._show_model_hub()
+        except (OSError, ValueError) as exc:
+            self._toast(f"Could not save context setting. {exc}")
 
     def _run_compat_lab(self, profile_id):
         try:
@@ -1051,7 +1102,14 @@ class MainWindow:
             provider_id = self.hub_provider.value.strip()
             model_id = self.hub_model.value.strip()
             base_url = self.hub_url.value.strip() or None
+            context = None
             if not hosted:
+                raw = (getattr(getattr(self, "hub_local_context", None), "value", "") or "").strip()
+                context = 4096 if model_id.casefold().startswith("gemma4:31b") else 32768
+                if raw:
+                    if not raw.isascii() or not raw.isdecimal() or len(raw) > 6 or not 2048 <= int(raw) <= 262144:
+                        raise ValueError("Ollama context must be 2048–262144 tokens.")
+                    context = int(raw)
                 if provider_id.casefold() != "ollama":
                     raise ValueError(
                         "Local agent profiles now use the Ollama runtime. "
@@ -1069,7 +1127,7 @@ class MainWindow:
                 hosted,
                 model_path=None,
                 base_url=base_url,
-                context_limit=(4096 if not hosted and model_id.casefold().startswith("gemma4:31b") else 32768 if not hosted else None),
+                context_limit=context,
                 modalities=modalities,
                 tool_calling=bool(enable_tools),
                 structured_output=bool(enable_tools),
