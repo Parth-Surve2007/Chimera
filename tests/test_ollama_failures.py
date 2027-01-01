@@ -41,6 +41,66 @@ class OllamaFailures(unittest.TestCase):
     def payloads(self):
         return [json.loads(call.args[0].data) for call in self.http.call_args_list]
 
+    def test_smaller_batch_survives_provider_recreation_after_approval(self):
+        from chimera.model_hub import ModelProfile, ModelProfileStore
+        profiles = ModelProfileStore(self.root / "profiles.json")
+        profiles.save(ModelProfile("p", "ollama", "small", False, dialect="ollama",
+                                   tool_calling=True, agent_capable=True, context_limit=4096))
+        profiles.set_default("p")
+        runtime = AgentRuntime(AgentSessionStore(self.root / "run.db"), self.provider, profiles)
+        sid = runtime.create_session(self.root, mode="build")
+        call = {"function": {"name": "workspace.create_file",
+                             "arguments": {"path": "report.txt", "content": "verified"}}}
+        self.http.side_effect = [failure("CUDA out of memory"), response(tool_calls=[call]),
+                                 response(content="Created report.txt")]
+        start = runtime.send(sid, "Create report.txt containing verified and then inspect it")
+        self.assertEqual(start["status"], "awaiting_approval", start)
+        self.assertFalse((self.root / "report.txt").exists())
+        result = runtime.approve_pending(sid, True)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual((self.root / "report.txt").read_text(), "verified")
+        task_id = next(e.payload["task_id"] for e in runtime.store.events(sid) if e.event_type == "turn.started")
+        self.assertEqual(len(runtime.task_store.steps(task_id)), 1)
+        self.assertEqual([p["options"].get("num_batch") for p in self.payloads()], [None, 64, 64])
+        self.assertEqual({p["model"] for p in self.payloads()}, {"small"})
+
+    def test_thinking_rejection_keeps_inputs_and_tools_and_is_scoped(self):
+        self.http.side_effect = [failure("model does not support thinking", 400),
+                                 response(content="Ready"), response(content="Again"),
+                                 response(content="Other")]
+        self.provider.decide(self.messages, self.catalog)
+        self.provider.decide(self.messages, self.catalog)
+        self.provider.config.default_model = "another"
+        self.provider.decide(self.messages, self.catalog)
+        first, retry, again, other = self.payloads()
+        self.assertTrue(first.pop("think"))
+        first["messages"][0]["content"] = first["messages"][0]["content"].removeprefix("<|think|>\n")
+        self.assertEqual(retry, first)
+        self.assertEqual(again, retry)
+        self.assertTrue(other["think"])
+
+    def test_no_tool_downgrade_or_failed_setting_cache(self):
+        self.http.side_effect = [failure("model does not support tools", 400),
+                                 failure("model does not support thinking", 400),
+                                 failure("runner crashed"), response(content="Ready")]
+        with self.assertRaises(OllamaRequestError):
+            self.provider.decide(self.messages, self.catalog)
+        self.assertEqual(self.http.call_count, 1)
+        with self.assertRaisesRegex(OllamaRequestError, "without optional thinking mode"):
+            self.provider.decide(self.messages, self.catalog)
+        self.provider.decide(self.messages, self.catalog)
+        self.assertTrue(self.payloads()[-1]["think"])
+        self.assertTrue(all(p["tools"] for p in self.payloads()))
+
+    def test_embedded_allocation_failure_and_no_repeat_on_known_small_batch(self):
+        self.http.side_effect = [io.BytesIO(b'{"error":"CUDA out of memory"}'),
+                                 response(content="Ready"), failure("CUDA out of memory")]
+        self.provider.decide(self.messages, self.catalog)
+        with self.assertRaises(OllamaRequestError) as caught:
+            self.provider.decide(self.messages, self.catalog)
+        self.assertEqual(caught.exception.report["attempts"], 1)
+        self.assertEqual([p["options"].get("num_batch") for p in self.payloads()], [None, 64, 64])
+
     def test_one_smaller_batch_preserves_request(self):
         self.http.side_effect = [failure("CUDA out of memory"), response(content="Ready")]
         result = self.provider.decide(self.messages, self.catalog)
