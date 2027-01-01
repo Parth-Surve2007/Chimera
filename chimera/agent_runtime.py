@@ -3389,27 +3389,35 @@ class AgentRuntime:
         raise RuntimeError("maximum agent-turn limit reached")
 
     @staticmethod
-    def _is_terminal_launch_request(request: str) -> bool:
-        """Recognize a standalone app-launch request without consuming follow-up work."""
+    def _is_terminal_launch_request(request: str, *, targets=None) -> bool:
+        """Only finish a launch when the request names a single application."""
         import re
 
-        text = str(request or "").strip().casefold()
-        if not re.match(r"^(?:please\s+)?(?:open|launch|start|run)\b", text):
+        text = str(request or "").strip().casefold().rstrip(".!? ")
+        match = re.fullmatch(r"(?:please\s+)?(?:open|launch|start|run)\s+(.+)", text, re.S)
+        if not match:
             return False
-        clauses = re.split(r"[.!?;,]|\b(?:and then|and|then|after that)\b", text)
-        follow_up_actions = re.compile(
-            r"\b(?:create|write|edit|save|type|enter|fill|draft|make|generate|insert|"
-            r"draw|paint|sketch|illustrate|annotate|mark|circle|highlight|crop|rotate|"
-            r"format|export|print|upload|download|read|inspect|search|find|look|view|"
-            r"check|analyze|analyse|summarize|summarise|copy|paste|calculate|compute|"
-            r"convert|measure|compare|select|open|navigate|click|press|scroll)\b"
-        )
-        for clause in clauses[1:]:
-            if re.search(r"\b(?:do not|don't|never|not|without)\b", clause):
-                continue
-            if follow_up_actions.search(clause):
-                return False
-        return True
+        # Treat an explicit trailing restriction as a constraint. Additional
+        # positive clauses, including unfamiliar verbs, need another decision.
+        remainder = match.group(1)
+        if re.search(r"\b(?:and|then|also|after|before|next|but|instead)\b|[&\n]", remainder):
+            return False
+        name = re.sub(
+            r"[.,;]\s*(?:do not|don't|never)\s+[^.,;!?\n]+$", "", remainder
+        ).strip()
+        if not name or re.search(r"[,;!?]|\.\s|\b(?:to|with|for)\b", name):
+            return False
+        if targets is None:
+            return True
+
+        def normalized(value):
+            return str(value or "").strip().strip("\"'").casefold().replace("\\", "/").removesuffix(".exe")
+
+        # The model may have launched a helper app first. Do not turn that
+        # into a completion for a different application or a longer objective.
+        requested = normalized(name)
+        return any(requested and requested in (value, value.rsplit("/", 1)[-1])
+                   for value in map(normalized, targets))
 
     @staticmethod
     def _is_terminal_file_creation_request(request: str) -> bool:
@@ -3913,8 +3921,11 @@ class AgentRuntime:
             pending["tool"] == "computer.launch"
             and result.status == "completed"
             and (task is None or self.task_store.can_complete(task.task_id))
+            and result.data.get("windows")
             and self._is_terminal_launch_request(
-                next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), "")
+                next((item.content for item in reversed(self.store.messages(session_id)) if item.role == "user"), ""),
+                targets=(result.data.get("display_name"), result.data.get("executable"),
+                         pending["arguments"].get("executable")),
             )
         ):
             executable_text = str(result.data.get("executable") or pending["arguments"].get("executable") or "Application")
