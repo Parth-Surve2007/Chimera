@@ -1,5 +1,5 @@
 """Monochrome black-and-graphite Flet command console for Chimera."""
-import sys, asyncio, json, os
+import sys, asyncio, json, os, re
 from pathlib import Path
 from .review import ReviewService
 from .workflow import CapabilityWorkflow
@@ -1020,7 +1020,8 @@ class MainWindow:
                         ft.Text(tag, size=15, color=TEXT, selectable=True),
                         ft.Text(f"{context:,} tokens · {report['advice']}", size=12, color=SECONDARY),
                     ], expand=True, spacing=4),
-                    ft.TextButton("Use in this chat", on_click=lambda e, t=tag, n=context:
+                    ft.TextButton("Use in this chat", style=ft.ButtonStyle(color=FOCUS),
+                                  on_click=lambda e, t=tag, n=context:
                                   self._use_installed_model(t, n)),
                 ], spacing=14), bgcolor=ELEVATED, border_radius=12, padding=ft.Padding.all(16),
             ))
@@ -2095,7 +2096,22 @@ class MainWindow:
 
     def _chat_bubble(self, role, content, created_at=None):
         text = ft.Text(content, color=TEXT, size=15, selectable=True)
+        if (role == "assistant" and " (time_utc=" in content
+                and re.search(r"use 'resume task [0-9a-f]{32}'\.$", content)):
+            summary = content.partition(" (time_utc=")[0]
+            if summary.startswith("Continuation paused. "):
+                summary = summary.removeprefix("Continuation paused. ")
+                summary += " The previous approval was used. Check the result before resuming."
+            return ft.ExpansionTile(
+                title=ft.Text(summary, color=TEXT, size=14, selectable=True),
+                subtitle=ft.Text("Diagnostic details", color=SECONDARY, size=12),
+                tile_padding=ft.Padding.symmetric(horizontal=0), expanded=False,
+                controls=[ft.Container(text, padding=ft.Padding.symmetric(vertical=8))],
+            )
         if role == "user":
+            if re.fullmatch(r"resume task [0-9a-f]{32}", content):
+                text.value = "Resume task"
+                text.tooltip = content
             return ft.Row([
                 ft.Container(expand=1),
                 ft.Column([ft.Container(text, bgcolor="#242424", border_radius=16,
@@ -2389,12 +2405,13 @@ class MainWindow:
 
     def _sync_chat_controls(self):
         # The following feed refresh publishes these changes together.
+        waiting = bool(self.pending_agent_approval)
         for name in ("task_field", "mode_button", "workflow_button"):
             control = getattr(self, name, None)
             if control is not None:
-                control.disabled = self.task_busy
+                control.disabled = self.task_busy or (waiting and name != "task_field")
         if self.send_button is not None:
-            self.send_button.visible = not self.task_busy
+            self.send_button.visible = not self.task_busy and not waiting
         if self.stop_button is not None:
             self.stop_button.visible = self.task_busy or self._can_cancel_approval()
 
@@ -2456,6 +2473,7 @@ class MainWindow:
         self.workflow_button = ft.IconButton(icon=ft.Icons.ACCOUNT_TREE_OUTLINED, icon_color=SECONDARY, icon_size=19,
             tooltip="Run as workflow", on_click=self._run_multi_capability_workflow,
             disabled=self.task_busy)
+        self._sync_chat_controls()
         self.composer = ft.Container(
             ft.Column([
                 self.task_field,
@@ -2597,6 +2615,8 @@ class MainWindow:
             self._sync_chat_controls()
             self._refresh_chat_feed()
     async def _run_multi_capability_workflow(self, e=None):
+        if getattr(self, "pending_agent_approval", None):
+            return self._toast("Review the pending action before starting a workflow.")
         if self.task_busy:
             return self._toast("A request is already running.")
         if not self.workspace_path:
