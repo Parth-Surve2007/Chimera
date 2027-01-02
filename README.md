@@ -291,6 +291,17 @@ This is the foundation for workflows such as reading a source text file, turning
 
 Connectors declare their identity, actions, argument schema, permissions, risk level, preconditions and availability. An installed application is not assumed to support every operation, and unavailable actions are reported rather than silently faked.
 
+#### Try a local Blender scene
+
+With Blender installed, select Ollama `qwen2.5:0.5b`, attach a writable workspace and use **Build** mode.
+
+- “Create a blue ring in Blender.”
+- “Render a red sphere left of a blue cube in Blender.”
+
+The constrained route accepts one or two coloured primitives. Use **left of**, **right of**, **above** or **below** for pairs. Colours are red, green, blue, black and white. Shapes are cube, cone, cylinder, sphere, plane and torus. For pairs, Chimera parses the sentence and constrains each model response field to its expected value. It rejects any mismatch before proposing the tool call.
+
+Review the project and preview paths before approval. Blender runs in the background. Repeat requests select a free matching pair of filenames, such as `blue-torus-2.blend` and `blue-torus-2.png`. To check both examples with the installed model in temporary workspaces, run `python -m scripts.blender_acceptance` from the repository root. This check automatically approves only the two exact test recipes.
+
 ### Workflows, goals and reusable skills
 
 - Multi-step workflows with dependencies and persisted run state.

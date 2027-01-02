@@ -25,6 +25,7 @@ from ..schemas import (
 )
 from ..usage import UniversalUsageAccountant
 from ..tool_schemas import openai_tool
+from ..blender_decisions import scene_choice
 from ..small_file_decisions import file_choices, guidance, decode_file_choice
 from ..ollama_manager import OllamaModelManager
 from ..ollama_failures import OllamaRequestError, classify_reason, diagnostic, failure_kind, request_report
@@ -308,10 +309,14 @@ class OllamaAdapter(ModelProvider):
                 tools.append(converted)
 
         formatted_messages = self._format_messages(request.messages)
-        schema = file_choices(request.model or self.model_id, formatted_messages, tools)
+        model = request.model or self.model_id
+        scene = scene_choice(model, formatted_messages, tools)
+        schema = scene.schema() if scene else file_choices(model, formatted_messages, tools)
+        if scene and not scene.verified:
+            formatted_messages[-1]["content"] = scene.guidance() + " Request: " + formatted_messages[-1]["content"]
         system_prompt = _scoped_prompt([] if schema else tools, formatted_messages)
         if schema:
-            system_prompt = system_prompt.removeprefix("<|think|>\n") + "\n" + guidance(schema)
+            system_prompt = system_prompt.removeprefix("<|think|>\n") + "\n" + (scene.guidance() if scene else guidance(schema))
         system_index = next(
             (index for index, item in enumerate(formatted_messages) if item.get("role") == "system"),
             None,
@@ -470,8 +475,8 @@ class OllamaAdapter(ModelProvider):
 
         if schema:
             if data.get("done_reason") == "length":
-                raise ProviderMalformedResponseError("Ollama stopped before completing the file proposal.")
-            message = decode_file_choice(message, schema)
+                raise ProviderMalformedResponseError("Ollama stopped before completing the structured proposal.")
+            message = scene.decode(message) if scene else decode_file_choice(message, schema)
         raw_calls = message.get("tool_calls")
         if raw_calls is None:
             raw_calls = []
