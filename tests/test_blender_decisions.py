@@ -56,6 +56,9 @@ class SceneDecisions(unittest.TestCase):
         body = dict(type="sphere", color="red", relation="left of", second_type="cube",
                     second_color="blue")
         self.assertEqual(choice.proposal(), body)
+        schema = choice.schema()
+        self.assertEqual({key: field["enum"] for key, field in schema["properties"].items()},
+                         {key: [value] for key, value in body.items()})
         for delta in (dict(relation="right of"), dict(second_color="red"),
                       dict(type="cube", second_type="sphere"), dict(path="other.blend")):
             with self.assertRaises(ProviderMalformedResponseError):

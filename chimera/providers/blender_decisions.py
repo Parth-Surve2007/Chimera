@@ -77,12 +77,14 @@ class SceneChoice:
     def schema(self):
         if self.verified:
             fields = {"message": {"type": "string"}}
+        elif self.second:
+            # A small model can swap attributes across objects. Bind each slot to the
+            # parsed request during generation and still check the returned payload.
+            fields = {key: {"type": "string", "enum": [value]}
+                      for key, value in self.proposal().items()}
         else:
             fields = {"type": {"type": "string", "enum": sorted(set(SHAPES.values()))},
                       "color": {"type": "string", "enum": list(COLORS)}}
-            if self.second:
-                fields.update(relation={"type": "string", "enum": list(OFFSETS)},
-                              second_type=fields["type"], second_color=fields["color"])
         return {"type": "object", "properties": fields, "required": list(fields),
                 "additionalProperties": False}
 

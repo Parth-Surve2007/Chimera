@@ -298,7 +298,7 @@ With Blender installed, select Ollama `qwen2.5:0.5b`, attach a writable workspac
 - “Create a blue ring in Blender.”
 - “Render a red sphere left of a blue cube in Blender.”
 
-The constrained route accepts one or two coloured primitives. Use **left of**, **right of**, **above** or **below** for pairs. Colours are red, green, blue, black and white. Shapes are cube, cone, cylinder, sphere, plane and torus. The model must match the requested objects and relation before Chimera proposes the tool call.
+The constrained route accepts one or two coloured primitives. Use **left of**, **right of**, **above** or **below** for pairs. Colours are red, green, blue, black and white. Shapes are cube, cone, cylinder, sphere, plane and torus. For pairs, Chimera parses the sentence and constrains each model response field to its expected value. It rejects any mismatch before proposing the tool call.
 
 Review the project and preview paths before approval. Blender runs in the background. Repeat requests select a free matching pair of filenames, such as `blue-torus-2.blend` and `blue-torus-2.png`. To check both examples with the installed model in temporary workspaces, run `python -m scripts.blender_acceptance` from the repository root. This check automatically approves only the two exact test recipes.
 
