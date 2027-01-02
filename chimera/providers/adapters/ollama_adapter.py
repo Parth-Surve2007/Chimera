@@ -25,6 +25,7 @@ from ..schemas import (
 )
 from ..usage import UniversalUsageAccountant
 from ..tool_schemas import openai_tool
+from ..small_file_decisions import file_choices, guidance, decode_file_choice
 from ..ollama_manager import OllamaModelManager
 from ..ollama_failures import OllamaRequestError, classify_reason, diagnostic, failure_kind, request_report
 from ..observation_context import compact_history, model_observation
@@ -307,7 +308,10 @@ class OllamaAdapter(ModelProvider):
                 tools.append(converted)
 
         formatted_messages = self._format_messages(request.messages)
-        system_prompt = _scoped_prompt(tools, formatted_messages)
+        schema = file_choices(request.model or self.model_id, formatted_messages, tools)
+        system_prompt = _scoped_prompt([] if schema else tools, formatted_messages)
+        if schema:
+            system_prompt = system_prompt.removeprefix("<|think|>\n") + "\n" + guidance(schema)
         system_index = next(
             (index for index, item in enumerate(formatted_messages) if item.get("role") == "system"),
             None,
@@ -331,7 +335,7 @@ class OllamaAdapter(ModelProvider):
         context_limit = max(2048, min(int(context_limit), 262144))
         budget = {}
         formatted_messages = compact_history(
-            formatted_messages, tools, context_limit, max_tokens=request.max_tokens, report=budget,
+            formatted_messages, [] if schema else tools, context_limit, max_tokens=request.max_tokens, report=budget,
         )
         payload: dict[str, Any] = {
             "model": request.model or self.model_id,
@@ -346,7 +350,11 @@ class OllamaAdapter(ModelProvider):
                 "top_k": 64,
             },
         }
-        if tools:
+        if schema:
+            payload.pop("think")
+            payload["options"]["temperature"] = 0.0
+            payload["format"] = schema
+        elif tools:
             payload["tools"] = tools
 
         key = (self.base_url, payload["model"], context_limit)
@@ -460,6 +468,10 @@ class OllamaAdapter(ModelProvider):
                 request.model,
             )
 
+        if schema:
+            if data.get("done_reason") == "length":
+                raise ProviderMalformedResponseError("Ollama stopped before completing the file proposal.")
+            message = decode_file_choice(message, schema)
         raw_calls = message.get("tool_calls")
         if raw_calls is None:
             raw_calls = []

@@ -21,7 +21,7 @@ _INTENT_TERMS: dict[str, tuple[str, ...]] = {
     "workspace_write": (
         "create", "write", "edit", "modify", "change", "update", "implement",
         "fix", "refactor", "generate", "add", "remove", "delete", "rename",
-        "patch", "save", "overwrite", "make", "build",
+        "patch", "save", "overwrite", "make", "build", "new file", "copy", "duplicate",
     ),
     "terminal": (
         "terminal", "shell", "powershell", "command prompt", "command line",
