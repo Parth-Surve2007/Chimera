@@ -1132,7 +1132,7 @@ class AgentRuntime:
             "computer.cua_list_apps": {},
             "computer.cua_list_windows": {"session_id": str},
             "computer.cua_inspect_window": {"session_id": str, "window_id": int},
-            "computer.cua_capture_window": {"session_id": str, "window_id": int, "question": str},
+            "computer.cua_capture_window": {"session_id": str, "window_id": int, "question": str, "ocr_query": str},
             "computer.cua_click": {"session_id": str, "window_id": int, "snapshot_ref": str, "element_token": str, "x": (int, float), "y": (int, float), "button": str, "count": int, "expected_state": dict},
             "computer.cua_click_foreground": {"session_id": str, "window_id": int, "snapshot_ref": str, "element_token": str, "x": (int, float), "y": (int, float), "button": str, "count": int, "expected_state": dict},
             "computer.cua_draw_path": {"session_id": str, "window_id": int, "snapshot_ref": str, "canvas_element_token": str, "strokes": list, "duration_ms": int, "steps": int},
@@ -1295,6 +1295,11 @@ class AgentRuntime:
                 raise ValueError("command_session_id must be non-empty")
             if "grace_seconds" in arguments and not 0 <= arguments["grace_seconds"] <= 10:
                 raise ValueError("grace_seconds must be between 0 and 10")
+        if operation == "computer.cua_capture_window" and "ocr_query" in arguments:
+            from .window_ocr import validate_query
+            validate_query(arguments["ocr_query"])
+            if "question" in arguments:
+                raise ValueError("Choose either ocr_query or question for one capture")
         if operation in {"computer.cua_inspect_window", "computer.cua_capture_window"}:
             if type(arguments["window_id"]) is not int or arguments["window_id"] <= 0:
                 raise ValueError("window_id must be a positive integer")
@@ -3743,6 +3748,7 @@ class AgentRuntime:
                     args["session_id"], session_id, args["window_id"],
                     include_screenshot=True,
                     question=args.get("question"),
+                    ocr_query=args.get("ocr_query"),
                     screenshot_path=screenshot_path,
                 )
             elif operation in {"computer.cua_click", "computer.cua_click_foreground"}:

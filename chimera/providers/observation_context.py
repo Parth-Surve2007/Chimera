@@ -84,6 +84,12 @@ def model_observation(message, *, objective="", current=False):
     check = envelope.get("verification")
     data = tool.result
     status = tool.status
+    if tool.name == "computer.cua_capture_window" and isinstance(data, dict):
+        frame = data.get("items", data)
+        if isinstance(frame, dict) and "ocr" in frame and (
+                not current or status != "completed" or tool.error
+                or (isinstance(check, dict) and check.get("status") == "failed")):
+            data = {"observation": "OCR frame no longer usable. Recapture before acting."}
     desktop = tool.name == "computer.inspect_elements" and isinstance(data, dict)
     if desktop and isinstance(data.get("items"), dict):
         usable = (current and status == "completed" and isinstance(check, dict)
