@@ -35,7 +35,7 @@ _INTENT_TERMS: dict[str, tuple[str, ...]] = {
     "desktop_observe": (
         "window", "windows", "screen", "screens", "screenshot", "controls",
         "inspect controls", "inspect window", "ui automation", "observe screen",
-        "read screen", "visible windows",
+        "read screen", "visible windows", "ocr", "visible labels", "visible text",
     ),
     "desktop_action": (
         "click", "type", "interact", "press", "select", "toggle", "scroll",

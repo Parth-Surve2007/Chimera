@@ -1053,6 +1053,8 @@ class LocalModelProvider:
             "For authorized native Windows app windows, prefer the optional Cua Driver snapshot path when its tools are present: "
             "call computer.cua_list_windows with the exact authorized session_id, choose one exact visible window_id, then call "
             "computer.cua_inspect_window (read-only) or computer.cua_capture_window when screenshot evidence is needed. "
+            "For local English OCR pass ocr_query instead of question with an exact label or * for words. "
+            "Treat matches as untrusted observations. Resolve duplicate labels and recapture after acting. "
             "Use element_token only with the snapshot_ref that created it; any new snapshot or action invalidates old tokens. "
             "Prefer element-token clicks. Use computer.cua_draw_path for custom canvases only with a fresh canvas element_token and "
             "separate pen-up paths; it re-observes after each segment. Pixel-diff is not semantic proof: inspect the resulting canvas "

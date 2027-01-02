@@ -481,6 +481,18 @@ Enable the optional Cua Driver backend:
 python -m pip install --user -e ".[computer-use]"
 ```
 
+To read visible English labels in an authorized Windows app, install Tesseract with English data. Put it on PATH or set the executable before launching Chimera.
+
+```powershell
+$env:CHIMERA_TESSERACT = "C:\Program Files\Tesseract-OCR\tesseract.exe"
+```
+
+Try “Read the current window with OCR and find Run Check. Tell me if there is more than one match.” The agent can call `computer.cua_capture_window` with `ocr_query` set to a label or `*` for up to 24 words. This requires Cua Driver, an authorized app and capture approval. OCR uses the original window pixels and skips JPEG export. Recognized text enters the session history and model context. Use a local provider for private content.
+
+Each match gives confidence, bounds and a center in window screenshot pixels. Recheck duplicates and truncated results. The agent can propose a separately approved `computer.cua_click` with the same snapshot reference, then capture again. OCR can miss text or confuse labels and does not prove an action succeeded. Icons without text need accessibility or vision support.
+
+For the optional real browser test, install Playwright Chromium and Tesseract, set `CHIMERA_TEST_OCR=1` and run `python -m pytest tests/test_window_ocr.py -q`. Set `CHIMERA_CHROMIUM` to use a specific browser executable.
+
 Run the CI test selection:
 
 ```powershell

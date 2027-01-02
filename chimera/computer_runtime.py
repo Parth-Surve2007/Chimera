@@ -848,11 +848,16 @@ class ComputerSessionManager:
     def cua_inspect_window(
         self, app_session_id: str, owner_session_id: str, window_id: int,
         *, include_screenshot: bool = False, question: str | None = None,
-        screenshot_path: Path | None = None,
+        screenshot_path: Path | None = None, ocr_query: str | None = None,
     ) -> dict:
         try:
             identity = self._cua_authorized_identity(app_session_id, owner_session_id)
             self._validate_cua_window_identity(identity, window_id)
+            if ocr_query is not None:
+                from .window_ocr import read_frame, validate_query
+                if not include_screenshot or question is not None:
+                    raise PermissionError("OCR requires a dedicated approved window capture")
+                validate_query(ocr_query)
             capture_pixels = bool(include_screenshot or question)
             result = self.cua.inspect_window(
                 owner_session_id, identity.pid, window_id,
@@ -864,6 +869,21 @@ class ComputerSessionManager:
                 "authorized_pid": identity.pid,
                 "executable": identity.executable,
             }
+            if ocr_query is not None:
+                # Read original pixels before resizing. Text-only models need no JPEG artifact.
+                if (result.get("status") != "completed" or not result.get("screenshot_available")
+                        or not result.get("screenshot_frame_valid") or not result.get("snapshot_ref")):
+                    return {"status": "blocked", "reason": "OCR requires a complete fresh screenshot frame"}
+                image, error = self.cua.snapshot_image(
+                    owner_session_id, identity.pid, window_id, result["snapshot_ref"])
+                if image is None or image.size != (result["screenshot_width"], result["screenshot_height"]):
+                    return {"status": "blocked", "reason": error or "OCR screenshot dimensions differ from snapshot"}
+                observation = read_frame(image, ocr_query)
+                if observation["status"] != "completed":
+                    return observation
+                return {key: result[key] for key in (
+                    "status", "snapshot_ref", "authorized_session_id", "authorized_pid",
+                )} | {"window_id": window_id, "ocr": observation}
             # The CUA driver keeps its screenshot pixels in a short-lived,
             # process/window-scoped snapshot. Export a bounded JPEG only when
             # the caller explicitly requested screenshot capture, so the

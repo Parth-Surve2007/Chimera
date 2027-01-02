@@ -39,6 +39,9 @@ def _rank(item, terms, explicit):
         score = 0
     else:
         score += min(4, len(terms & _words(str(item.get("description", ""))[:512])))
+    if name == "computer.cua_capture_window" and (
+            terms & {"ocr", "screenshot"} or ("visible" in terms and terms & {"labels", "text"})):
+        score += 24
     if name in {"workspace.read_text", "workspace.inspect_file"} and "edit" in terms:
         score += 9
     if name in {"workspace.list_files", "workspace.read_text"} and terms & {"summarize", "analyse", "analyze", "review"}:
