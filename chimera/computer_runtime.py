@@ -527,28 +527,30 @@ class WindowsUIABackend:
                 }
 
             if operation == "read_text":
-                observed = ""
-                source = "Name"
+                # UIA window_text() often exposes the accessible name (e.g.
+                # "Text Editor" in Notepad). Prefer document and value data,
+                # including an empty editor, before consulting that caption.
+                observed = None
                 try:
-                    text_range = item.iface_text.DocumentRange
-                    observed = str(text_range.GetText(12000) or "")
+                    observed = item.iface_text.DocumentRange.GetText(12000)
                     source = "TextPattern"
                 except Exception:
                     pass
                 if not observed:
                     try:
-                        observed = str(item.window_text() or "")
-                        source = "WindowText"
+                        current = item.iface_value.CurrentValue
+                        if current is not None:
+                            observed, source = current, "ValuePattern"
                     except Exception:
                         pass
-                if not observed:
+                if observed is None:
                     try:
-                        observed = str(item.iface_value.CurrentValue or "")
-                        source = "ValuePattern"
+                        observed, source = item.window_text(), "WindowText"
                     except Exception:
                         pass
-                if not observed:
-                    observed = str(before.get("name") or "")
+                    if not observed:
+                        observed, source = before.get("name") or "", "Name"
+                observed = str(observed)
                 return {
                     "status": "completed", "verified": True, "backend": "uia",
                     "operation": operation, "before": before, "value": observed[:12000],
