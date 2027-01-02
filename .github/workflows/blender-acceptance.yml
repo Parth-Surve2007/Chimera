@@ -1,0 +1,62 @@
+name: Live Windows Blender acceptance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - scripts/blender_acceptance.py
+      - chimera/providers/blender_decisions.py
+      - .github/workflows/blender-acceptance.yml
+
+permissions:
+  contents: read
+
+jobs:
+  blender:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_HOST: "127.0.0.1:11434"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Chimera
+        run: python -m pip install -e .
+      - name: Download and verify portable Ollama
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl.exe -fLsS --retry 2 https://github.com/ollama/ollama/releases/download/v0.40.26/ollama-windows-amd64.zip -o ollama.zip
+          if ((Get-FileHash ollama.zip).Hash -ne '29af00634c3e9122d0c48bc4973b96b5a1fd62ce359b0a25043c36c522bfc891') { throw "Ollama checksum mismatch" }
+          mkdir ollama
+          tar -xf ollama.zip -C ollama
+          if ($LASTEXITCODE) { throw "Extraction failed" }
+      - name: Install portable Blender for this runner
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl.exe -fLsS --retry 2 https://download.blender.org/release/Blender4.3/blender-4.3.2-windows-x64.zip -o blender.zip
+          if ((Get-FileHash blender.zip).Hash -ne '933a62a770c941e316535f893629ff106ddd2aa5a956f0081ec557439073d4f6') { throw "Blender checksum mismatch" }
+          tar -xf blender.zip
+          if ($LASTEXITCODE) { throw "Extraction failed" }
+          $exe = Resolve-Path "blender-4.3.2-windows-x64/blender.exe"
+          "CHIMERA_BLENDER_EXECUTABLE=$exe" >> $env:GITHUB_ENV
+      - name: Render with Chimera and Qwen 0.5B
+        shell: pwsh
+        run: |
+          $ollama = Join-Path $env:RUNNER_TEMP "ollama/ollama.exe"
+          $server = Start-Process $ollama -ArgumentList "serve" -PassThru
+          try {
+            Start-Sleep -Seconds 4
+            & $ollama pull qwen2.5:0.5b
+            if ($LASTEXITCODE) { throw "Model download failed" }
+            python scripts/blender_acceptance.py
+            if ($LASTEXITCODE) { throw "Blender acceptance failed" }
+          } finally {
+            if (!$server.HasExited) { $server.Kill($true) }
+          }
